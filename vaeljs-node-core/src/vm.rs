@@ -4,8 +4,14 @@ use std::time::{Duration, Instant};
 
 /// Reserved, engine-assigned script resource prefix; never an npm caller.
 pub const ORIGIN_PREFIX: &str = "vael-vm:";
-/// Maximum number of lifetime realm allocations per runtime.
-pub const MAX_CONTEXTS: usize = 32;
+/// Maximum number of simultaneously retained realm allocations per
+/// runtime. Realms are rooted for the runtime's lifetime (the host
+/// sandbox object cannot be weakly tracked without a guest->host
+/// ephemeron), so this is a bounded-lifetime cap rather than a
+/// live-object cap; it was raised from 32 to 128 (NVM-07) so ordinary
+/// `runInNewContext` loops and test runners are not starved, while
+/// still bounding worst-case retained guest contexts.
+pub const MAX_CONTEXTS: usize = 128;
 /// Maximum UTF-8 bytes in code plus function parameter names.
 pub const MAX_SCRIPT_BYTES: usize = 1_048_576;
 /// Maximum UTF-8 bytes in each display metadata string.
@@ -61,6 +67,11 @@ impl Deadlines {
     /// Return the owner of an interruption, if any.
     pub fn expired(&self) -> Option<usize> {
         self.expired
+    }
+
+    /// Number of frames currently entered (including untimed frames).
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
     }
 
     /// Leave the current frame; returns whether it owns the interruption.

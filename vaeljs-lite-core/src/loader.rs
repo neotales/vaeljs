@@ -1213,7 +1213,38 @@ impl Resolver for FileResolver {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if crate::node_vm::foreign_context(ctx)
             || base.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX)
+            // `<input>` is QuickJS's name for every eval/Function-created
+            // script (direct, indirect, or via any *Function
+            // constructor, deferred in a microtask/timer, or returned
+            // closure). It carries no trustworthy referrer identity, so
+            // it is always denied. Legitimate host-evaluated code must
+            // carry a real filename instead: entrypoints are modules,
+            // VM scripts use `vael-vm:` origins (denied above), and CJS
+            // wrappers are evaluated via evalFunctionWithFilename under their
+            // module filename. A CJS module tracked by the npm CJS
+            // policy (any extension: `.js`, `.cjs`, `.CJS`, or none)
+            // whose runtime has an active require(esm) confinement
+            // scope is denied by policy-set membership, never by
+            // filename extension.
             || base == "<input>"
+            // The internal CJS runtime specifier is exempt from the
+            // loaded-CJS clause only for the loader's own untyped
+            // import from a minted facade referrer: the loader itself
+            // imports it with the facade as referrer (facade_allowed
+            // implies an `npm://` runtime referrer), and the dedicated
+            // runtime-referrer check below still applies. A typed
+            // (`with { type: ... }`) runtime import, or one from a
+            // confined package file rather than a minted facade, is
+            // not exempt and is denied here before any resolution can
+            // probe the host filesystem. Every other clause above
+            // (foreign context, vm origin, `<input>`) still denies it.
+            || ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>().is_some_and(|state| {
+                state.policy.require_esm.confines_loaded_cjs(base)
+                    && state.policy.require_esm.has_confined()
+                    && !(name.eq_ignore_ascii_case(crate::npm_cjs::RUNTIME_SPECIFIER)
+                        && attributes.is_none()
+                        && state.policy.facade_allowed(base))
+            })
         {
             return Err(crate::node_vm::import_denied(ctx));
         }

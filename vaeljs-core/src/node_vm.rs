@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -26,6 +26,110 @@ struct Monitor {
 struct Timer {
     frames: Deadlines,
     running: bool,
+    shutdown: bool,
+}
+
+fn lock_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// SIGINT interruption state for `breakOnSigint` runs (NREPL-21). The OS
+/// subscription is created on the first arm and dropped when the last
+/// armed frame disarms, so the default SIGINT disposition is restored
+/// between runs. Arming is reference-counted (`armed_depth`, guarded
+/// by the same mutex the signal callback takes before terminating):
+/// nested `breakOnSigint` runs share one subscription and an inner
+/// disarm never drops it, clears the handle, or erases a fired signal
+/// while an outer frame is still active.
+struct SigintState {
+    armed_depth: Mutex<usize>,
+    fired: AtomicBool,
+    handle: Mutex<Option<v8::IsolateHandle>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    subscription: Mutex<Option<vaeljs_std::os::signals::Subscription>>,
+}
+
+impl Default for SigintState {
+    fn default() -> Self {
+        Self {
+            armed_depth: Mutex::new(0),
+            fired: AtomicBool::new(false),
+            handle: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            subscription: Mutex::new(None),
+        }
+    }
+}
+
+impl SigintState {
+    fn arm(self: &Arc<Self>, handle: v8::IsolateHandle) {
+        let was_zero = {
+            let mut depth = lock_poison(&self.armed_depth);
+            let was_zero = *depth == 0;
+            *depth += 1;
+            if was_zero {
+                self.fired.store(false, Ordering::Release);
+            }
+            *lock_poison(&self.handle) = Some(handle);
+            was_zero
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if was_zero {
+            let mut subscription = lock_poison(&self.subscription);
+            if subscription.is_none() {
+                let this = Arc::clone(self);
+                if let Ok(sub) = vaeljs_std::os::signals::subscribe(
+                    vaeljs_std::os::signals::Signal::SigInt,
+                    Arc::new(move |_| {
+                        let depth = lock_poison(&this.armed_depth);
+                        if *depth > 0 {
+                            this.fired.store(true, Ordering::Release);
+                            if let Some(handle) = lock_poison(&this.handle).as_ref() {
+                                handle.terminate_execution();
+                            }
+                        }
+                    }),
+                ) {
+                    *subscription = Some(sub);
+                }
+            }
+        }
+    }
+
+    /// Disarm one arming under the depth mutex (serialized against the
+    /// signal callback) and return whether SIGINT fired. At depth
+    /// zero the handle is dropped and the fired flag cleared inside
+    /// the lock; the OS subscription is dropped after the locks are
+    /// released. A non-final disarm leaves `fired` intact so an outer
+    /// frame can still claim a signal an inner frame did not claim.
+    fn disarm(&self) -> bool {
+        let (fired, became_zero) = {
+            let mut depth = lock_poison(&self.armed_depth);
+            if *depth > 0 {
+                *depth -= 1;
+            }
+            let fired = self.fired.load(Ordering::Acquire);
+            let became_zero = *depth == 0;
+            if became_zero {
+                self.fired.store(false, Ordering::Release);
+                *lock_poison(&self.handle) = None;
+            }
+            (fired, became_zero)
+        };
+        if became_zero {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Dropping the subscription unregisters the OS handler.
+                let subscription = lock_poison(&self.subscription).take();
+                drop(subscription);
+            }
+        }
+        fired
+    }
+
+    fn clear_fired(&self) {
+        self.fired.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) struct VmState {
@@ -33,6 +137,8 @@ pub(crate) struct VmState {
     monitor: Arc<Monitor>,
     oom: Arc<AtomicBool>,
     exit: Rc<RefCell<ProcessExitState>>,
+    watchdog: RefCell<Option<JoinHandle<()>>>,
+    sigint: Arc<SigintState>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<crate::runtime::WorkerTermination>,
 }
@@ -48,6 +154,8 @@ impl VmState {
             monitor: Arc::default(),
             oom,
             exit,
+            watchdog: RefCell::new(None),
+            sigint: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             worker,
         }
@@ -77,24 +185,25 @@ impl VmState {
 
     fn enter<'s>(&self, scope: &mut v8::PinScope<'s, '_>, timeout: u32) -> Option<Frame> {
         let monitor = &self.monitor;
-        let mut timer = monitor.state.lock().unwrap();
+        let mut timer = lock_poison(&monitor.state);
         let Some(index) = timer.frames.push(timeout) else {
             vm_error(scope, "ERR_VM_RECURSION", "Too many nested VM calls");
             return None;
         };
-        let mut frame = Frame {
+        let frame = Frame {
             monitor: Arc::clone(monitor),
             index,
             popped: false,
-            thread: None,
         };
-        if timeout != 0 && !timer.running {
+        // One long-lived watchdog thread per runtime (NVM-11), spawned
+        // lazily on the first timed frame and joined in VmState::drop.
+        if timeout != 0 && self.watchdog.borrow().is_none() {
             let handle = scope.thread_safe_handle();
             let shared = Arc::clone(monitor);
             match thread::Builder::new().spawn(move || watch(shared, handle)) {
-                Ok(thread) => {
+                Ok(thread_handle) => {
                     timer.running = true;
-                    frame.thread = Some(thread);
+                    *self.watchdog.borrow_mut() = Some(thread_handle);
                 }
                 Err(_) => {
                     drop(timer);
@@ -112,9 +221,25 @@ impl VmState {
     }
 }
 
+impl Drop for VmState {
+    fn drop(&mut self) {
+        {
+            // Poison-safe: `Drop` must never panic on a poisoned mutex.
+            let mut timer = lock_poison(&self.monitor.state);
+            timer.shutdown = true;
+            timer.running = false;
+        }
+        self.monitor.changed.notify_all();
+        if let Some(thread_handle) = self.watchdog.borrow_mut().take() {
+            let _ = thread_handle.join();
+        }
+        self.sigint.disarm();
+    }
+}
+
 fn watch(monitor: Arc<Monitor>, isolate: v8::IsolateHandle) {
     let mut timer = monitor.state.lock().unwrap();
-    while timer.running {
+    while !timer.shutdown {
         if timer.frames.expired().is_none()
             && let Some((deadline, _)) = timer.frames.earliest()
         {
@@ -136,33 +261,39 @@ struct Frame {
     monitor: Arc<Monitor>,
     index: usize,
     popped: bool,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Frame {
-    fn pop(&mut self, acknowledge: impl FnOnce() -> bool) -> bool {
+    /// Acknowledge this frame's interruption before pop makes the next
+    /// deadline eligible. `sigint_owned` is the caller's serialized
+    /// disarm snapshot (taken before pop), never a re-read of the
+    /// shared fired flag. `acknowledge` receives `(watchdog_owned,
+    /// expired_by_other, sigint_owned)`; when the expired deadline
+    /// belongs to an outer frame the caller must not cancel its
+    /// termination. Returns whether this frame owned (and
+    /// acknowledged) an interruption.
+    fn pop(
+        &mut self,
+        sigint_owned: bool,
+        acknowledge: impl FnOnce(bool, bool, bool) -> bool,
+    ) -> bool {
         self.popped = true;
-        let mut timer = self.monitor.state.lock().unwrap();
-        // Acknowledge this frame's request before pop makes the next
-        // deadline eligible. Never clear an interruption for an outer frame.
-        let timed_out = timer.frames.expired() == Some(self.index) && acknowledge();
+        let mut timer = lock_poison(&self.monitor.state);
+        let expired = timer.frames.expired();
+        let watchdog_owned = expired == Some(self.index);
+        let expired_by_other = expired.is_some_and(|owner| owner != self.index);
+        let owned = (watchdog_owned || sigint_owned)
+            && acknowledge(watchdog_owned, expired_by_other, sigint_owned);
         timer.frames.pop(self.index);
-        if self.thread.is_some() {
-            timer.running = false;
-        }
         self.monitor.changed.notify_one();
-        drop(timer);
-        if let Some(thread) = self.thread.take() {
-            thread.join().expect("VM deadline monitor");
-        }
-        timed_out
+        owned
     }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
         if !self.popped {
-            self.pop(|| false);
+            self.pop(false, |_, _, _| false);
         }
     }
 }
@@ -361,6 +492,7 @@ pub(crate) fn op_node_vm_run<'s>(
     options: v8::Local<'s, v8::Array>,
     target: v8::Local<'s, v8::Value>,
     timeout: u32,
+    sigint: bool,
 ) -> Option<v8::Local<'s, v8::Value>> {
     if !target.is_null() {
         vm_error(
@@ -378,27 +510,71 @@ pub(crate) fn op_node_vm_run<'s>(
     let state = state(scope);
     let options = DisplayOptions::read(scope, options)?;
     let origin = origin(scope, &state, &options)?;
-    let mut frame = state.enter(scope, timeout)?;
+    if sigint {
+        state.sigint.arm(scope.thread_safe_handle());
+    }
+    let Some(mut frame) = state.enter(scope, timeout) else {
+        if sigint {
+            state.sigint.disarm();
+        }
+        return None;
+    };
+    let interrupted = Cell::new(false);
+    let timed_out;
     {
         v8::tc_scope!(let tc, scope);
         let result = v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc));
-        let timed_out = frame.pop(|| {
-            state.acknowledge_deadline(|| {
-                if tc.has_terminated() {
-                    tc.cancel_terminate_execution();
-                    tc.reset();
-                    true
-                } else {
-                    // Withdraw a pending stack-guard request without
-                    // resetting an ordinary result or exception. If V8 is
-                    // already terminating outside this TryCatch, leave it so.
-                    if !tc.is_execution_terminating() {
-                        tc.cancel_terminate_execution();
-                    }
-                    false
+        // Disarm (serialized under the SIGINT depth/handle mutexes)
+        // BEFORE pop inspects expiry or the acknowledge closure
+        // cancels termination: a signal arriving after script.run
+        // returned can no longer terminate later host JS with no
+        // TryCatch owner, and the snapshot is this frame's claim.
+        let sigint_owned_snapshot = sigint && state.sigint.disarm();
+        timed_out = frame.pop(
+            sigint_owned_snapshot,
+            |watchdog_owned, expired_by_other, sigint_owned| {
+                if expired_by_other {
+                    // The expired deadline belongs to an outer frame:
+                    // never cancel its termination here. The rethrow
+                    // below propagates it to the outer TryCatch, which
+                    // owns the acknowledgement.
+                    return false;
                 }
-            })
-        });
+                state.acknowledge_deadline(|| {
+                    if sigint_owned {
+                        interrupted.set(true);
+                        tc.cancel_terminate_execution();
+                        if tc.has_terminated() {
+                            tc.reset();
+                        }
+                        state.sigint.clear_fired();
+                        return true;
+                    }
+                    if tc.has_terminated() {
+                        tc.cancel_terminate_execution();
+                        tc.reset();
+                        true
+                    } else if watchdog_owned {
+                        // NVM-03: the watchdog fired after script.run returned
+                        // but before pop acknowledged it, so this TryCatch
+                        // never saw a termination exception while the isolate
+                        // is terminating. The termination is watchdog-owned
+                        // (expired == this frame); always cancel it so it
+                        // cannot terminate later host JS, and report timeout.
+                        tc.cancel_terminate_execution();
+                        true
+                    } else {
+                        // Withdraw a pending stack-guard request without
+                        // resetting an ordinary result or exception. If V8 is
+                        // already terminating outside this TryCatch, leave it so.
+                        if !tc.is_execution_terminating() {
+                            tc.cancel_terminate_execution();
+                        }
+                        false
+                    }
+                })
+            },
+        );
         if !timed_out {
             if tc.has_caught() {
                 if !tc.has_terminated()
@@ -418,6 +594,101 @@ pub(crate) fn op_node_vm_run<'s>(
             }
             return result;
         }
+    }
+    if interrupted.get() {
+        vm_error(
+            scope,
+            "ERR_SCRIPT_EXECUTION_INTERRUPTED",
+            "Script execution was interrupted by \"SIGINT\"",
+        );
+        return None;
+    }
+    vm_error(
+        scope,
+        "ERR_SCRIPT_EXECUTION_TIMEOUT",
+        "Script execution timed out",
+    );
+    None
+}
+
+/// Call a previously compiled VM function under a TryCatch so a SIGINT
+/// termination can be owned and converted instead of unwinding past the
+/// JS caller (used by the REPL's V8 sandbox path with breakOnSigint).
+#[op2(reentrant)]
+pub(crate) fn op_node_vm_call<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: v8::Local<'s, v8::Function>,
+    args: v8::Local<'s, v8::Array>,
+    sigint: bool,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let state = state(scope);
+    if sigint {
+        state.sigint.arm(scope.thread_safe_handle());
+    }
+    let Some(mut frame) = state.enter(scope, 0) else {
+        if sigint {
+            state.sigint.disarm();
+        }
+        return None;
+    };
+    let mut values = Vec::with_capacity(args.length() as usize);
+    for index in 0..args.length() {
+        values.push(
+            args.get_index(scope, index)
+                .unwrap_or_else(|| v8::undefined(scope).into()),
+        );
+    }
+    let interrupted = Cell::new(false);
+    let timed_out;
+    {
+        v8::tc_scope!(let tc, scope);
+        let receiver = v8::undefined(tc);
+        let result = function.call(tc, receiver.into(), &values);
+        // Disarm before pop/cancel, as in op_node_vm_run.
+        let sigint_owned_snapshot = sigint && state.sigint.disarm();
+        timed_out = frame.pop(
+            sigint_owned_snapshot,
+            |_watchdog_owned, expired_by_other, sigint_owned| {
+                if expired_by_other {
+                    return false;
+                }
+                state.acknowledge_deadline(|| {
+                    if sigint_owned {
+                        interrupted.set(true);
+                        tc.cancel_terminate_execution();
+                        if tc.has_terminated() {
+                            tc.reset();
+                        }
+                        state.sigint.clear_fired();
+                        return true;
+                    }
+                    if tc.has_terminated() {
+                        tc.cancel_terminate_execution();
+                        tc.reset();
+                        true
+                    } else {
+                        if !tc.is_execution_terminating() {
+                            tc.cancel_terminate_execution();
+                        }
+                        false
+                    }
+                })
+            },
+        );
+        if !timed_out {
+            if tc.has_caught() {
+                tc.rethrow();
+            }
+            return result;
+        }
+    }
+    if interrupted.get() {
+        vm_error(
+            scope,
+            "ERR_SCRIPT_EXECUTION_INTERRUPTED",
+            "Script execution was interrupted by \"SIGINT\"",
+        );
+        return None;
     }
     vm_error(
         scope,

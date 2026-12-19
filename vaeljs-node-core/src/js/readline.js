@@ -443,6 +443,9 @@
                 this.closed = false;
                 this._paused = false;
                 this._buffer = "";
+                this._pendingEscape = "";
+                this._discardingOversizedLine = false;
+                this._lastOversizedLineError = null;
                 this._sawCrAt = 0;
                 this._questionQueue = [];
                 this._decoder = new StringDecoder("utf8");
@@ -456,7 +459,8 @@
                 };
                 this._onEnd = () => {
                     if (this.closed) return;
-                    if (this._buffer.length > 0) {
+                    this._pendingEscape = "";
+                    if (!this._discardingOversizedLine && this._buffer.length > 0) {
                         const last = this._buffer;
                         this._buffer = "";
                         this._emitLine(last);
@@ -497,8 +501,250 @@
                 }
             }
 
+            _emitOversizedLineError() {
+                const err = makeNodeError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "Line exceeds the maximum length of " + RL_MAX_BUFFER_CHARS + " characters",
+                );
+                this._lastOversizedLineError = err;
+                if (typeof this.listenerCount === "function" && this.listenerCount("error") > 0) {
+                    this.emit("error", err);
+                } else {
+                    throw err;
+                }
+            }
+
             _feed(text) {
+                if (this.closed || typeof text !== "string") return;
+                if (this._pendingEscape.length > 0) {
+                    text = this._pendingEscape + text;
+                    this._pendingEscape = "";
+                }
+                // Terminal key handling (NREPL-24). In raw terminal mode
+                // control bytes must be decoded here rather than becoming
+                // line text: Ctrl+C emits "SIGINT" (clearing the partial
+                // line), Ctrl+D at an empty line closes (or, in REPL
+                // editor mode, finishes the buffer via a synthetic
+                // line), and editing escape sequences (arrows incl.
+                // history navigation, home/end/delete) drive _ttyKey.
+                // While a REPL `.load` is in flight (`_loadingFile`)
+                // input is verbatim source and none of this applies.
+                if (this.terminal && !this._loadingFile) {
+                    this._feedTerminal(text);
+                    return;
+                }
+                this._feedPlain(text);
+            }
+
+            // Index-based terminal decoding: the cursor advances through
+            // the chunk in place (no prefix re-feeding or quadratic
+            // slicing). Incomplete escape sequences at a chunk boundary
+            // are buffered in `_pendingEscape` and prepended to the next
+            // chunk by `_feed`.
+            _feedTerminal(text) {
+                let pos = 0;
+                // Cached next-occurrence positions keep the total scan
+                // strictly O(N): a character is re-searched only when
+                // its cached position has been passed, and -1 (absent
+                // from the rest of the chunk) stays -1 forever.
+                let next3 = rlStringIndexOf(text, "\x03", 0);
+                let next4 = rlStringIndexOf(text, "\x04", 0);
+                let nextEsc = rlStringIndexOf(text, "\x1b", 0);
+                while (pos < text.length) {
+                    if (this.closed) return;
+                    if (next3 !== -1 && next3 < pos) next3 = rlStringIndexOf(text, "\x03", pos);
+                    if (next4 !== -1 && next4 < pos) next4 = rlStringIndexOf(text, "\x04", pos);
+                    if (nextEsc !== -1 && nextEsc < pos) nextEsc = rlStringIndexOf(text, "\x1b", pos);
+                    let idx = -1;
+                    let ch = "";
+                    if (next3 !== -1 && (idx === -1 || next3 < idx)) { idx = next3; ch = "\x03"; }
+                    if (next4 !== -1 && (idx === -1 || next4 < idx)) { idx = next4; ch = "\x04"; }
+                    if (nextEsc !== -1 && (idx === -1 || nextEsc < idx)) { idx = nextEsc; ch = "\x1b"; }
+                    if (idx === -1) break;
+                    if (idx > pos) {
+                        this._feedTerminalText(rlStringSlice(text, pos, idx));
+                        if (this.closed) return;
+                        pos = idx;
+                    }
+                    if (ch === "\x03") {
+                        this._buffer = "";
+                        this.line = "";
+                        this.cursor = 0;
+                        this._discardingOversizedLine = false;
+                        this.emit("SIGINT");
+                        pos = idx + 1;
+                    } else if (ch === "\x04") {
+                        if (this.editorMode) {
+                            this._emitLine("\x04");
+                        } else if (this._buffer.length === 0 && this.line.length === 0) {
+                            this.close();
+                            return;
+                        }
+                        pos = idx + 1;
+                    } else {
+                        const parsed = parseNextKey(text, false, idx);
+                        if (parsed.incomplete) {
+                            this._pendingEscape = rlStringSlice(text, idx);
+                            return;
+                        }
+                        const editable = parsed && parsed.key
+                            && typeof parsed.key.name === "string"
+                            && (parsed.key.name === "up" || parsed.key.name === "down"
+                                || parsed.key.name === "left" || parsed.key.name === "right"
+                                || parsed.key.name === "home" || parsed.key.name === "end"
+                                || parsed.key.name === "delete");
+                        if (editable) {
+                            // While discarding an oversized line, ignore
+                            // every editing key: an Up-arrow must not
+                            // restore history into this.line (which the
+                            // next line would then emit).
+                            if (!this._discardingOversizedLine) {
+                                this._ttyKey(parsed.str, parsed.key);
+                                if (!this.closed) this._buffer = this.line;
+                            }
+                            pos = idx + parsed.consumed;
+                        } else if (
+                            rlStringSlice(text, idx + 1, idx + 2) === "["
+                            || rlStringSlice(text, idx + 1, idx + 2) === "O"
+                        ) {
+                            // Consume the full non-editable CSI/SS3
+                            // sequence instead of inserting its tail.
+                            pos = idx + parsed.consumed;
+                        } else {
+                            // Stray escape: drop the ESC byte only.
+                            pos = idx + 1;
+                        }
+                    }
+                }
+                if (pos < text.length && !this.closed) {
+                    this._feedTerminalText(rlStringSlice(text, pos));
+                }
+            }
+
+            // Ordinary raw-terminal text: characters insert at the
+            // cursor (not always at end of line), backspace (\x7f/\x08)
+            // deletes left of the cursor, and line terminators emit the
+            // whole line. An oversized line is discarded wholesale --
+            // never truncated to a tail that could execute as a
+            // different program -- and discard mode lasts until the
+            // next line delimiter.
+            _feedTerminalText(text) {
+                if (this.closed || text.length === 0) return;
+                let pos = 0;
+                if (this._sawCrAt > 0 && text.length > 0) {
+                    const sawAt = this._sawCrAt;
+                    this._sawCrAt = 0;
+                    if (
+                        rlCharCodeAt(text, 0) === 10
+                        && (this.crlfDelay === Infinity || rlDateNow() - sawAt <= this.crlfDelay)
+                    ) {
+                        pos = 1;
+                    }
+                }
+                // Cached next-occurrence positions keep the total scan
+                // strictly O(N): a character is re-searched only when
+                // its cached position has been passed, and -1 (absent
+                // from the rest of the chunk) stays -1 forever.
+                let nextNl = rlStringIndexOf(text, "\n", pos);
+                let nextCr = rlStringIndexOf(text, "\r", pos);
+                let nextLs = rlStringIndexOf(text, "\u2028", pos);
+                let nextPs = rlStringIndexOf(text, "\u2029", pos);
+                let nextDel = rlStringIndexOf(text, "\x7f", pos);
+                let nextBs = rlStringIndexOf(text, "\x08", pos);
+                while (pos < text.length) {
+                    if (this.closed) return;
+                    if (nextNl !== -1 && nextNl < pos) nextNl = rlStringIndexOf(text, "\n", pos);
+                    if (nextCr !== -1 && nextCr < pos) nextCr = rlStringIndexOf(text, "\r", pos);
+                    if (nextLs !== -1 && nextLs < pos) nextLs = rlStringIndexOf(text, "\u2028", pos);
+                    if (nextPs !== -1 && nextPs < pos) nextPs = rlStringIndexOf(text, "\u2029", pos);
+                    if (nextDel !== -1 && nextDel < pos) nextDel = rlStringIndexOf(text, "\x7f", pos);
+                    if (nextBs !== -1 && nextBs < pos) nextBs = rlStringIndexOf(text, "\x08", pos);
+                    if (this._discardingOversizedLine) {
+                        let didx = -1;
+                        let dcode = 0;
+                        if (nextNl !== -1 && (didx === -1 || nextNl < didx)) { didx = nextNl; dcode = rlCharCodeAt(text, nextNl); }
+                        if (nextCr !== -1 && (didx === -1 || nextCr < didx)) { didx = nextCr; dcode = rlCharCodeAt(text, nextCr); }
+                        if (nextLs !== -1 && (didx === -1 || nextLs < didx)) { didx = nextLs; dcode = rlCharCodeAt(text, nextLs); }
+                        if (nextPs !== -1 && (didx === -1 || nextPs < didx)) { didx = nextPs; dcode = rlCharCodeAt(text, nextPs); }
+                        if (didx === -1) return;
+                        this._discardingOversizedLine = false;
+                        // Clear editor state so no stale line content
+                        // can leak into the next line.
+                        this._buffer = "";
+                        this.line = "";
+                        this.cursor = 0;
+                        if (dcode === 13) {
+                            if (didx + 1 < text.length && rlCharCodeAt(text, didx + 1) === 10) {
+                                pos = didx + 2;
+                            } else {
+                                pos = didx + 1;
+                                this._sawCrAt = rlDateNow();
+                            }
+                        } else {
+                            pos = didx + 1;
+                        }
+                        continue;
+                    }
+                    let idx = -1;
+                    let kind = "";
+                    if (nextNl !== -1 && (idx === -1 || nextNl < idx)) { idx = nextNl; kind = "\n"; }
+                    if (nextCr !== -1 && (idx === -1 || nextCr < idx)) { idx = nextCr; kind = "\r"; }
+                    if (nextLs !== -1 && (idx === -1 || nextLs < idx)) { idx = nextLs; kind = "\u2028"; }
+                    if (nextPs !== -1 && (idx === -1 || nextPs < idx)) { idx = nextPs; kind = "\u2029"; }
+                    if (nextDel !== -1 && (idx === -1 || nextDel < idx)) { idx = nextDel; kind = "\x7f"; }
+                    if (nextBs !== -1 && (idx === -1 || nextBs < idx)) { idx = nextBs; kind = "\x08"; }
+                    const end = idx === -1 ? text.length : idx;
+                    if (end > pos) {
+                        const chunk = rlStringSlice(text, pos, end);
+                        this.line = rlStringSlice(this.line, 0, this.cursor)
+                            + chunk + rlStringSlice(this.line, this.cursor);
+                        this.cursor += chunk.length;
+                        this._buffer = this.line;
+                        pos = end;
+                        if (this.line.length > RL_MAX_BUFFER_CHARS) {
+                            this._discardingOversizedLine = true;
+                            this.line = "";
+                            this._buffer = "";
+                            this.cursor = 0;
+                            this._emitOversizedLineError();
+                            continue;
+                        }
+                        if (idx === -1) break;
+                    }
+                    if (idx === -1) break;
+                    if (kind === "\x7f" || kind === "\x08") {
+                        if (this.cursor > 0) {
+                            this.line = rlStringSlice(this.line, 0, this.cursor - 1)
+                                + rlStringSlice(this.line, this.cursor);
+                            this.cursor -= 1;
+                            this._buffer = this.line;
+                        }
+                        pos = idx + 1;
+                        continue;
+                    }
+                    const lineToEmit = this.line;
+                    this.line = "";
+                    this._buffer = "";
+                    this.cursor = 0;
+                    const code = rlCharCodeAt(text, idx);
+                    if (code === 13) {
+                        if (idx + 1 < text.length && rlCharCodeAt(text, idx + 1) === 10) {
+                            pos = idx + 2;
+                        } else {
+                            pos = idx + 1;
+                            this._sawCrAt = rlDateNow();
+                        }
+                    } else {
+                        pos = idx + 1;
+                    }
+                    this._emitLine(lineToEmit);
+                }
+            }
+
+            _feedPlain(text) {
                 const lines = [];
+                let oversizedLines = 0;
                 let start = 0;
                 if (this._sawCrAt > 0 && text.length > 0) {
                     const sawAt = this._sawCrAt;
@@ -512,20 +758,61 @@
                 }
                 let buffer = this._buffer;
                 let i = start;
+                // Cached next-occurrence positions (see _feedTerminalText):
+                // re-search only when a cached position has been passed;
+                // -1 stays -1 for the rest of the chunk.
+                let nextNl = rlStringIndexOf(text, "\n", i);
+                let nextCr = rlStringIndexOf(text, "\r", i);
+                let nextLs = rlStringIndexOf(text, "\u2028", i);
+                let nextPs = rlStringIndexOf(text, "\u2029", i);
+                if (this._discardingOversizedLine) {
+                    let didx = -1;
+                    let dcode = 0;
+                    if (nextNl !== -1 && (didx === -1 || nextNl < didx)) { didx = nextNl; dcode = rlCharCodeAt(text, nextNl); }
+                    if (nextCr !== -1 && (didx === -1 || nextCr < didx)) { didx = nextCr; dcode = rlCharCodeAt(text, nextCr); }
+                    if (nextLs !== -1 && (didx === -1 || nextLs < didx)) { didx = nextLs; dcode = rlCharCodeAt(text, nextLs); }
+                    if (nextPs !== -1 && (didx === -1 || nextPs < didx)) { didx = nextPs; dcode = rlCharCodeAt(text, nextPs); }
+                    if (didx === -1) {
+                        this._buffer = "";
+                        this.line = "";
+                        this.cursor = 0;
+                        return;
+                    }
+                    this._discardingOversizedLine = false;
+                    buffer = "";
+                    if (dcode === 13) {
+                        if (didx + 1 < text.length && rlCharCodeAt(text, didx + 1) === 10) {
+                            i = didx + 2;
+                        } else {
+                            i = didx + 1;
+                            this._sawCrAt = rlDateNow();
+                        }
+                    } else {
+                        i = didx + 1;
+                    }
+                    start = i;
+                }
                 while (i < text.length) {
+                    if (nextNl !== -1 && nextNl < i) nextNl = rlStringIndexOf(text, "\n", i);
+                    if (nextCr !== -1 && nextCr < i) nextCr = rlStringIndexOf(text, "\r", i);
+                    if (nextLs !== -1 && nextLs < i) nextLs = rlStringIndexOf(text, "\u2028", i);
+                    if (nextPs !== -1 && nextPs < i) nextPs = rlStringIndexOf(text, "\u2029", i);
                     let idx = -1;
                     let code = 0;
-                    const terminators = ["\n", "\r", "\u2028", "\u2029"];
-                    for (let t = 0; t < terminators.length; t++) {
-                        const cand = rlStringIndexOf(text, terminators[t], i);
-                        if (cand !== -1 && (idx === -1 || cand < idx)) {
-                            idx = cand;
-                            code = rlCharCodeAt(text, cand);
-                        }
-                    }
+                    if (nextNl !== -1 && (idx === -1 || nextNl < idx)) { idx = nextNl; code = rlCharCodeAt(text, nextNl); }
+                    if (nextCr !== -1 && (idx === -1 || nextCr < idx)) { idx = nextCr; code = rlCharCodeAt(text, nextCr); }
+                    if (nextLs !== -1 && (idx === -1 || nextLs < idx)) { idx = nextLs; code = rlCharCodeAt(text, nextLs); }
+                    if (nextPs !== -1 && (idx === -1 || nextPs < idx)) { idx = nextPs; code = rlCharCodeAt(text, nextPs); }
                     if (idx === -1) break;
                     const seg = rlStringSlice(text, start, idx);
-                    rlArrayPush(lines, buffer.length > 0 ? buffer + seg : seg);
+                    const completed = buffer.length > 0 ? buffer + seg : seg;
+                    if (completed.length > RL_MAX_BUFFER_CHARS) {
+                        // Discard the whole oversized line; never emit
+                        // a truncated tail as a different program.
+                        oversizedLines += 1;
+                    } else {
+                        rlArrayPush(lines, completed);
+                    }
                     buffer = "";
                     if (code === 13) {
                         if (idx + 1 < text.length && rlCharCodeAt(text, idx + 1) === 10) {
@@ -543,7 +830,9 @@
                     buffer += rlStringSlice(text, start);
                 }
                 if (buffer.length > RL_MAX_BUFFER_CHARS) {
-                    buffer = rlStringSlice(buffer, buffer.length - RL_MAX_BUFFER_CHARS);
+                    this._discardingOversizedLine = true;
+                    buffer = "";
+                    oversizedLines += 1;
                 }
                 this._buffer = buffer;
                 this.line = buffer;
@@ -557,6 +846,9 @@
                         return;
                     }
                 }
+                for (let oi = 0; oi < oversizedLines; oi++) {
+                    this._emitOversizedLineError();
+                }
                 this.line = this._buffer;
                 this.cursor = this._buffer.length;
             }
@@ -564,6 +856,17 @@
             _ttyKey(str, key) {
                 if (this.closed || !key || typeof key !== "object") return;
                 const name = key.name;
+                // Defense in depth for the write()/keypress paths:
+                // editing keys are ignored while discarding an
+                // oversized line (see _feedTerminal).
+                if (this._discardingOversizedLine && typeof name === "string"
+                    && (name === "up" || name === "down" || name === "left" || name === "right"
+                        || name === "home" || name === "end" || name === "delete"
+                        || name === "backspace" || name === "tab" || name === "insert"
+                        || name === "pageup" || name === "pagedown" || name === "clear"
+                        || (key.ctrl && (name === "a" || name === "e" || name === "u" || name === "k")))) {
+                    return;
+                }
                 if (key.ctrl && name === "c") {
                     this.close();
                     return;
@@ -671,20 +974,23 @@
                         this.cursor = this.line.length;
                         return;
                     case "up":
+                        // History is most-recent-first: Up walks toward
+                        // older entries (index increases), Down back
+                        // toward the newest and finally the empty line.
                         if (this.history.length > 0) {
-                            if (this._historyIndex === -1) this._historyIndex = this.history.length - 1;
-                            else this._historyIndex = mathMax(0, this._historyIndex - 1);
+                            if (this._historyIndex === -1) this._historyIndex = 0;
+                            else this._historyIndex = mathMin(this.history.length - 1, this._historyIndex + 1);
                             this.line = this.history[this._historyIndex];
                             this.cursor = this.line.length;
                         }
                         return;
                     case "down":
                         if (this._historyIndex !== -1) {
-                            this._historyIndex += 1;
-                            if (this._historyIndex >= this.history.length) {
+                            if (this._historyIndex === 0) {
                                 this._historyIndex = -1;
                                 this.line = "";
                             } else {
+                                this._historyIndex -= 1;
                                 this.line = this.history[this._historyIndex];
                             }
                             this.cursor = this.line.length;

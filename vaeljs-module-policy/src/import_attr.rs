@@ -136,7 +136,10 @@ pub fn validate_attributes<'a>(
 /// Refuses import attributes on built-in and host specifiers.
 ///
 /// `vael:` and `node:` are matched case-insensitively on the scheme. A
-/// `vael-host-native:` specifier is internal and is also refused.
+/// `vael-host-native:` specifier is internal and is also refused, as is
+/// `vael-npm-cjs:` (the internal confined-CommonJS runtime), so a typed
+/// `import("vael-npm-cjs:runtime", { with: { type: "text" } })` is
+/// always rejected instead of falling through to filesystem probing.
 pub fn reject_builtin_attribute(
     specifier: &str,
     kind: ImportAttrKind,
@@ -159,6 +162,7 @@ pub fn is_builtin_or_host_specifier(specifier: &str) -> bool {
     scheme_is(specifier, "vael")
         || scheme_is(specifier, "node")
         || scheme_is(specifier, "vael-host-native")
+        || scheme_is(specifier, "vael-npm-cjs")
 }
 
 fn scheme_is(specifier: &str, scheme: &str) -> bool {
@@ -738,6 +742,28 @@ mod tests {
         );
         assert!(split_typed_module_name("/tmp/mod.js").is_none());
         assert!(reject_forged_typed_name(&name).is_err());
+    }
+
+    #[test]
+    fn npm_cjs_runtime_specifier_rejects_import_attributes() {
+        // R3-L2: the internal CJS runtime is a host specifier, so a
+        // typed import of it fails closed at attribute validation and
+        // never reaches filesystem probing.
+        for specifier in ["vael-npm-cjs:runtime", "VAEL-NPM-CJS:runtime"] {
+            assert!(is_builtin_or_host_specifier(specifier), "{specifier}");
+            for kind in [
+                ImportAttrKind::Json,
+                ImportAttrKind::Text,
+                ImportAttrKind::Bytes,
+            ] {
+                assert!(
+                    reject_builtin_attribute(specifier, kind).is_err(),
+                    "{specifier} {kind:?}"
+                );
+            }
+        }
+        assert!(reject_builtin_attribute("npm:example@1.0.0", ImportAttrKind::Text).is_ok());
+        assert!(reject_builtin_attribute("./data.txt", ImportAttrKind::Text).is_ok());
     }
 
     #[test]

@@ -1111,6 +1111,7 @@ const VM_EXPORTS: &[&str] = &[
     "runInNewContext",
     "runInThisContext",
     "compileFunction",
+    "measureMemory",
     "constants",
 ];
 const PUNYCODE_EXPORTS: &[&str] = &[

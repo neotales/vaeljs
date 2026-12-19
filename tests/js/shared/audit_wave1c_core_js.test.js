@@ -693,9 +693,10 @@ test("audit wave1c async_hooks, vm, and repl", async () => {
         (err) => err && err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT",
     );
     const inheritedBreak = Object.create({ breakOnSigint: true });
+    assert.strictEquals(vm.runInThisContext("1", inheritedBreak), 1);
     nodeAssertLegacy.throws(
-        () => vm.runInThisContext("1", inheritedBreak),
-        (err) => err && err.code === "ERR_NOT_IMPLEMENTED",
+        () => vm.runInThisContext("1", Object.create({ breakOnSigint: "yes" })),
+        (err) => err && err.code === "ERR_INVALID_ARG_TYPE",
     );
     assert.strictEquals(
         vm.runInThisContext("2", Object.create({ get timeout() { throw new Error("getter"); } })),

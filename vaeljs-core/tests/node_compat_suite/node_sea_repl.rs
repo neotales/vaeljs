@@ -143,8 +143,9 @@ let text = await collect(server, output, () => {});
 assert.ok(text.includes("1\n"), text);
 assert.ok(text.includes("2\n"), text);
 
+const exited = new Promise((resolve) => server.once("exit", resolve));
 server.close();
-await new Promise((resolve) => server.once("exit", resolve));
+await exited;
 "#;
     run_with_options(RuntimeOptions::new(), source).expect("node:repl basic");
 }

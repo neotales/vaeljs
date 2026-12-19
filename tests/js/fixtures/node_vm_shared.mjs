@@ -29,8 +29,17 @@ assert.throws(() => new Script("é".repeat(524289)), { code: "ERR_OUT_OF_RANGE" 
 assert.throws(() => new Script("", { filename: "x".repeat(4097) }), { code: "ERR_OUT_OF_RANGE" });
 assert.throws(() => runInThisContext("", { timeout: 0 }), { code: "ERR_OUT_OF_RANGE" });
 assert.throws(() => runInThisContext("", { timeout: 2 ** 32 }), { code: "ERR_OUT_OF_RANGE" });
-assert.throws(() => runInThisContext("", { breakOnSigint: true }), { code: "ERR_NOT_IMPLEMENTED" });
+assert.equal(runInThisContext("2", { breakOnSigint: true }), 2);
+assert.equal(runInThisContext("2", Object.create({ breakOnSigint: true })), 2);
+assert.throws(() => runInThisContext("2", { breakOnSigint: "yes" }), { code: "ERR_INVALID_ARG_TYPE" });
 assert.equal(runInThisContext("2", Object.create({ get timeout() { throw new Error("inherited"); } })), 2);
+assert.throws(() => runInThisContext("for (;;) {}", Object.create({ timeout: 30 })), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+assert.throws(() => vm.isContext(() => {}), { code: "ERR_INVALID_ARG_TYPE" });
+assert.throws(() => new Script("1", () => {}), { code: "ERR_INVALID_ARG_TYPE" });
+assert.throws(() => runInThisContext("1", () => {}), { code: "ERR_INVALID_ARG_TYPE" });
+assert.throws(() => compileFunction("return 1", [], { contextExtensions: [function() {}] }), { code: "ERR_INVALID_ARG_TYPE" });
+assert.equal(typeof vm.measureMemory, "function");
+await assert.rejects(vm.measureMemory(), { code: "ERR_NOT_IMPLEMENTED" });
 assert.equal(compileFunction("return x + y;", ["x", "y"])(2, 5), 7);
 assert.equal(compileFunction("return λ;", ["λ"])(7), 7);
 assert.throws(() => compileFunction("return 1", ["x, y"]), SyntaxError);

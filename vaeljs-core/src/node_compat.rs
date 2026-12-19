@@ -28,7 +28,9 @@ use crate::node_ffi::{
     op_node_ffi_to_array_buffer, op_node_ffi_to_string, op_node_ffi_unregister_callback,
     op_node_ffi_write,
 };
-use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
+use crate::node_vm::{
+    op_node_vm_call, op_node_vm_check, op_node_vm_compile_function, op_node_vm_run,
+};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
 use deno_core::JsBuffer;
@@ -8773,6 +8775,7 @@ deno_core::extension!(
         op_node_vm_check,
         op_node_vm_run,
         op_node_vm_compile_function,
+        op_node_vm_call,
         op_node_v8_spaces,
         op_node_v8_code,
         op_node_v8_clone,
@@ -10358,6 +10361,7 @@ const VM_EXPORTS: &[FastStaticString] = &[
     ascii_str!("runInNewContext"),
     ascii_str!("runInThisContext"),
     ascii_str!("compileFunction"),
+    ascii_str!("measureMemory"),
     ascii_str!("constants"),
 ];
 
@@ -11130,6 +11134,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         vmCheck: ops.op_node_vm_check,
         vmRun: ops.op_node_vm_run,
         vmCompileFunction: ops.op_node_vm_compile_function,
+        vmCall: ops.op_node_vm_call,
         seaIsSea: ops.op_node_sea_is_sea,
         seaGetAssetKeys: ops.op_node_sea_get_asset_keys,
         seaGetRawAsset: (key) => {{

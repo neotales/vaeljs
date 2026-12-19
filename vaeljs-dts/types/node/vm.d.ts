@@ -1,6 +1,9 @@
 /**
  * Synchronous JavaScript compilation and execution. QuickJS also supports fresh
- * same-heap realms; V8 rejects cross-realm operations with `ERR_NOT_IMPLEMENTED`.
+ * same-heap realms; V8 has no guest realms (the embedder cannot safely
+ * enter bare contexts) and rejects `createContext`, `runInContext`,
+ * `runInNewContext`, `Script.runInContext`/`runInNewContext`, and
+ * `compileFunction({ parsingContext })` with `ERR_NOT_IMPLEMENTED`.
  * This is not a security sandbox. Objects and callbacks carry their own authority.
  * @since 0.0.0-alpha.15
  */
@@ -8,7 +11,10 @@ declare module "node:vm" {
   import type { Buffer } from "node:buffer";
 
   export interface ContextOptions {
+    /** Human-readable context label retained on the realm and used in
+     * script-origin diagnostics (QuickJS). */
     name?: string;
+    /** Human-readable context origin, retained with `name` (QuickJS). */
     origin?: string;
     /** Restrictions that cannot be enforced are rejected. */
     codeGeneration?: { strings?: boolean; wasm?: boolean };
@@ -33,7 +39,16 @@ declare module "node:vm" {
     /** Synchronous deadline in milliseconds (integer, 1 through 4294967295). */
     timeout?: number;
     displayErrors?: boolean;
-    /** `true` throws `ERR_NOT_IMPLEMENTED`. */
+    /**
+     * When `true`, an OS SIGINT during synchronous execution interrupts
+     * the script with `ERR_SCRIPT_EXECUTION_INTERRUPTED` instead of
+     * terminating the process. Nested armed runs share one
+     * reference-counted OS subscription. On Lite wasm32 builds
+     * (where no OS SIGINT subscription exists), or when the OS
+     * subscription fails, requesting `breakOnSigint: true` fails
+     * closed with `ERR_NOT_IMPLEMENTED` instead of running
+     * uninterruptible.
+     */
     breakOnSigint?: boolean;
   }
 
@@ -80,7 +95,7 @@ declare module "node:vm" {
      */
     runInContext(context: object, options?: RunningScriptOptions): any;
     /**
-     * Each new QuickJS context uses one of 32 lifetime realm slots per runtime,
+     * Each new QuickJS context uses one of 128 lifetime realm slots per runtime,
      * even if the script throws. Once exhausted, new contexts throw
      * `ERR_VM_CONTEXT_LIMIT`. Use `createContext` and `runInContext` to reuse a context.
      * @example
@@ -110,7 +125,7 @@ declare module "node:vm" {
    * ```
    */
   export function createScript(code: string, options?: ScriptOptions | string): Script;
-  /** Returns the same sandbox. QuickJS only; 32 lifetime realms per runtime.
+  /** Returns the same sandbox. QuickJS only; 128 lifetime realms per runtime.
    * @example
    * ```ts
    * import { createContext } from "node:vm";
@@ -125,13 +140,16 @@ declare module "node:vm" {
    * ```
    */
   export function createContext(sandbox?: typeof constants.DONT_CONTEXTIFY, options?: ContextOptions): object;
-  /** @example
+  /**
+   * Whether `value` is a contextified sandbox. Throws
+   * `ERR_INVALID_ARG_TYPE` for non-objects and functions (Node parity).
+   * @example
    * ```ts
    * import { isContext } from "node:vm";
    * isContext({}); // false
    * ```
    */
-  export function isContext(value: object): boolean;
+  export function isContext(value: unknown): boolean;
   /** @example
    * ```ts
    * import { runInThisContext } from "node:vm";
@@ -151,9 +169,12 @@ declare module "node:vm" {
     options?: (ScriptOptions & RunningScriptOptions) | string,
   ): any;
   /**
-   * Each new QuickJS context uses one of 32 lifetime realm slots per runtime,
+   * Each new QuickJS context uses one of 128 lifetime realm slots per runtime,
    * even if the script throws. Once exhausted, new contexts throw
    * `ERR_VM_CONTEXT_LIMIT`. Use `createContext` and `runInContext` to reuse a context.
+   * Compile-once note: the one-shot `runIn*Context` helpers compile the
+   * source exactly once; `Script` instances compile eagerly in the
+   * constructor and recompile on each run (no code cache is retained).
    * @example
    * ```ts
    * import { runInNewContext } from "node:vm";
@@ -177,6 +198,22 @@ declare module "node:vm" {
     options?: CompileFunctionOptions,
   ): (...args: any[]) => any;
 
+  /**
+   * Measure memory of contexts. Neither engine can attribute heap
+   * usage to individual contexts yet, so the returned promise rejects
+   * with `ERR_NOT_IMPLEMENTED` instead of inventing numbers.
+   * @example
+   * ```ts
+   * import { measureMemory } from "node:vm";
+   * await measureMemory().catch((error) => error.code); // "ERR_NOT_IMPLEMENTED"
+   * ```
+   */
+  export function measureMemory(options?: {
+    mode?: string;
+    context?: object;
+    contexts?: object[];
+  }): Promise<{ total: number; contexts: Array<{ total: number }> }>;
+
   const vm: {
     Script: typeof Script;
     createScript: typeof createScript;
@@ -186,6 +223,7 @@ declare module "node:vm" {
     runInNewContext: typeof runInNewContext;
     runInThisContext: typeof runInThisContext;
     compileFunction: typeof compileFunction;
+    measureMemory: typeof measureMemory;
     constants: typeof constants;
   };
   export default vm;

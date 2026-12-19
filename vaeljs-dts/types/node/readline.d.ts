@@ -222,6 +222,14 @@ declare module "node:readline" {
     readonly line: string;
     /** Current cursor offset within `line`. @since 0.0.0-alpha.2 */
     readonly cursor: number;
+    /** Whether the interface has been closed. @since 0.0.0-alpha.2 */
+    readonly closed: boolean;
+    /** History entries, most recent first. @since 0.0.0-alpha.2 */
+    history: string[];
+    /** Maximum number of retained history entries. @since 0.0.0-alpha.2 */
+    historySize: number;
+    /** Whether duplicate history entries are removed on insert. @since 0.0.0-alpha.2 */
+    removeHistoryDuplicates: boolean;
 
     /**
      * Return the current prompt string.

@@ -1908,7 +1908,11 @@ pub struct Runtime {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination:
         Rc<std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>>,
-    #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+    // Read by the repl module when compiled in; kept unconditionally
+    // (node-compat native) because the VM SIGINT flag is wired from
+    // the same Arc in every node-compat build.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     repl_interrupt: Arc<AtomicBool>,
     lifecycle: LifecycleState,
     #[cfg_attr(not(feature = "vael-test"), allow(dead_code))]
@@ -2707,9 +2711,9 @@ impl Runtime {
         let interrupt_armed_cb = Rc::clone(&interrupt_armed);
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
-        #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let repl_interrupt = Arc::new(AtomicBool::new(false));
-        #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let repl_interrupt_cb = Arc::clone(&repl_interrupt);
         let mut interrupt_ticks = 0u64;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2728,7 +2732,7 @@ impl Runtime {
             {
                 return true;
             }
-            #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if repl_interrupt_cb.load(Ordering::Acquire) {
                 return true;
             }
@@ -2764,7 +2768,7 @@ impl Runtime {
             let exit = Rc::clone(&exit_state);
             let budget = Rc::clone(&interrupted);
             let worker = Rc::clone(&worker_termination);
-            Rc::new(crate::node_vm::VmState::new(
+            let vm_state = Rc::new(crate::node_vm::VmState::new(
                 &runtime,
                 &context,
                 vm_deadlines,
@@ -2777,7 +2781,15 @@ impl Runtime {
                             .as_ref()
                             .is_some_and(|signal| signal.is_terminated())
                 }),
-            ))
+            ));
+            // Wire the shared SIGINT interrupt flag used by the QuickJS
+            // interrupt handler (node:vm breakOnSigint, NREPL-21). The
+            // flag is part of node-compat VM plumbing, not the repl
+            // module feature: breaks must work (or fail closed) the
+            // same way in embedder runtimes built without `repl`.
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            vm_state.set_sigint_flag(Arc::clone(&repl_interrupt));
+            vm_state
         });
         context
             .with(|ctx| -> rquickjs::Result<()> {
@@ -3115,7 +3127,7 @@ impl Runtime {
             worker_termination,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_host,
-            #[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             repl_interrupt,
             lifecycle: LifecycleState::Fresh,
             test_filter,

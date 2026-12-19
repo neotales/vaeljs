@@ -498,8 +498,9 @@ input.write("x + 1\n");
 await evaluated;
 assert.ok(text.includes("41\n"), text);
 assert.ok(text.includes("42\n"), text);
+const exited = new Promise((resolve) => server.once("exit", resolve));
 server.close();
-await new Promise((resolve) => server.once("exit", resolve));
+await exited;
 "#;
     let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
     runtime

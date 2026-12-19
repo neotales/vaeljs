@@ -3234,3 +3234,148 @@ if (!res || !res.ok) throw new Error("isolation probe failed");
         "CJS Module.prototype preserves cross-instance parent/children/resolve isolation on Lite",
     );
 }
+
+/// R2-H1: a `.js` CJS module under require(esm) confinement cannot
+/// bypass that confinement with a dynamic `import("vael:*")`.
+/// Confinement is enforced by CJS-policy set membership (every
+/// loaded CJS referrer is tracked), never by `.cjs` suffix checks.
+#[test]
+fn r2_js_cjs_dynamic_import_vael_confined() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"r2-confined","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const esm = require("./esm.mjs");
+exports.esmOk = esm.value === 7;
+exports.probe = async function () {
+  try {
+    await import("vael:fs");
+    return "accepted";
+  } catch (err) {
+    return "rejected:" + String((err && err.code) || (err && err.message) || err);
+  }
+};
+"#,
+            ),
+            ("esm.mjs", "export const value = 7;\n"),
+        ],
+    );
+    lock_one(project.path(), "r2-confined", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const pkg = (await import("npm:r2-confined@1.0.0")).default;
+if (!pkg.esmOk) throw new Error("require(esm) precondition failed");
+const verdict = await pkg.probe();
+if (verdict === "accepted") throw new Error("vael:fs dynamic import from .js CJS was accepted");
+if (!verdict.startsWith("rejected:")) throw new Error("unexpected verdict " + verdict);
+"#,
+    )
+    .expect("R2-H1 .js CJS dynamic import stays confined");
+}
+
+/// R2-H2: a CJS body that breaks out of the module wrapper
+/// (`}); evil(); (function(){`) must throw SyntaxError at compile
+/// time with zero side effects -- the payload may never execute
+/// while the wrapper is being compiled under the module filename.
+#[test]
+fn r2_cjs_wrapper_breakout_never_executes() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"r2-pwn","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "}); globalThis.__pwned7a1 = 1; (function(){\n"),
+        ],
+    );
+    lock_one(project.path(), "r2-pwn", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+let caught = null;
+try {
+  await import("npm:r2-pwn@1.0.0");
+} catch (err) {
+  caught = err;
+}
+if (!caught) throw new Error("breakout payload was accepted");
+if (!(caught instanceof SyntaxError)) throw new Error("expected SyntaxError, got " + caught);
+if (globalThis.__pwned7a1 !== undefined) throw new Error("breakout payload executed");
+"#,
+    )
+    .expect("R2-H2 CJS wrapper breakout throws SyntaxError without executing");
+}
+
+/// R3-L2: a confined `npm://` CJS module performing a typed
+/// `import("vael-npm-cjs:runtime", { with: { type: "text" } })` fails
+/// closed at the attribute/specifier guard, before any resolution can
+/// probe the host working directory as a file path. A sentinel file
+/// named after the specifier is planted in the package directory
+/// (the test process working directory): if resolution fell through
+/// to the filesystem it would be read and the import would succeed.
+#[test]
+fn r3_typed_runtime_import_from_confined_cjs_fails_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"r3-runtime","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const esm = require("./esm.mjs");
+exports.esmOk = esm.value === 7;
+exports.probe = async function () {
+  try {
+    const mod = await import("vael-npm-cjs:runtime", { with: { type: "text" } });
+    return "accepted:" + String(mod && mod.default).slice(0, 32);
+  } catch (err) {
+    return "rejected:" + String((err && err.code) || (err && err.message) || err);
+  }
+};
+"#,
+            ),
+            ("esm.mjs", "export const value = 7;\n"),
+        ],
+    );
+    lock_one(project.path(), "r3-runtime", "1.0.0", &sri, &tree);
+    let sentinel = Path::new(env!("CARGO_MANIFEST_DIR")).join("vael-npm-cjs:runtime");
+    let planted = fs::write(&sentinel, "sentinel-from-cwd\n").is_ok();
+    let result = run(
+        project.path(),
+        cache.path(),
+        r#"
+const pkg = (await import("npm:r3-runtime@1.0.0")).default;
+if (!pkg.esmOk) throw new Error("require(esm) precondition failed");
+const verdict = await pkg.probe();
+if (verdict.startsWith("accepted:")) throw new Error("typed runtime import was accepted: " + verdict);
+if (!verdict.startsWith("rejected:")) throw new Error("unexpected verdict " + verdict);
+if (verdict.includes("sentinel-from-cwd")) throw new Error("host CWD was probed: " + verdict);
+"#,
+    );
+    if planted {
+        let _ = fs::remove_file(&sentinel);
+    }
+    result.expect("R3-L2 typed vael-npm-cjs:runtime import from confined CJS fails closed");
+}

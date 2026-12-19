@@ -67,6 +67,10 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const NativeSyntaxErrorProto = SyntaxError.prototype;
     const jsonParse = JSON.parse;
     const npmFilePath = objectHasOwn(cjsHost, "npmFilePath") ? cjsHost.npmFilePath : null;
+    const evalFunctionWithFilename = objectHasOwn(cjsHost, "evalFunctionWithFilename")
+        && typeof cjsHost.evalFunctionWithFilename === "function"
+        ? cjsHost.evalFunctionWithFilename
+        : null;
     const NativeError = Error;
     const NativeProxy = Proxy;
     const NativeURL = typeof URL === "function" ? URL : undefined;
@@ -509,6 +513,68 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             }
         }
         function factoryFor(wrapper, closing) {
+            const bodyText = wrapper + body + "\n//# sourceURL=" + sourceUrl + closing;
+            // Validate the user's body itself, directly as the
+            // FunctionBody of the inner CJS parameters, BEFORE it is
+            // spliced into the capability wrappers below. A body such
+            // as `} + (globalThis.__pwned = 1) && function(){` (or the
+            // triple-brace form closing every wrapper) changes the
+            // single outer function's bytecode / is not a single
+            // function literal, so this throws SyntaxError with zero
+            // side effects; a declaration-parse check would accept the
+            // first form as a declaration plus an expression statement.
+            // Only a body that cannot close its own function is then
+            // spliced into the nested wrappers, where it likewise
+            // cannot close the inner braces and stay inside an outer
+            // function. The validated result is discarded: on Lite the
+            // host proves the outer bytecode of the wrapped script
+            // against a clean empty template before executing the
+            // already-compiled value, and on V8 the Function
+            // constructor does not execute a body at construction.
+            // (QuickJS's own Function constructor splices and would
+            // execute a breakout payload, so it is never used to
+            // validate on Lite.)
+            const validationBody = body + "\n//# sourceURL=" + sourceUrl + "\n";
+            // Where the host can eval under an explicit filename (Lite),
+            // compile the wrapper under the module's own filename so
+            // dynamic import() inside the CJS body uses the module as
+            // its referrer instead of `<input>` (NVM-06).
+            if (evalFunctionWithFilename !== null && sourceUrl.length > 0) {
+                evalFunctionWithFilename(
+                    ["exports", "require", "module", "__filename", "__dirname"],
+                    validationBody,
+                    sourceUrl,
+                );
+                return evalFunctionWithFilename(
+                    [
+                        "Buffer",
+                        "process",
+                        "global",
+                        "setTimeout",
+                        "clearTimeout",
+                        "setInterval",
+                        "clearInterval",
+                        "setImmediate",
+                        "clearImmediate",
+                    ],
+                    bodyText,
+                    sourceUrl,
+                );
+            }
+            if (evalFunctionWithFilename === null) {
+                // V8 host (no verified compile binding): the Function
+                // constructor validates a single function literal
+                // without executing it, which rejects the same
+                // breakout bodies above.
+                new NativeFunction(
+                    "exports",
+                    "require",
+                    "module",
+                    "__filename",
+                    "__dirname",
+                    validationBody,
+                );
+            }
             return new NativeFunction(
                 "Buffer",
                 "process",
@@ -519,7 +585,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 "clearInterval",
                 "setImmediate",
                 "clearImmediate",
-                wrapper + body + "\n//# sourceURL=" + sourceUrl + closing,
+                bodyText,
             );
         }
         try {

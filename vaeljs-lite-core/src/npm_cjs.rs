@@ -39,6 +39,12 @@ const REQUIRE_ESM_MAX_FILES: usize = 64;
 /// is not the root and must go through `resolve_from_npm_referrer`.
 pub(crate) struct RequireEsmScope {
     confined_urls: RefCell<HashSet<String>>,
+    /// Canonical referrer of every CJS module loaded through
+    /// `load_source`/`evalFunctionWithFilename`, regardless of extension
+    /// (`.js`, `.cjs`, `.CJS`, or extensionless). Loader confinement
+    /// is enforced by membership in this set, never by checking the
+    /// referrer's filename suffix.
+    loaded_cjs: RefCell<HashSet<String>>,
     active_root: RefCell<Option<String>>,
     npm_cjs_loaded: std::cell::Cell<bool>,
 }
@@ -47,6 +53,7 @@ impl RequireEsmScope {
     fn new() -> Self {
         Self {
             confined_urls: RefCell::new(HashSet::new()),
+            loaded_cjs: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
             npm_cjs_loaded: std::cell::Cell::new(false),
         }
@@ -54,6 +61,19 @@ impl RequireEsmScope {
 
     pub(crate) fn confines(&self, referrer: &str) -> bool {
         referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
+    }
+
+    /// Record a loaded CJS module's canonical referrer (the id its
+    /// wrapper is evaluated under).
+    pub(crate) fn note_cjs_module(&self, id: &str) {
+        let mut loaded = self.loaded_cjs.borrow_mut();
+        loaded.insert(id.to_owned());
+        loaded.insert(strip_verbatim_disk_prefix(id).to_owned());
+    }
+
+    pub(crate) fn confines_loaded_cjs(&self, referrer: &str) -> bool {
+        let loaded = self.loaded_cjs.borrow();
+        loaded.contains(referrer) || loaded.contains(strip_verbatim_disk_prefix(referrer))
     }
 
     #[cfg(feature = "npm")]
@@ -465,6 +485,7 @@ fn load_source(policy: &NpmCjsPolicy, id: &str) -> Result<String, HostError> {
                 message,
             })?;
             policy.require_esm.note_npm_cjs_loaded();
+            policy.require_esm.note_cjs_module(id);
             return String::from_utf8(bytes).map_err(|_| HostError {
                 code: "ERR_UNSUPPORTED",
                 message: "npm: CommonJS file is not valid UTF-8".to_owned(),
@@ -485,6 +506,7 @@ fn load_source(policy: &NpmCjsPolicy, id: &str) -> Result<String, HostError> {
         message: err.message,
     })?;
     policy.local_cjs_loaded.set(true);
+    policy.require_esm.note_cjs_module(id);
     Ok(source)
 }
 
@@ -624,6 +646,67 @@ pub(crate) fn instantiate<'js>(
         Function::new(ctx.clone(), move |ctx, id: String| {
             load_source(&policy_load, &id).map_err(|err| throw_coded(&ctx, err.code, &err.message))
         })?,
+    )?;
+    // Compile CJS wrappers under their module filename so dynamic
+    // import() inside a CJS module resolves with the module as referrer
+    // instead of QuickJS's `<input>` (NVM-06). Absent on V8, where the
+    // shared runtime falls back to the Function constructor.
+    let policy_eval_fn = Rc::clone(&policy);
+    host.set(
+        "evalFunctionWithFilename",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, params: rquickjs::Array<'js>, body: String, filename: String| {
+                if body.len() > 17 * 1024 * 1024 || filename.len() > 4096 || params.len() > 64 {
+                    return Err(throw_coded(
+                        &ctx,
+                        "ERR_OUT_OF_RANGE",
+                        "CJS wrapper source or filename exceeds its limit",
+                    ));
+                }
+                let mut param_names: Vec<String> = Vec::with_capacity(params.len());
+                for index in 0..params.len() {
+                    let param: String = params.get(index)?;
+                    // Internal wrapper parameters are fixed literals
+                    // from the JS runtime; refuse anything that could
+                    // splice out of the parameter list.
+                    if param.is_empty()
+                        || !param
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                    {
+                        return Err(throw_coded(
+                            &ctx,
+                            "ERR_INVALID_ARG_VALUE",
+                            "CJS wrapper parameter is not a simple identifier",
+                        ));
+                    }
+                    param_names.push(param);
+                }
+                let filename_c = std::ffi::CString::new(filename.clone()).map_err(|_| {
+                    throw_coded(
+                        &ctx,
+                        "ERR_INVALID_ARG_VALUE",
+                        "CJS module filename contains a NUL byte",
+                    )
+                })?;
+                // Compile-only outer-bytecode proof (see
+                // `eval_function_with_filename` in node_vm.rs): the
+                // wrapped script is never executed unless its outer
+                // bytecode is byte-for-byte the clean empty template,
+                // so a body that closes the wrapper and continues at
+                // script level throws SyntaxError with zero executed
+                // code. There is deliberately no unvalidated
+                // eval-under-filename binding beside this one.
+                policy_eval_fn.require_esm.note_cjs_module(&filename);
+                crate::node_vm::eval_function_with_filename(
+                    &ctx,
+                    &param_names,
+                    body.as_bytes(),
+                    &filename_c,
+                )
+            },
+        )?,
     )?;
     let policy_facade = Rc::clone(&policy);
     host.set(

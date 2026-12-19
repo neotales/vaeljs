@@ -5045,6 +5045,7 @@ const NODE_VM_EXPORTS: ModuleExports = ModuleExports {
         "runInNewContext",
         "runInThisContext",
         "compileFunction",
+        "measureMemory",
         "constants",
     ],
     has_default: true,

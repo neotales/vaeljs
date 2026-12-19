@@ -72,6 +72,67 @@ fn probe_embedder_slots() {
     eprintln!("embedder data fields: deno main={main_fields}, bare context={bare_fields}");
 }
 
+/// NREPL-08: with `node:vm` blocked, node:repl construction fails with a
+/// coded ERR_ACCESS_DENIED instead of a raw TypeError on undefined.
+#[test]
+fn vm_blocked_builtins_repl_fails_closed() {
+    let error = Runtime::with_options(
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:vm".to_string()]),
+    )
+    .unwrap()
+    .run_source(
+        "blocked_repl.mjs",
+        r#"
+import { PassThrough } from "node:stream";
+import { start } from "node:repl";
+start({ input: new PassThrough(), output: new PassThrough(), terminal: false });
+"#,
+    )
+    .expect_err("node:repl must fail closed when node:vm is blocked");
+    let text = error.to_string();
+    assert!(
+        text.contains("ERR_ACCESS_DENIED") || text.contains("blocked by policy"),
+        "{text}"
+    );
+}
+
+/// NVM-06 (V8 side): dynamic import() from a CJS module body works and
+/// resolves bare builtins like Node.
+#[test]
+fn vm_cjs_dynamic_import_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("entry.js"),
+        r#"
+module.exports = async () => {
+  const m = await import("node:path");
+  if (m.join("a", "b") !== require("node:path").join("a", "b")) {
+    throw new Error("join mismatch");
+  }
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.mjs"),
+        r#"
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const load = require("./entry.js");
+await load();
+"#,
+    )
+    .unwrap();
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_local_cjs_root(dir.path())
+            .with_bare_node_specifiers(true),
+    )
+    .unwrap()
+    .run_file(dir.path().join("main.mjs"))
+    .expect("CJS dynamic import");
+}
+
 #[test]
 fn vm_v8_subprocess_safety() {
     const NAME: &str = concat!(module_path!(), "::vm_v8_subprocess_safety");

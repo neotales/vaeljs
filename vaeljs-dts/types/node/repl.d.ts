@@ -91,7 +91,11 @@ declare module "node:repl" {
   export interface ReplHistoryOptions {
     /** Path to the history file; an empty string disables persistence. @since 0.0.0-alpha.17 */
     filePath?: string;
-    /** Maximum number of retained entries (default `1000`). @since 0.0.0-alpha.17 */
+    /**
+     * Maximum number of retained entries (default `1000`). Not silently
+     * clamped; retention is additionally bounded by an 8 MiB in-memory
+     * and on-disk byte budget. @since 0.0.0-alpha.17
+     */
     size?: number;
     /** Remove an older duplicate entry when the same line is evaluated. @since 0.0.0-alpha.17 */
     removeHistoryDuplicates?: boolean;
@@ -127,8 +131,53 @@ declare module "node:repl" {
     completer?: REPLCompleter;
     /** Evaluation mode (default `REPL_MODE_SLOPPY`). @since 0.0.0-alpha.17 */
     replMode?: typeof REPL_MODE_SLOPPY | typeof REPL_MODE_STRICT;
-    /** Abort the current evaluation on Ctrl+C. @since 0.0.0-alpha.17 */
+    /**
+     * Abort the current synchronous evaluation on SIGINT: the line
+     * fails with `ERR_SCRIPT_EXECUTION_INTERRUPTED` and the prompt
+     * returns instead of the process dying. On Lite wasm32 builds,
+     * or when the OS SIGINT subscription fails, evaluation fails
+     * closed with `ERR_NOT_IMPLEMENTED` instead of running
+     * uninterruptible.
+     * @since 0.0.0-alpha.17
+     */
     breakEvalOnSigint?: boolean;
+    /**
+     * Allow completers that may block the event loop (default
+     * `false`). When `false`, the default completer evaluates its
+     * guest-global lookup under a short (100 ms) VM deadline.
+     * @since 0.0.0-alpha.17
+     */
+    allowBlockingCompletions?: boolean;
+    /**
+     * Allow the `.load`/`.save` file commands and history persistence
+     * (default `true`). When `false`, file commands are rejected with
+     * `ERR_ACCESS_DENIED` and `setupHistory` reports the same code.
+     * @since 0.0.0-alpha.17
+     */
+    allowFileCommands?: boolean;
+    /**
+     * Confine `.load`/`.save`/`setupHistory` paths to this root
+     * directory (canonicalized once with `realpathSync` at
+     * construction). Paths outside it are rejected with
+     * `ERR_ACCESS_DENIED`; the check fails closed on any error and
+     * rejects any symbolic link on an existing path component below
+     * the root. `.load`/`.save` and history I/O go exclusively
+     * through a descriptor opened with `O_NOFOLLOW` on Unix (history
+     * files are created/forced to mode `0600`). On Unix `O_NOFOLLOW`
+     * protects only the final path component against symlink races
+     * (including dangling links, which fail at open); ancestor
+     * directory components are verified via `lstatSync`/`realpathSync`
+     * prior to open, so a concurrent ancestor directory swap
+     * between check and open is a documented limitation on Unix
+     * as well. On Windows `O_NOFOLLOW` is unavailable and
+     * confinement relies on the canonical-root and per-component
+     * `lstatSync`/`realpathSync` checks plus a final-component
+     * symlink reject, with no kernel-atomic fd anchoring -- a
+     * hostile process racing a component swap between check and
+     * open is not defended against on Windows.
+     * @since 0.0.0-alpha.17
+     */
+    fileCommandRoot?: string;
     /** Completion preview; accepted for compatibility. @since 0.0.0-alpha.17 */
     preview?: boolean;
     /** Handle evaluation errors without the default renderer. @since 0.0.0-alpha.17 */
@@ -175,13 +224,26 @@ declare module "node:repl" {
   /**
    * Interactive REPL server extending `readline.Interface`.
    *
-   * With `useGlobal: false` the default evaluator keeps each server's bindings
-   * in its own context. On V8 the evaluator uses
-   * `vm.compileFunction` with context extensions over the main global, so
-   * unqualified assignments such as `x = 1` fall through to `globalThis`
-   * instead of persisting on `repl.context`; `var`/`let`/`const` declarations
-   * do not persist either. On QuickJS the context is a native `node:vm` realm,
-   * so declarations and assignments persist on `repl.context`.
+   * With `useGlobal: false` each server keeps its declarations
+   * (`let`/`const`/`var`/`function`/`class`, including top-level-await
+   * declarations) and its undeclared assignments in its own context:
+   * on QuickJS the context is a native `node:vm` realm with true
+   * lexical identity (a closure from an earlier turn observes later
+   * reassignments of `let` bindings). On V8 the evaluator layers the
+   * context over the main realm with declaration persistence (stored
+   * by value on the context object, passed as parameters to later
+   * turns up to 255 persisted names, then resolved through the
+   * context extension object) and moves any new host globals a line
+   * creates into the context. V8 has no guest realm, however, so
+   * closure identity deliberately does NOT hold there: a function
+   * created in one turn captures that turn's bindings by value, and
+   * reassigning a `let` in a later turn does not update the earlier
+   * closure (where Node's REPL would return the new value). V8 REPL
+   * code also still runs with the host realm's intrinsics visible,
+   * so `globalThis` and `Object.prototype` are shared with the host
+   * and other servers - `useGlobal: false` on V8 is state isolation,
+   * not a security boundary. Close it by registering `exit`
+   * listeners before calling `close()`; close is synchronous.
    *
    * @example
    * ```ts
@@ -224,6 +286,14 @@ declare module "node:repl" {
     lines: string[] & { level: Array<{ line: number; depth: number }> };
     /** Evaluator, defaulting to the VM evaluator. @since 0.0.0-alpha.17 */
     eval: REPLEval;
+    /** Whether ANSI colors are emitted (from `useColors`/color depth, `NO_COLOR`-aware). @since 0.0.0-alpha.17 */
+    useColors: boolean;
+    /** Whether blocking completers are allowed. @since 0.0.0-alpha.17 */
+    allowBlockingCompletions: boolean;
+    /** Whether `.load`/`.save`/history file access is enabled. @since 0.0.0-alpha.17 */
+    allowFileCommands: boolean;
+    /** Root directory confining file commands, or `null` for none. @since 0.0.0-alpha.17 */
+    fileCommandRoot: string | null;
 
     /** @example
      * ```ts
@@ -249,7 +319,11 @@ declare module "node:repl" {
     );
 
     /**
-     * Load a history file and persist submitted lines.
+     * Load a history file and persist submitted lines. The file is
+     * opened once (`O_NOFOLLOW` on Unix, mode `0600`, forced with
+     * `fchmodSync` on Unix), read and rewritten exclusively through
+     * that descriptor, and never via a path-based fallback; a failed
+     * open disables persistence.
      *
      * @example
      * ```ts
@@ -436,6 +510,18 @@ declare module "node:repl" {
    * @since 0.0.0-alpha.17
    */
   export function start(options?: string | ReplOptions): REPLServer;
+  /**
+   * Legacy positional form: `start(prompt, stream, eval, useGlobal,
+   * ignoreUndefined, replMode)`. @since 0.0.0-alpha.17
+   */
+  export function start(
+    prompt?: string,
+    stream?: unknown,
+    eval_?: REPLEval,
+    useGlobal?: boolean,
+    ignoreUndefined?: boolean,
+    replMode?: typeof REPL_MODE_SLOPPY | typeof REPL_MODE_STRICT,
+  ): REPLServer;
 
   /**
    * Return whether `code` parses, using Node's `_=code` fallback.
@@ -448,7 +534,7 @@ declare module "node:repl" {
    * ```
    * @since 0.0.0-alpha.17
    */
-  export function isValidSyntax(code: string): boolean;
+  export function isValidSyntax(code?: unknown): boolean;
 
   const repl: {
     start: typeof start;

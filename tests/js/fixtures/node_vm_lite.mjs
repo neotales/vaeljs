@@ -114,6 +114,6 @@ await assert.rejects(
     vm.runInContext("Promise.resolve().then(createRequire.bind(undefined, targetFile))", host),
     { code: "ERR_UNSUPPORTED" },
 );
-for (let i = 4; i < 32; i++) vm.createContext({});
+for (let i = 4; i < 128; i++) vm.createContext({});
 assert.throws(() => vm.createContext({}), { code: "ERR_VM_CONTEXT_LIMIT" });
 assert.equal(vm.createContext(host), host);
