@@ -553,11 +553,22 @@ test("allowlisted symlinked applet preserves argv[0] on Unix (sync and async)", 
         // (dash/bash/zsh on glibc and macOS behave the same way). The
         // canonical target must be executed, but argv[0] must stay the
         // applet symlink path.
-        const target = nodePath.join(tmp, "multicall-bin");
-        fs.copyFileSync(source, target);
-        fs.chmodSync(target, 0o755);
         const applet = nodePath.join(tmp, "sh");
-        fs.symlinkSync(target, applet);
+        // vael:os names macOS "darwin"; accept "macos" too so this branch
+        // stays correct under either spelling.
+        if (platform === "darwin" || platform === "macos") {
+            // macOS (SIP/AMFI): copying an Apple platform-signed system
+            // binary (/bin/sh) to a temp path breaks code-signing
+            // execution and the child is SIGKILLed. Symlink directly to
+            // the source instead: canonicalize(applet) still resolves to
+            // /bin/sh (≠ applet), so argv[0] preservation is still tested.
+            fs.symlinkSync(source, applet);
+        } else {
+            const target = nodePath.join(tmp, "multicall-bin");
+            fs.copyFileSync(source, target);
+            fs.chmodSync(target, 0o755);
+            fs.symlinkSync(target, applet);
+        }
         const commands = { enabled: true, allowed: [applet] };
         const template = `$(${applet} -c 'printf %s "$0"')`;
         assert.strictEquals(expand(template, { commands }), applet);
