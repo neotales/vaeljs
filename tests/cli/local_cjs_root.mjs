@@ -48,9 +48,12 @@ if (argv[2] === "no-root") {
         throw new Error("nested JSON or CommonJS cache");
     }
     if (typeof load("node:path").join !== "function") throw new Error("node:path");
-    for (const id of ["./helper.cjs", "node:path"]) {
-        const paths = load.resolve.paths(id);
-        if (!Array.isArray(paths) || paths.length !== 0) throw new Error("resolve.paths");
+    if (load.resolve.paths("node:path") !== null) throw new Error("resolve.paths builtin");
+    const relPaths = load.resolve.paths("./helper.cjs");
+    if (!Array.isArray(relPaths) || relPaths.length !== 1
+        || typeof relPaths[0] !== "string" || relPaths[0].length === 0
+        || !relPaths[0].endsWith("project")) {
+        throw new Error("resolve.paths relative");
     }
     denied("ERR_UNSUPPORTED", () => load.resolve("./helper.cjs", { paths: ["."] }));
     denied("ERR_UNSUPPORTED", () => outside(import.meta.url));

@@ -3611,6 +3611,25 @@ try {
             throw new Error(`export parity mismatch for ${spec}`);
         }
         for (const key of parityKeys) {
+            if (spec === "node:module" && key === "_cache") {
+                // C4: the named ESM export `import { _cache } from
+                // "node:module"` is deliberately an inert empty
+                // null-prototype object, distinct from `Module._cache`
+                // (the `default._cache` here), which is gated to trusted
+                // local callers. It must NOT be identical to it.
+                if (
+                    !(
+                        Object.getPrototypeOf(ns._cache) === null &&
+                        Object.keys(ns._cache).length === 0 &&
+                        ns._cache !== ns.default._cache
+                    )
+                ) {
+                    throw new Error(
+                        "node:module _cache ESM export must be an inert empty null-prototype object distinct from Module._cache (C4)",
+                    );
+                }
+                continue;
+            }
             if (ns[key] !== ns.default[key]) {
                 throw new Error(`export ${spec}.${key} does not match default.${key}`);
             }

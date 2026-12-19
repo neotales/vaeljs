@@ -589,6 +589,15 @@
     let nextTickHead = 0;
     let nextTickCheckpointScheduled = false;
     function drainNextTickQueue() {
+        // Lite host hook: the Rust job-budget accounting exempts ONLY a
+        // strictly zero-work checkpoint job (no queued ticks, hence zero
+        // user callbacks ran) from the guest job budget. A checkpoint that
+        // executes any user `nextTick` callback is always charged, so an
+        // infinite `process.nextTick` reschedule loop still hits the job
+        // budget. Absent on V8.
+        if (nextTickHead >= nextTickQueue.length && typeof host.nextTickCheckpointEmpty === "function") {
+            host.nextTickCheckpointEmpty();
+        }
         nextTickCheckpointScheduled = false;
         try {
             while (nextTickHead < nextTickQueue.length) {

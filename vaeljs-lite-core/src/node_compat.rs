@@ -10499,6 +10499,26 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    // Internal empty nextTick checkpoint accounting (see
+    // `crate::runtime::NextTickCheckpointEmptyRuns`): `node_compat.js`
+    // calls this Rust-native callback only when a checkpoint job has zero
+    // queued ticks (zero user callbacks ran), so the job-budget accounting
+    // in `step_job` may exempt that strictly zero-work infrastructure job
+    // (bounded per drain). Checkpoints that run user callbacks never call
+    // it and are always charged. The callback is only reachable from the
+    // factory closure.
+    {
+        let empty_checkpoint_runs = Rc::new(std::cell::Cell::new(0usize));
+        let _ = ctx.store_userdata(crate::runtime::NextTickCheckpointEmptyRuns(Rc::clone(
+            &empty_checkpoint_runs,
+        )));
+        host.set(
+            "nextTickCheckpointEmpty",
+            Function::new(ctx.clone(), move |_ctx: Ctx<'js>| {
+                empty_checkpoint_runs.set(empty_checkpoint_runs.get().saturating_add(1));
+            })?,
+        )?;
+    }
     // `module.syncBuiltinESMExports()` backend (NMOD-05): re-set every
     // evaluated builtin module's named exports from its module object.
     host.set(

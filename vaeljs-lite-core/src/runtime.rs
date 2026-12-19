@@ -49,6 +49,12 @@ const JOB_BUDGET: usize = 100_000;
 /// Larger job budget for the `vael:test` runner, whose per-test observation and
 /// settle machinery uses several microtasks per registered test.
 const TEST_JOB_BUDGET: usize = 1_000_000;
+/// Maximum number of strictly zero-work `process.nextTick` checkpoint jobs
+/// exempted from [`JOB_BUDGET`] per `drain_jobs` call / drive turn (see
+/// `NextTickCheckpointEmptyRuns`). A checkpoint that ran any user callback
+/// is never exempted; beyond this cap, even empty checkpoints are charged,
+/// so repeated empty checkpoints can never bypass the job budget.
+const MAX_EXEMPT_EMPTY_CHECKPOINTS: usize = 64;
 
 /// Minimal fallback `console` installer used only when `vael-console` is
 /// opted out (`--no-default-features`). `vaeljs-lite-core` intentionally
@@ -1968,6 +1974,26 @@ pub(crate) struct ScriptExecArgv(pub Vec<String>);
     all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 unsafe impl<'js> rquickjs::JsLifetime<'js> for ScriptExecArgv {
+    type Changed<'to> = Self;
+}
+
+/// Counts internal `process.nextTick` checkpoint jobs that ran ZERO user
+/// callbacks. The `node_compat.js` factory enqueues one checkpoint job
+/// ahead of the first promise reaction (or wrapped `queueMicrotask`) in a
+/// turn so queued ticks drain before reactions; when such a checkpoint has
+/// no queued ticks it is empty infrastructure, not guest work, so
+/// [`step_job`] may exempt it from the guest job budget (bounded by
+/// [`MAX_EXEMPT_EMPTY_CHECKPOINTS`] per drain). A checkpoint that executes
+/// any user `nextTick` callback never bumps this counter and is always
+/// charged, so an infinite `process.nextTick` loop still hits the budget.
+/// Bumped only by the Rust-native `host.nextTickCheckpointEmpty` callback
+/// installed with the factory, never reachable from guest JS.
+#[cfg(feature = "node-compat")]
+pub(super) struct NextTickCheckpointEmptyRuns(pub Rc<Cell<usize>>);
+
+// SAFETY: This owns only a Rust counter, with no references to the JS context.
+#[cfg(feature = "node-compat")]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for NextTickCheckpointEmptyRuns {
     type Changed<'to> = Self;
 }
 
@@ -4329,11 +4355,13 @@ impl Runtime {
     }
 
     fn drain_jobs(&self, ctx: &Ctx<'_>, label: &str, jobs: &mut usize) -> Result<(), Error> {
+        let mut exempt_empty_checkpoints = 0usize;
         while is_job_pending(ctx) {
             step_job(
                 ctx,
                 label,
                 jobs,
+                &mut exempt_empty_checkpoints,
                 self.memory_limit.is_some(),
                 &self.oom_flag,
                 #[cfg(feature = "remote")]
@@ -5532,6 +5560,7 @@ fn step_job(
     ctx: &Ctx<'_>,
     module: &str,
     jobs: &mut usize,
+    exempt_empty_checkpoints: &mut usize,
     memory_limited: bool,
     oom_flag: &AtomicBool,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
@@ -5547,21 +5576,66 @@ fn step_job(
             jobs: *jobs,
         });
     }
+    #[cfg(feature = "node-compat")]
+    let checkpoints_before = ctx
+        .userdata::<NextTickCheckpointEmptyRuns>()
+        .map_or(0, |counter| counter.0.get());
     match execute_job(
         ctx,
         #[cfg(feature = "remote")]
         redactions,
     ) {
         JobStep::Ran => {
-            *jobs += 1;
+            // A strictly zero-work nextTick checkpoint job (see
+            // `NextTickCheckpointEmptyRuns`) ran no user callbacks and is
+            // infrastructure, not guest work: exempt it, but only up to
+            // `MAX_EXEMPT_EMPTY_CHECKPOINTS` per drain/turn. A checkpoint
+            // that ran any user callback never bumps the empty counter, so
+            // it is always charged; once the exemption cap is spent, even
+            // empty checkpoints are charged too.
+            #[cfg(feature = "node-compat")]
+            let is_empty_checkpoint = ctx
+                .userdata::<NextTickCheckpointEmptyRuns>()
+                .is_some_and(|counter| counter.0.get() > checkpoints_before);
+            #[cfg(not(feature = "node-compat"))]
+            let is_empty_checkpoint = false;
+            let exempt =
+                is_empty_checkpoint && *exempt_empty_checkpoints < MAX_EXEMPT_EMPTY_CHECKPOINTS;
+            if exempt {
+                *exempt_empty_checkpoints += 1;
+            } else {
+                *jobs += 1;
+            }
             if oom_flag.load(Ordering::Acquire) {
                 return Err(Error::MemoryLimitExceeded);
             }
             Ok(())
         }
         JobStep::Threw(message) => {
+            // A throwing job is guest work and is always charged, exactly
+            // like a successful one: it is never an exempt empty checkpoint
+            // (that counter only bumps on a zero-work `Ran` job). Without
+            // this charge, a throwing `queueMicrotask`/`process.nextTick`
+            // loop whose throws are swallowed by an `uncaughtException`
+            // listener would run forever with `*jobs` stuck below budget.
+            *jobs += 1;
             if oom_flag.load(Ordering::Acquire) || (memory_limited && is_oom_message(&message)) {
                 return Err(Error::MemoryLimitExceeded);
+            }
+            if *jobs > budget {
+                // Over budget: `NonConvergingJobs` is not a
+                // `Module` "uncaught exception in queued job" error, so
+                // `lite_try_uncaught_job_error` cannot swallow it into an
+                // `uncaughtException` listener. At exactly `budget` the
+                // throw below still surfaces as the JS error, and if the
+                // handler swallows it with more work pending, the guard at
+                // the top of the next `step_job` fires before another job
+                // runs — preserving "exactly the budget succeeds when the
+                // queue empties" while keeping the loop bounded.
+                return Err(Error::NonConvergingJobs {
+                    module: module.to_owned(),
+                    jobs: *jobs,
+                });
             }
             Err(Error::Module {
                 module: module.to_owned(),
@@ -5695,6 +5769,9 @@ fn step_drive_promise<'js>(
     let _ = (reactor, wait_in_place);
     #[cfg(target_arch = "wasm32")]
     let _ = (repl_cancel, repl_interactive_idle, repl_trailing_budget);
+    // Bounded count of exempted zero-work nextTick checkpoints for the
+    // current turn; reset wherever `jobs` resets for a fresh async turn.
+    let mut exempt_empty_checkpoints = 0usize;
     #[cfg(not(target_arch = "wasm32"))]
     let mut repl_trailing_deadline: Option<std::time::Instant> = None;
     let promise = promise_root.clone().restore(ctx).map_err(|error| {
@@ -5825,6 +5902,7 @@ fn step_drive_promise<'js>(
                 ctx,
                 module,
                 jobs,
+                &mut exempt_empty_checkpoints,
                 memory_limited,
                 oom_flag,
                 #[cfg(feature = "remote")]
@@ -5883,6 +5961,7 @@ fn step_drive_promise<'js>(
                     // microtasks are drained before the next completion is
                     // settled, rather than all completions sharing one turn.
                     *jobs = 0;
+                    exempt_empty_checkpoints = 0;
                     match event.kind {
                         crate::reactor::CompletionKind::Resolve(converter) => {
                             let Some(pending) =
@@ -6052,6 +6131,7 @@ fn step_drive_promise<'js>(
                             ctx,
                             module,
                             jobs,
+                            &mut exempt_empty_checkpoints,
                             memory_limited,
                             oom_flag,
                             #[cfg(feature = "remote")]
@@ -6095,6 +6175,7 @@ fn step_drive_promise<'js>(
                     ran_immediate_batch = true;
                     // Each immediate callback is a fresh asynchronous turn.
                     *jobs = 1;
+                    exempt_empty_checkpoints = 0;
                     let func = callback.restore(ctx).map_err(|error| {
                         map_module_error(
                             ctx,
@@ -6139,6 +6220,7 @@ fn step_drive_promise<'js>(
                             ctx,
                             module,
                             jobs,
+                            &mut exempt_empty_checkpoints,
                             memory_limited,
                             oom_flag,
                             #[cfg(feature = "remote")]
@@ -6167,6 +6249,7 @@ fn step_drive_promise<'js>(
             if let Some(callback) = next_callback {
                 // Each due timer callback is a fresh asynchronous turn.
                 *jobs = 1;
+                exempt_empty_checkpoints = 0;
                 let func = callback.restore(ctx).map_err(|error| {
                     map_module_error(
                         ctx,
@@ -6242,6 +6325,7 @@ fn step_drive_promise<'js>(
                 // Yielding to the event loop is a fresh turn boundary for the
                 // synchronous job budget.
                 *jobs = 0;
+                exempt_empty_checkpoints = 0;
                 reactor.borrow_mut().park_until_next_event(slice);
                 continue;
             }
@@ -6260,6 +6344,7 @@ fn step_drive_promise<'js>(
                     }
                 }
                 *jobs = 0;
+                exempt_empty_checkpoints = 0;
                 reactor.borrow_mut().park_until_next_event(slice);
                 continue;
             }
@@ -6426,18 +6511,28 @@ mod tests {
     #[test]
     fn process_exit_with_pending_interval_terminates() {
         use super::{Runtime, RuntimeOptions};
+        use std::time::{Duration, Instant};
         let mut runtime = Runtime::with_options(RuntimeOptions::new()).unwrap();
+        let started = Instant::now();
         runtime
             .run_source(
                 "exit-interval.mjs",
                 r#"
             import process from "node:process";
-            setInterval(() => { throw new Error("interval ran after exit"); }, 10);
+            let exited = false;
+            setInterval(() => { if (exited) throw new Error("interval ran after exit"); }, 10);
             setTimeout(() => { throw new Error("late timer ran after exit"); }, 5000);
-            setTimeout(() => process.exit(7), 20);
+            setTimeout(() => { exited = true; process.exit(7); }, 20);
             "#,
             )
             .unwrap();
+        // Well under the 5000ms timer: process.exit(7) cancelled the
+        // pending interval and late timer instead of waiting for them.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "exit took {:?}",
+            started.elapsed()
+        );
         assert_eq!(runtime.exit_code(), Some(7));
     }
 
@@ -7261,6 +7356,339 @@ Promise.reject(reason);
             .expect_err("job error");
         assert!(matches!(error, Error::Module { .. }), "{error:?}");
         assert_roots_cleared(&runtime);
+    }
+
+    /// Security invariant: a `drainNextTickQueue` checkpoint job that
+    /// actually executes user `process.nextTick` callbacks must never be
+    /// exempted from `JOB_BUDGET`. The loop reschedules itself through a
+    /// promise reaction each turn so every checkpoint returns to the
+    /// QuickJS job queue (a purely in-drain reschedule never leaves the
+    /// drain); each non-empty checkpoint is charged, so the loop still
+    /// terminates at the budget instead of spinning exempt forever.
+    #[cfg(feature = "node-compat")]
+    #[test]
+    fn infinite_next_tick_loop_still_hits_job_budget() {
+        let mut runtime = Runtime::new().expect("runtime");
+        let error = runtime
+            .run_source(
+                "next-tick-loop.mjs",
+                r#"
+            import process from "node:process";
+            function again() {
+                process.nextTick(() => { Promise.resolve().then(again); });
+            }
+            again();
+            "#,
+            )
+            .expect_err("infinite nextTick loop must be bounded by the job budget");
+        assert!(
+            matches!(error, Error::NonConvergingJobs { jobs, .. } if jobs == JOB_BUDGET),
+            "{error:?}"
+        );
+    }
+
+    /// Boundary proof for the fixed empty-checkpoint exemption cap: drives
+    /// `step_job` directly over a promise chain whose every reaction is
+    /// preceded by a strictly zero-work nextTick checkpoint (the wrapped
+    /// `Promise.prototype.then` enqueues a checkpoint job before each
+    /// reaction, and no ticks are ever queued, so every checkpoint bumps
+    /// `NextTickCheckpointEmptyRuns`). Asserts, against the literal
+    /// boundary (not `MAX_EXEMPT_EMPTY_CHECKPOINTS`, so changing the
+    /// constant from 64 fails here), that the first 64 empty checkpoints
+    /// are exempt (`jobs` unchanged) and the 65th is charged
+    /// (`jobs += 1`). The fresh-turn reset is proven end-to-end by
+    /// `exempt_empty_checkpoint_cap_resets_on_fresh_timer_turn` below,
+    /// not by resetting these counters by hand.
+    #[cfg(feature = "node-compat")]
+    #[test]
+    fn exempt_empty_checkpoint_cap_charges_65th() {
+        use std::sync::atomic::AtomicBool;
+
+        use super::{NextTickCheckpointEmptyRuns, Runtime, is_job_pending, step_job};
+
+        let runtime = Runtime::new().expect("runtime");
+        runtime.ctx().with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__emptyCheckpointSteps = 0;
+                globalThis.__again = function () {
+                    globalThis.__emptyCheckpointSteps += 1;
+                    if (globalThis.__emptyCheckpointSteps < 200) {
+                        Promise.resolve().then(globalThis.__again);
+                    }
+                };
+                Promise.resolve().then(globalThis.__again);
+                "#,
+            )
+            .expect("enqueue checkpoint/reaction chain");
+            let empty_total = |ctx: &rquickjs::Ctx<'_>| {
+                ctx.userdata::<NextTickCheckpointEmptyRuns>()
+                    .map_or(0, |counter| counter.0.get())
+            };
+            let oom_flag = AtomicBool::new(false);
+            let mut jobs = 0usize;
+            let mut exempt_empty_checkpoints = 0usize;
+            let mut empty_seen = 0usize;
+            let mut saw_charged_65th = false;
+            let mut steps = 0usize;
+            while is_job_pending(&ctx) && !saw_charged_65th && steps < 10_000 {
+                steps += 1;
+                let checkpoints_before = empty_total(&ctx);
+                let jobs_before = jobs;
+                step_job(
+                    &ctx,
+                    "empty-checkpoint-boundary.mjs",
+                    &mut jobs,
+                    &mut exempt_empty_checkpoints,
+                    false,
+                    &oom_flag,
+                    #[cfg(feature = "remote")]
+                    None,
+                )
+                .expect("step_job");
+                if empty_total(&ctx) <= checkpoints_before {
+                    continue;
+                }
+                // This step was a strictly zero-work empty checkpoint.
+                // Literal 64/65 boundary: deliberately not
+                // `MAX_EXEMPT_EMPTY_CHECKPOINTS`, so retuning the
+                // constant away from 64 breaks this test.
+                empty_seen += 1;
+                if empty_seen <= 64usize {
+                    assert_eq!(
+                        jobs, jobs_before,
+                        "empty checkpoint {empty_seen} within the cap of 64 must be exempt"
+                    );
+                    assert_eq!(exempt_empty_checkpoints, empty_seen);
+                } else {
+                    assert_eq!(empty_seen, 65usize);
+                    assert_eq!(
+                        jobs,
+                        jobs_before + 1,
+                        "the 65th empty checkpoint must be charged against jobs"
+                    );
+                    assert_eq!(exempt_empty_checkpoints, 64usize);
+                    saw_charged_65th = true;
+                }
+            }
+            assert!(
+                saw_charged_65th,
+                "never observed the charged 65th empty checkpoint; saw {empty_seen} empty checkpoints in {steps} steps"
+            );
+            assert_eq!(empty_seen, 65usize);
+        });
+    }
+
+    /// Fresh-turn reset proof, end-to-end through `Runtime::run_source`
+    /// (hence the production `step_drive_promise` loop), with no
+    /// test-side resetting of `jobs`/`exempt_empty_checkpoints`:
+    /// Turn 1's promise chain runs 200 strictly empty checkpoints, which
+    /// saturates the 64-exemption cap (`exempt_empty_checkpoints == 64`).
+    /// A real `setTimeout(..., 0)` callback is the next turn: when its
+    /// callback is popped as a due timer, `step_drive_promise` resets
+    /// `*jobs = 1; exempt_empty_checkpoints = 0;` before invoking it.
+    /// Turn 2 then runs `chain` chained reactions (each preceded by one
+    /// empty checkpoint, plus one checkpoint before the batch filler)
+    /// followed by `filler` batch reactions, for a charged total of
+    /// exactly `1 + chain + filler + (chain + 1 - 64) == JOB_BUDGET - 32`
+    /// (the 1 is the timer turn's own charge; empties beyond the first
+    /// 64 are charged). Deleting the timer path's
+    /// `exempt_empty_checkpoints = 0` reset leaves the counter saturated
+    /// at 64 from Turn 1, so Turn 2 charges all `chain + 1` (>= 64)
+    /// empty checkpoints instead of exempting the first 64: the total
+    /// becomes `JOB_BUDGET - 32 + 64 == JOB_BUDGET + 32` and `step_job`
+    /// fails with `NonConvergingJobs` before the queue empties, so this
+    /// test fails. (Targeting the midpoint `JOB_BUDGET - 32` keeps the
+    /// proof insensitive to off-by-a-few in the count above.)
+    ///
+    /// The 5ms spin after registering the timer (clamped to a 1ms
+    /// deadline) guarantees the timer is already due when Turn 1's queue
+    /// drains, so the crossing reset is the due-timer one in
+    /// `step_drive_promise`, not the park-until-next-event reset that
+    /// would otherwise run while waiting for the deadline.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn exempt_empty_checkpoint_cap_resets_on_fresh_timer_turn() {
+        // Turn 2 chain length: > 64, so Turn 2 has more empty
+        // checkpoints (`chain + 1`) than the exemption cap and losing
+        // the reset costs the full 64 exemptions (see doc comment).
+        const TURN2_CHAIN: usize = 100;
+        // Charged Turn-2 jobs with the reset:
+        //   1 (timer turn) + TURN2_CHAIN (chain reactions)
+        //   + filler (batch reactions)
+        //   + (TURN2_CHAIN + 1 - 64) (empty checkpoints past the cap)
+        // == JOB_BUDGET - 32.
+        let filler = JOB_BUDGET - 32 - 1 - TURN2_CHAIN - (TURN2_CHAIN + 1 - 64);
+
+        let mut runtime = Runtime::new().expect("runtime");
+        runtime
+            .run_source(
+                "empty-checkpoint-fresh-timer-turn.mjs",
+                &format!(
+                    r#"
+                    globalThis.__turn1 = 0;
+                    globalThis.__turn2Chain = 0;
+                    globalThis.__turn2Filler = 0;
+                    setTimeout(() => {{
+                        function again2() {{
+                            globalThis.__turn2Chain += 1;
+                            if (globalThis.__turn2Chain < {TURN2_CHAIN}) {{
+                                Promise.resolve().then(again2);
+                            }} else {{
+                                for (let i = 0; i < {filler}; i++) {{
+                                    Promise.resolve().then(() => {{
+                                        globalThis.__turn2Filler += 1;
+                                    }});
+                                }}
+                            }}
+                        }}
+                        Promise.resolve().then(again2);
+                    }}, 0);
+                    // Spin past the clamped 1ms timer deadline so the
+                    // timer is already due when Turn 1 drains (see the
+                    // doc comment on this test).
+                    const spinStart = Date.now();
+                    while (Date.now() - spinStart < 5) {{}}
+                    function again1() {{
+                        globalThis.__turn1 += 1;
+                        if (globalThis.__turn1 < 200) {{
+                            Promise.resolve().then(again1);
+                        }}
+                    }}
+                    Promise.resolve().then(again1);
+                    "#
+                ),
+            )
+            .expect(
+                "Turn 2 at JOB_BUDGET - 32 charged jobs must succeed only if the \
+                 fresh timer turn resets the empty-checkpoint exemption counter",
+            );
+        let counts = runtime.ctx().with(|ctx| {
+            (
+                ctx.eval::<usize, _>("globalThis.__turn1")
+                    .expect("read Turn 1 counter"),
+                ctx.eval::<usize, _>("globalThis.__turn2Chain")
+                    .expect("read Turn 2 chain counter"),
+                ctx.eval::<usize, _>("globalThis.__turn2Filler")
+                    .expect("read Turn 2 filler counter"),
+            )
+        });
+        assert_eq!(
+            counts,
+            (200usize, TURN2_CHAIN, filler),
+            "every Turn 1, Turn 2 chain, and Turn 2 filler job must have run"
+        );
+    }
+
+    /// A throwing job is charged against the budget in `step_job`: starting
+    /// one below `JOB_BUDGET`, the first throw still surfaces as the JS
+    /// `Module` error (and consumes the last budget unit), while the next
+    /// `step_job` refuses with `NonConvergingJobs` before running the
+    /// second throwing job.
+    #[cfg(feature = "node-compat")]
+    #[test]
+    fn throwing_job_is_charged_and_budget_fires_before_next_job() {
+        use std::sync::atomic::AtomicBool;
+
+        use super::{Error, JOB_BUDGET, Runtime, is_job_pending, step_job};
+
+        let runtime = Runtime::new().expect("runtime");
+        runtime.ctx().with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.__threw = 0;
+                queueMicrotask(() => { globalThis.__threw += 1; throw new Error("boom-1"); });
+                queueMicrotask(() => { globalThis.__threw += 1; throw new Error("boom-2"); });
+                "#,
+            )
+            .expect("enqueue throwing microtasks");
+            let oom_flag = AtomicBool::new(false);
+            let mut jobs = JOB_BUDGET - 1;
+            let mut exempt_empty_checkpoints = 0usize;
+            // The wrapped queueMicrotask enqueues an exempt empty
+            // checkpoint first; step until the throwing job reports.
+            let mut first_error = None;
+            for _ in 0..16 {
+                assert!(is_job_pending(&ctx), "throwing job never ran");
+                match step_job(
+                    &ctx,
+                    "throwing-job-boundary.mjs",
+                    &mut jobs,
+                    &mut exempt_empty_checkpoints,
+                    false,
+                    &oom_flag,
+                    #[cfg(feature = "remote")]
+                    None,
+                ) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        first_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            let first_error = first_error.expect("throwing job must report an error");
+            assert!(
+                matches!(&first_error, Error::Module { message, .. } if message.contains("boom-1")),
+                "first throw at the budget boundary must still surface its JS error, got {first_error:?}"
+            );
+            assert_eq!(jobs, JOB_BUDGET, "the throwing job must be charged");
+            assert_eq!(
+                ctx.eval::<i32, _>("globalThis.__threw").expect("read counter"),
+                1
+            );
+            let error = step_job(
+                &ctx,
+                "throwing-job-boundary.mjs",
+                &mut jobs,
+                &mut exempt_empty_checkpoints,
+                false,
+                &oom_flag,
+                #[cfg(feature = "remote")]
+                None,
+            )
+            .expect_err("over-budget step must fail closed");
+            assert!(
+                matches!(error, Error::NonConvergingJobs { jobs, .. } if jobs == JOB_BUDGET),
+                "{error:?}"
+            );
+            assert_eq!(
+                ctx.eval::<i32, _>("globalThis.__threw").expect("read counter"),
+                1,
+                "the over-budget throwing job must not run"
+            );
+        });
+    }
+
+    /// Security invariant: a `process.nextTick` loop that reschedules
+    /// itself and then throws, with every throw swallowed by an
+    /// `uncaughtException` listener, must still terminate at
+    /// `JOB_BUDGET`. Each iteration is one throwing checkpoint job (no
+    /// empty checkpoint is ever involved, so only charging `Threw` in
+    /// `step_job` can bound it); once the budget is spent the
+    /// `NonConvergingJobs` error is not swallowable by the listener.
+    #[cfg(feature = "node-compat")]
+    #[test]
+    fn throwing_next_tick_loop_under_uncaught_exception_hits_job_budget() {
+        let mut runtime = Runtime::new().expect("runtime");
+        let error = runtime
+            .run_source(
+                "throwing-next-tick-loop.mjs",
+                r#"
+                import process from "node:process";
+                process.on("uncaughtException", () => {});
+                function again() {
+                    process.nextTick(again);
+                    throw new Error("boom");
+                }
+                process.nextTick(again);
+                "#,
+            )
+            .expect_err("throwing nextTick loop must be bounded by the job budget");
+        assert!(
+            matches!(error, Error::NonConvergingJobs { jobs, .. } if jobs == JOB_BUDGET),
+            "{error:?}"
+        );
     }
 
     #[test]

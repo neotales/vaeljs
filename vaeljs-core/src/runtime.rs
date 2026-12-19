@@ -5895,18 +5895,28 @@ if ({node_compat}) {{
     #[test]
     fn process_exit_with_pending_interval_terminates() {
         use super::{Runtime, RuntimeOptions};
+        use std::time::{Duration, Instant};
         let mut runtime = Runtime::with_options(RuntimeOptions::new()).unwrap();
+        let started = Instant::now();
         runtime
             .run_source(
                 "exit-interval.mjs",
                 r#"
             import process from "node:process";
-            setInterval(() => { throw new Error("interval ran after exit"); }, 10);
+            let exited = false;
+            setInterval(() => { if (exited) throw new Error("interval ran after exit"); }, 10);
             setTimeout(() => { throw new Error("late timer ran after exit"); }, 5000);
-            setTimeout(() => process.exit(7), 20);
+            setTimeout(() => { exited = true; process.exit(7); }, 20);
             "#,
             )
             .unwrap();
+        // Well under the 5000ms timer: process.exit(7) cancelled the
+        // pending interval and late timer instead of waiting for them.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "exit took {:?}",
+            started.elapsed()
+        );
         assert_eq!(runtime.exit_code(), Some(7));
     }
 

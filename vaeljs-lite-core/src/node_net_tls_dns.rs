@@ -3345,7 +3345,8 @@ mod tests {
         context.with(|ctx| {
             for _ in 0..4 {
                 let net = runtime(&reactor, MAX_COMPLETION_QUEUE_BYTES).expect("network starts");
-                assert_eq!(net.joins.borrow().len(), 3);
+                // NetRuntime::start spawns 4 threads: 2 dial + 1 dedicated DNS + 1 driver.
+                assert_eq!(net.joins.borrow().len(), 4);
                 let id = net.shared.id().expect("new ID");
                 assert!(id > last);
                 last = id;
