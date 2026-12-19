@@ -371,6 +371,7 @@ pub(crate) struct ProcessLifecycleState {
 
 /// Maximum OS signals queued for JS dispatch before extras are coalesced
 /// away (the queue stores Copy signal tags, not strings).
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
 pub(crate) const MAX_PENDING_PROCESS_SIGNALS: usize = 256;
 
 /// OS signal subscriptions backing `process.on("SIGINT")` and friends
@@ -388,6 +389,7 @@ pub(crate) struct ProcessSignalState {
     pub(crate) alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
 impl ProcessSignalState {
     pub(crate) fn new() -> Self {
         Self {
@@ -483,6 +485,7 @@ pub(crate) struct WorkerEnvStore {
 #[derive(Default)]
 struct WorkerEnvData {
     /// Mutation counter backing the JS process.env snapshot cache (NPROC-06).
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     version: u64,
     #[cfg(feature = "vael-env")]
     memory: vaeljs_std::env::MemoryEnvStore,
@@ -2292,6 +2295,7 @@ fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntr
 
 pub(crate) struct ScriptArgv(pub Vec<String>);
 
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
 pub(crate) struct ScriptExecArgv(pub Vec<String>);
 
 // Under `node-compat` the worker bridge defaults on, which a derive cannot

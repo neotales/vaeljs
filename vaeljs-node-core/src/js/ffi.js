@@ -34,7 +34,6 @@
                 ? _bootBufferIsBuffer
                 : Buffer.isBuffer;
             const bootArrayJoin = bootProtos.arrayJoinIntrinsic;
-            const bootArraySplice = bootProtos.arraySpliceIntrinsic;
             const ffiCharSigned = host.ffiCharSigned !== false;
 
             // A WeakMap keeps `Object.getOwnPropertyNames(library)` limited to

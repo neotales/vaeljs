@@ -59,6 +59,7 @@ pub(crate) struct RequireEsmScope {
     npm_cjs_loaded: std::cell::Cell<bool>,
     /// Set when `confined_cjs_urls` hits `MAX_AUTHORIZED_IDS`; from then on
     /// every `npm://` referrer is confined (fail closed, Sec M3).
+    #[cfg(feature = "npm")]
     cjs_overflowed: std::cell::Cell<bool>,
 }
 
@@ -103,6 +104,7 @@ impl RequireEsmScope {
             confined_cjs_urls: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
             npm_cjs_loaded: std::cell::Cell::new(false),
+            #[cfg(feature = "npm")]
             cjs_overflowed: std::cell::Cell::new(false),
         }
     }
@@ -132,8 +134,9 @@ impl RequireEsmScope {
 
     /// Records a loaded CJS `npm://` module id as a confined referrer.
     /// Bounded by the same backstop as authorized ids (NMOD-21).
-    #[cfg(feature = "npm")]
+    /// No-op without the `npm` feature, where no `npm://` URL can load.
     pub(crate) fn note_confined_cjs(&self, url: &str) {
+        #[cfg(feature = "npm")]
         if url.starts_with("npm://") {
             let mut set = self.confined_cjs_urls.borrow_mut();
             if set.len() < MAX_AUTHORIZED_IDS {
@@ -145,20 +148,17 @@ impl RequireEsmScope {
                 self.cjs_overflowed.set(true);
             }
         }
+        #[cfg(not(feature = "npm"))]
+        {
+            let _ = url;
+        }
     }
 
     /// Whether `referrer` is a recorded loaded-CJS `npm://` URL.
+    #[cfg(feature = "npm")]
     pub(crate) fn confines_cjs(&self, referrer: &str) -> bool {
-        #[cfg(feature = "npm")]
-        {
-            (self.cjs_overflowed.get() && referrer.starts_with("npm://"))
-                || self.confined_cjs_urls.borrow().contains(referrer)
-        }
-        #[cfg(not(feature = "npm"))]
-        {
-            let _ = referrer;
-            false
-        }
+        (self.cjs_overflowed.get() && referrer.starts_with("npm://"))
+            || self.confined_cjs_urls.borrow().contains(referrer)
     }
 
     #[cfg(feature = "npm")]

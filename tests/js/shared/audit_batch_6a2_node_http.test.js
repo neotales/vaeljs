@@ -307,8 +307,13 @@ test("NHTTP-24/02: closeIdleConnections() drops idle sockets only", async () => 
   await getBody({ host: "127.0.0.1", port, agent });
   await delay(60);
   server.closeIdleConnections();
-  await delay(60);
-  const free = Object.values(agent.freeSockets).reduce((n, l) => n + l.length, 0);
+  // Bounded poll (up to 1500ms) instead of a fixed 60ms sleep: slow
+  // macOS Lite debug runners need longer for the idle sockets to drain.
+  let free = Object.values(agent.freeSockets).reduce((n, l) => n + l.length, 0);
+  for (let waited = 0; waited < 1500 && free !== 0; waited += 20) {
+    await delay(20);
+    free = Object.values(agent.freeSockets).reduce((n, l) => n + l.length, 0);
+  }
   assert.equal(free, 0);
   const closed = await Promise.race([
     new Promise((r) => server.close(() => r(true))),

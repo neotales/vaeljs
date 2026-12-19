@@ -1195,7 +1195,7 @@
                 state.onData = (chunk) => {
                     const source = state.stream;
                     if (source === null || this.destroyed || state.eofForwarded) return;
-                    let canContinue = true;
+                    let canContinue;
                     try {
                         canContinue = this.push(chunk);
                     } catch (err) {

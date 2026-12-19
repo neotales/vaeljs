@@ -35,7 +35,6 @@
         const bufferFrom = Buffer.from;
         const bufferIsBuffer = Buffer.isBuffer;
         const dvSetUint16 = fnCallBind(DataView.prototype.setUint16);
-        const dvGetUint16 = fnCallBind(DataView.prototype.getUint16);
         const dvSetFloat64 = fnCallBind(DataView.prototype.setFloat64);
         const dvGetFloat64 = fnCallBind(DataView.prototype.getFloat64);
         const bigintToString = fnCallBind(BigInt.prototype.toString);

@@ -1936,10 +1936,14 @@ pub struct Runtime {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination:
         Rc<std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>>,
-    // Read by the repl module when compiled in; kept unconditionally
-    // (node-compat native) because the VM SIGINT flag is wired from
-    // the same Arc in every node-compat build.
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    // Read by the repl module when compiled in; kept for node-compat
+    // native builds because the VM SIGINT flag is wired from the same
+    // Arc in every node-compat build, and for `repl`-only builds so
+    // `into_repl` can share the interrupt flag with the VM handler.
+    #[cfg(any(
+        all(feature = "node-compat", not(target_arch = "wasm32")),
+        feature = "repl"
+    ))]
     #[allow(dead_code)]
     repl_interrupt: Arc<AtomicBool>,
     lifecycle: LifecycleState,
@@ -1966,6 +1970,7 @@ unsafe impl<'js> rquickjs::JsLifetime<'js> for ScriptArgv {
     feature = "node-compat",
     all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
 pub(crate) struct ScriptExecArgv(pub Vec<String>);
 
 // SAFETY: This owns only Rust strings, with no references to the JS context.
@@ -2780,9 +2785,15 @@ impl Runtime {
         let interrupt_armed_cb = Rc::clone(&interrupt_armed);
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        #[cfg(any(
+            all(feature = "node-compat", not(target_arch = "wasm32")),
+            feature = "repl"
+        ))]
         let repl_interrupt = Arc::new(AtomicBool::new(false));
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        #[cfg(any(
+            all(feature = "node-compat", not(target_arch = "wasm32")),
+            feature = "repl"
+        ))]
         let repl_interrupt_cb = Arc::clone(&repl_interrupt);
         let mut interrupt_ticks = 0u64;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2801,7 +2812,10 @@ impl Runtime {
             {
                 return true;
             }
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            #[cfg(any(
+                all(feature = "node-compat", not(target_arch = "wasm32")),
+                feature = "repl"
+            ))]
             if repl_interrupt_cb.load(Ordering::Acquire) {
                 return true;
             }
@@ -3207,7 +3221,10 @@ impl Runtime {
             worker_termination,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_host,
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            #[cfg(any(
+                all(feature = "node-compat", not(target_arch = "wasm32")),
+                feature = "repl"
+            ))]
             repl_interrupt,
             lifecycle: LifecycleState::Fresh,
             test_filter,

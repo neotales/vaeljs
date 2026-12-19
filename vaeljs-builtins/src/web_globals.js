@@ -45,7 +45,6 @@ function installWebGlobals(nodeModules) {
     const bootObjectFreeze = Object.freeze;
     const bootSymbolIterator = Symbol.iterator;
     const bootSymbolToStringTag = Symbol.toStringTag;
-    const bootErrorCtor = Error;
     const bootErrorPrototype = Error.prototype;
     const bootIsPrototypeOf = fnCall.bind(Object.prototype.isPrototypeOf);
     const bootMathTrunc = Math.trunc;
@@ -941,7 +940,7 @@ function installWebGlobals(nodeModules) {
             }
             super(type, init);
             weakMapSet(messageEventState, this, {
-                data: data === undefined ? null : data,
+                data: data,
                 origin: origin,
                 lastEventId: lastEventId,
                 source: source,
@@ -1595,9 +1594,7 @@ function installWebGlobals(nodeModules) {
     } else {
         try {
             const procMod = readModule("node:process");
-            const versions = procMod !== null && procMod !== undefined && (typeof procMod === "object" || typeof procMod === "function")
-                ? procMod.versions
-                : undefined;
+            const versions = readExport(procMod, "versions");
             const vaelVersion = versions !== null && versions !== undefined && typeof versions === "object"
                 ? versions.vaeljs
                 : undefined;

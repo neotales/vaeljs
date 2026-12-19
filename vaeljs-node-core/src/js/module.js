@@ -676,7 +676,7 @@
         const nodeVersion = processMod.versions && typeof processMod.versions.node === "string"
             ? processMod.versions.node
             : "0";
-        let arch = "unknown";
+        let arch;
         try {
             arch = osMod.arch();
         } catch {

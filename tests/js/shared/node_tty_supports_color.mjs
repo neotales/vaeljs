@@ -8,9 +8,27 @@ function checkTty(expectedTty) {
     assert.equal(globalThis.Deno, undefined);
     assert.ok(Array.isArray(process.argv));
 
-    delete process.env.NO_COLOR;
-    delete process.env.FORCE_COLOR;
-    delete process.env.COLORTERM;
+    // GitHub Actions sets GITHUB_ACTIONS/CI (and CI may set other color
+    // hints), which makes getColorDepth() return 24 despite TERM; clear
+    // every env hint that can raise the depth so TERM=xterm-256color
+    // deterministically yields 8. Saved values are restored at the end.
+    const savedEnv = {};
+    for (const key of [
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "COLORTERM",
+        "GITHUB_ACTIONS",
+        "CI",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "WT_SESSION",
+        "TEAMCITY_VERSION",
+        "COLORFGBG",
+        "TERM",
+    ]) {
+        savedEnv[key] = process.env[key];
+        delete process.env[key];
+    }
     process.env.TERM = "xterm-256color";
 
     assert.equal(tty.WriteStream, WriteStream);
@@ -49,6 +67,14 @@ function checkTty(expectedTty) {
         } else {
             assert.equal(stream.getColorDepth, undefined);
             assert.equal(stream.hasColors, undefined);
+        }
+    }
+
+    for (const key of Object.keys(savedEnv)) {
+        if (savedEnv[key] === undefined) {
+            delete process.env[key];
+        } else {
+            process.env[key] = savedEnv[key];
         }
     }
 }

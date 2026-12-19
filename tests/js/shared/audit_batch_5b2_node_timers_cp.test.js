@@ -302,19 +302,27 @@ test("NTIM-08 clear releases callback/args; NTIM-15 throwing interval keeps tick
     // its 15.6ms timer granularity, so a non-drifting run lands around
     // 340-365ms there while drifting still exceeds 500ms; the <450ms
     // threshold discriminates the two on every platform.
-    let driftTicks = 0;
-    const started = Date.now();
-    await new Promise((resolve) => {
-        const div = cbSetInterval(() => {
-            const end = Date.now() + 40;
-            while (Date.now() < end) { /* busy callback */ }
-            if (++driftTicks >= 5) {
-                cbClearInterval(div);
-                resolve();
-            }
-        }, 60);
-    });
-    const elapsed = Date.now() - started;
+    // Overloaded parallel debug CI can inject one-off host scheduling
+    // delay into a single run (observed 929ms on macOS); retry up to 3
+    // attempts and only fail when every attempt drifts >= 450ms, which
+    // keeps the strict discrimination against a ~540ms+ drifted schedule.
+    let elapsed = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let driftTicks = 0;
+        const started = Date.now();
+        await new Promise((resolve) => {
+            const div = cbSetInterval(() => {
+                const end = Date.now() + 40;
+                while (Date.now() < end) { /* busy callback */ }
+                if (++driftTicks >= 5) {
+                    cbClearInterval(div);
+                    resolve();
+                }
+            }, 60);
+        });
+        elapsed = Date.now() - started;
+        if (elapsed < 450) break;
+    }
     assert.ok(elapsed < 450, `interval drifted: 5 ticks took ${elapsed}ms (expected ~340-365ms, drifted ~540ms+)`);
     assert.ok(elapsed >= 240, `interval fired too fast (${elapsed}ms for 5x60ms ticks)`);
 });

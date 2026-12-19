@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
 use std::time::Instant;

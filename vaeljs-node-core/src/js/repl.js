@@ -1171,7 +1171,24 @@
                 // blocked) stays null here and fails closed in
                 // _fileCommandError for every target.
                 this._fileCommandRootCanonical = null;
+                this._fileCommandRootLexical = null;
                 if (this.fileCommandRoot !== null) {
+                    // Lexical root: the root exactly as resolved from the
+                    // caller's spelling. On macOS the canonical root is
+                    // under /private/var while targets built from
+                    // os.tmpdir() spell it /var (a symlink), and on
+                    // Windows realpath expands 8.3 short names while
+                    // resolve() keeps them; the lexical form lets a
+                    // target that escapes the canonical spelling fall
+                    // back to a purely lexical containment check before
+                    // any filesystem probe (see _fileCommandRelative).
+                    try {
+                        this._fileCommandRootLexical = stripWinVerbatim(
+                            pathMod.resolve(this.fileCommandRoot),
+                        );
+                    } catch (_) {
+                        this._fileCommandRootLexical = null;
+                    }
                     try {
                         const fsMod = deps._getBuiltin("node:fs");
                         if (fsMod && typeof fsMod.realpathSync === "function") {
@@ -1493,7 +1510,7 @@
                 // below all name the identical path — a getter-backed
                 // or re-resolved spelling cannot swap the file between
                 // check and open.
-                const resolvedPath = pathMod.resolve(filePath);
+                let resolvedPath = pathMod.resolve(filePath);
                 if (this.allowFileCommands === false) {
                     if (this._historyListener !== null) {
                         this.removeListener("line", this._historyListener);
@@ -1529,6 +1546,12 @@
                     );
                     if (onLoaded) scheduleMicrotask(() => onLoaded(deniedRoot, this));
                     return;
+                }
+                // Open through the canonical-anchored spelling below so
+                // there is no TOCTOU mismatch with a symlinked parent
+                // spelling (macOS /var vs /private/var, Windows 8.3).
+                if (this.fileCommandRoot !== null) {
+                    resolvedPath = this._canonicalFileCommandPath(resolvedPath);
                 }
                 this.removeHistoryDuplicates = options.removeHistoryDuplicates;
                 this.historySize = options.size;
@@ -1789,6 +1812,78 @@
                 if (onLoaded) scheduleMicrotask(() => onLoaded(error, this));
             }
 
+            // Relative path of `target` under canonical root `root`, or
+            // null when the target escapes. When the canonical spelling
+            // escapes (macOS `/var` vs `/private/var`, Windows 8.3 short
+            // names or case differences), a purely lexical check against
+            // `_fileCommandRootLexical` decides: only if BOTH escape is
+            // the target outside. This is string-only -- it performs no
+            // lstatSync, so an outside path is never probed (zero stat
+            // oracle). Windows comparisons are case-insensitive.
+            _fileCommandRelative(root, target, sep, isWin) {
+                const escapes = (rel) => rel === ".."
+                    || stringStartsWith(rel, ".." + sep)
+                    || pathMod.isAbsolute(rel);
+                const ciContained = (base) => {
+                    const baseParts = replStringSplit(base, sep);
+                    const targetParts = replStringSplit(target, sep);
+                    let baseEnd = baseParts.length;
+                    while (baseEnd > 1 && baseParts[baseEnd - 1] === "") baseEnd--;
+                    if (targetParts.length < baseEnd) return null;
+                    for (let i = 0; i < baseEnd; i++) {
+                        if (replStringToLowerCase(baseParts[i])
+                            !== replStringToLowerCase(targetParts[i])) {
+                            return null;
+                        }
+                    }
+                    const ciRel = replArrayJoin(replArraySlice(targetParts, baseEnd), sep);
+                    return escapes(ciRel) ? null : ciRel;
+                };
+                const rel = pathMod.relative(root, target);
+                if (!escapes(rel)) return rel;
+                if (isWin) {
+                    const ciRel = ciContained(root);
+                    if (ciRel !== null && !escapes(ciRel)) return ciRel;
+                }
+                const lexical = this._fileCommandRootLexical;
+                if (typeof lexical !== "string" || lexical.length === 0) return null;
+                let relLex = pathMod.relative(lexical, target);
+                if (isWin && escapes(relLex)) {
+                    const ciRelLex = ciContained(lexical);
+                    if (ciRelLex !== null) relLex = ciRelLex;
+                }
+                if (escapes(relLex)) return null;
+                return relLex;
+            }
+
+            // Canonical-anchored spelling of a validated file-command
+            // target: `join(canonicalRoot, rel)` where `rel` comes from
+            // `_fileCommandRelative` (lexical fallback included), so
+            // opens never re-resolve a symlinked parent spelling after
+            // the confinement walk validated the canonical components.
+            // Without a configured root this is plain resolve(); with
+            // a configured root a denied target fails closed instead
+            // of falling back to resolve().
+            _canonicalFileCommandPath(file) {
+                const isWin = ownOpt(processMod, "platform") === "win32";
+                let target = pathMod.resolve(String(file));
+                if (isWin) target = stripWinVerbatim(target);
+                const root = this._fileCommandRootCanonical;
+                if (this.fileCommandRoot === null
+                    || typeof root !== "string" || root.length === 0) {
+                    return target;
+                }
+                const sep = typeof pathMod.sep === "string" && pathMod.sep.length > 0
+                    ? pathMod.sep
+                    : "/";
+                const rel = this._fileCommandRelative(root, target, sep, isWin);
+                if (rel === null) {
+                    throw makeNodeError(makeError, "ERR_ACCESS_DENIED", "file is outside the configured fileCommandRoot");
+                }
+                if (rel === "") return root;
+                return pathMod.join(root, rel);
+            }
+
             // Fail-closed confinement check: returns null only when
             // the target is provably inside the canonical
             // fileCommandRoot with no symlink on any existing path
@@ -1814,8 +1909,16 @@
                     const isWin = ownOpt(processMod, "platform") === "win32";
                     let target = pathMod.resolve(String(file));
                     if (isWin) target = stripWinVerbatim(target);
-                    const rel = pathMod.relative(root, target);
-                    if (rel === ".." || stringStartsWith(rel, ".." + sep) || pathMod.isAbsolute(rel)) {
+                    // Canonical containment first; on escape, a lexical
+                    // fallback against the as-resolved root spelling
+                    // (macOS /var symlink, Windows 8.3) -- string-only,
+                    // still zero lstatSync on outside paths. When the
+                    // lexical relative is inside, the walk below starts
+                    // from the canonical root and joins every lexical
+                    // component under it, rejecting any symlink below
+                    // the root and re-verifying realpath containment.
+                    const rel = this._fileCommandRelative(root, target, sep, isWin);
+                    if (rel === null) {
                         return "outside";
                     }
                     if (rel !== "") {
@@ -1884,7 +1987,10 @@
                     : null;
                 const nofollow = !isWin && constants !== null
                     && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : null;
-                const target = pathMod.resolve(String(file));
+                // Open the canonical-anchored spelling validated by
+                // _fileCommandError, not a fresh resolve() of the
+                // caller's spelling (symlinked-parent TOCTOU).
+                const target = this._canonicalFileCommandPath(file);
                 if (nofollow === null && typeof fsMod.lstatSync === "function") {
                     let stats = null;
                     try {
@@ -2173,8 +2279,7 @@
                         // the user's pasted code (NREPL-23).
                         let errorCode;
                         try {
-                            errorCode = error !== null
-                                && (typeof error === "object" || typeof error === "function")
+                            errorCode = (typeof error === "object" || typeof error === "function")
                                 ? error.code
                                 : undefined;
                         } catch (_) {
@@ -2817,7 +2922,8 @@
                         if (file === "") {
                             throw makeNodeError(makeError, "ERR_MISSING_ARGS", "The \"file\" argument must be specified");
                         }
-                        const denied = this._fileCommandError(file);
+                        const fileStr = String(file);
+                        const denied = this._fileCommandError(fileStr);
                         if (denied === "disabled") {
                             throw makeNodeError(makeError, "ERR_ACCESS_DENIED", "file commands are disabled (allowFileCommands: false)");
                         }
@@ -2825,7 +2931,7 @@
                             throw makeNodeError(makeError, "ERR_ACCESS_DENIED", "file is outside the configured fileCommandRoot");
                         }
                         const data = replArrayJoin(this.lines, "\n");
-                        const opened = this._openFileCommandTarget(file, true);
+                        const opened = this._openFileCommandTarget(fileStr, true);
                         try {
                             if (typeof opened.fsMod.ftruncateSync === "function") {
                                 opened.fsMod.ftruncateSync(opened.fd, 0);
@@ -2834,7 +2940,7 @@
                         } finally {
                             try { opened.fsMod.closeSync(opened.fd); } catch (_) { /* best effort */ }
                         }
-                        writeIfOpen(this.output, "Session saved to: " + escapeControlText(String(file)) + "\n");
+                        writeIfOpen(this.output, "Session saved to: " + escapeControlText(fileStr) + "\n");
                     } catch (error) {
                         if (ownOpt(error, "code") === "ERR_MISSING_ARGS") {
                             writeIfOpen(this.output, escapeControlText(String(error.message)) + "\n");
@@ -2854,14 +2960,15 @@
                         if (file === "") {
                             throw makeNodeError(makeError, "ERR_MISSING_ARGS", "The \"file\" argument must be specified");
                         }
-                        const denied = this._fileCommandError(file);
+                        const fileStr = String(file);
+                        const denied = this._fileCommandError(fileStr);
                         if (denied === "disabled") {
                             throw makeNodeError(makeError, "ERR_ACCESS_DENIED", "file commands are disabled (allowFileCommands: false)");
                         }
                         if (denied !== null) {
                             throw makeNodeError(makeError, "ERR_ACCESS_DENIED", "file is outside the configured fileCommandRoot");
                         }
-                        const opened = this._openFileCommandTarget(file, false);
+                        const opened = this._openFileCommandTarget(fileStr, false);
                         let data;
                         try {
                             if (typeof opened.stats.size === "number"

@@ -485,8 +485,7 @@ pub fn rfc5077_encrypt_ticket(ticket_key: &[u8], plaintext: &[u8]) -> Option<Vec
     }
     let mut iv = [0u8; 16];
     getrandom::fill(&mut iv).ok()?;
-    let mut aes_key = [0u8; 16];
-    aes_key.copy_from_slice(&ticket_key[16..32]);
+    let aes_key: [u8; 16] = ticket_key[16..32].try_into().ok()?;
     let ciphertext = aes128_cbc_encrypt(&aes_key, &iv, plaintext);
     let mut ticket = Vec::with_capacity(16 + 16 + ciphertext.len() + 32);
     ticket.extend_from_slice(&ticket_key[0..16]);
@@ -512,10 +511,8 @@ pub fn rfc5077_decrypt_ticket(ticket_key: &[u8], ticket: &[u8]) -> Option<Vec<u8
     if mac.ct_eq(&expected[..]).unwrap_u8() != 1 {
         return None;
     }
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(&ticket[16..32]);
-    let mut aes_key = [0u8; 16];
-    aes_key.copy_from_slice(&ticket_key[16..32]);
+    let iv: [u8; 16] = ticket[16..32].try_into().ok()?;
+    let aes_key: [u8; 16] = ticket_key[16..32].try_into().ok()?;
     aes128_cbc_decrypt(&aes_key, &iv, &ticket[32..ticket.len() - 32])
 }
 
@@ -3196,17 +3193,23 @@ mod tests {
         }
     }
 
+    fn decode_hex_16(hex: &str) -> [u8; 16] {
+        let bytes = hex.as_bytes();
+        assert_eq!(bytes.len(), 32, "expected 16 bytes as hex");
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            let hi = (bytes[2 * i] as char).to_digit(16).expect("hex digit") as u8;
+            let lo = (bytes[2 * i + 1] as char).to_digit(16).expect("hex digit") as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        out
+    }
+
     #[test]
     fn aes128_cbc_and_hmac_match_published_vectors() {
         // NIST SP 800-38A F.2.1 first block.
-        let key: [u8; 16] = [
-            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
-            0x4f, 0x3c,
-        ];
-        let iv: [u8; 16] = [
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f,
-        ];
+        let key = decode_hex_16("2b7e151628aed2a6abf7158809cf4f3c");
+        let iv = decode_hex_16("000102030405060708090a0b0c0d0e0f");
         let plain = [
             0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
             0x17, 0x2a,

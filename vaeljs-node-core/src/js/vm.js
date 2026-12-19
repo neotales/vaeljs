@@ -13,10 +13,8 @@
         const invalid = (name) => makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `Invalid ${name}`);
         const range = (name) => makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} exceeds the VM limit`);
         const unsupported = (feature) => makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", `${feature} is not supported by node:vm`);
-        const isObject = (value) => value !== null && (typeof value === "object" || typeof value === "function");
         // Node's validateObject-style check for options/sandboxes/contexts:
-        // functions are rejected (NVM-08). `isObject` above is retained only
-        // for prototype-chain walking in dataOpt.
+        // functions are rejected (NVM-08).
         const isObjectValue = (value) => value !== null && typeof value === "object";
 
         function dataOpt(obj, key) {

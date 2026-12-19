@@ -565,7 +565,6 @@
                     if (idx > pos) {
                         this._feedTerminalText(rlStringSlice(text, pos, idx));
                         if (this.closed) return;
-                        pos = idx;
                     }
                     if (ch === "\x03") {
                         this._buffer = "";

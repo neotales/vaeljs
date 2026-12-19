@@ -445,17 +445,21 @@ test("NDNS-15 lookupService consults the services database", async () => {
   const smtpSvc = await dnsP.lookupService("127.0.0.1", 25);
   assert.equal(smtpSvc.hostname, "localhost");
   assert.equal(smtpSvc.service, "smtp");
+  // Universal IANA well-known ports resolve identically everywhere.
+  const sshSvc = await dnsP.lookupService("127.0.0.1", 22);
+  assert.equal(sshSvc.hostname, "localhost");
+  assert.equal(sshSvc.service, "ssh");
+  const httpsSvc = await dnsP.lookupService("127.0.0.1", 443);
+  assert.equal(httpsSvc.hostname, "localhost");
+  assert.equal(httpsSvc.service, "https");
   const italk = await dnsP.lookupService("127.0.0.1", 12345);
   assert.equal(italk.hostname, "localhost");
-  if (process.platform === "win32") {
-    // C:\Windows\System32\drivers\etc\services has no `italk` entry.
-    assert.ok(
-      italk.service === "italk" || italk.service === "12345",
-      `win32 italk.service: ${italk.service}`,
-    );
-  } else {
-    assert.equal(italk.service, "italk");
-  }
+  // Not every /etc/services names 12345 `italk` (Ubuntu 24.04 and
+  // Windows omit it and echo the numeric port back); accept either.
+  assert.ok(
+    italk.service === "italk" || italk.service === "12345",
+    `italk.service: ${italk.service}`,
+  );
 });
 
 test("NDNS-17/18 module surface: unfrozen, no promises self-ref, hints only on callback module", async () => {

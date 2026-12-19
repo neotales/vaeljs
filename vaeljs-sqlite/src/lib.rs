@@ -1340,7 +1340,24 @@ impl Connection {
         self.prepare_reset(sql)?;
         let mut statement = self.conn.prepare_cached(sql)?;
         bind(&mut statement, bindings)?;
-        Ok(statement.expanded_sql())
+        let Some(expanded) = statement.expanded_sql() else {
+            return Ok(None);
+        };
+        // `sqlite3_expanded_sql` can return a string past
+        // `SQLITE_LIMIT_LENGTH` on some platforms (observed on macOS:
+        // a 35 MB expansion of a 17 MiB blob although the limit is
+        // 32 MiB). Enforce the configured limit ourselves: past it,
+        // expanded SQL is unavailable (`None`), never oversized.
+        let Ok(limit) = self
+            .conn
+            .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
+        else {
+            return Ok(None);
+        };
+        if limit >= 0 && expanded.len() > limit as usize {
+            return Ok(None);
+        }
+        Ok(Some(expanded))
     }
 
     /// Starts a streaming `iterate()` cursor (NSQL-03, R2): prepares and
@@ -3239,6 +3256,21 @@ mod tests {
         assert_eq!(out.expanded, None, "query must not expand eagerly");
         let expanded = conn.expanded_sql("SELECT ? AS v", &bindings).unwrap();
         assert_eq!(expanded.as_deref(), Some("SELECT 'hello' AS v"));
+    }
+
+    #[test]
+    fn expanded_sql_past_length_limit_is_unavailable() {
+        // NSQL-02 (macOS): `sqlite3_expanded_sql` returned a string past
+        // `SQLITE_LIMIT_LENGTH`; expansions over the limit must be
+        // reported unavailable (`None`), never oversized.
+        let mut conn = memory();
+        conn.set_limit("length", Some(20)).unwrap();
+        let bindings = Bindings {
+            positional: vec![SqlValue::Text("hello world hello".to_owned())],
+            ..Bindings::default()
+        };
+        let expanded = conn.expanded_sql("SELECT ? AS v", &bindings).unwrap();
+        assert_eq!(expanded, None);
     }
 
     #[test]

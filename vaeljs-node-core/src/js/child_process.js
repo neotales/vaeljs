@@ -612,7 +612,7 @@
                 // (the following `releaseChildSlot` would then evict a
                 // live child; the Rust `release` guard refuses that
                 // for non-killed live children as defence in depth).
-                const killId = handle && handle.id !== undefined ? handle.id : getChildId(child);
+                const killId = handle.id !== undefined ? handle.id : getChildId(child);
                 if (killId !== undefined && typeof host.childKill === "function") {
                     if (host.childKill(killId, "SIGKILL") !== false) child.killed = true;
                 }

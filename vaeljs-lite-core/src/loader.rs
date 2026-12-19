@@ -1336,7 +1336,7 @@ impl Resolver for FileResolver {
         // may reach a custom host override; only an allowed `node:*`
         // builtin specifier passes this gate.
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "node-compat", feature = "npm", not(target_arch = "wasm32")))]
             if (is_npm_referrer(base)
                 || ctx
                     .userdata::<crate::npm_cjs::NpmCjsRuntime>()

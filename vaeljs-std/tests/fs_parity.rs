@@ -1207,10 +1207,16 @@ mod unix {
         }
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         {
-            assert!(matches!(
-                umask_for_role(true, None),
-                Err(UnixError::PermissionDenied(_))
-            ));
+            // macOS has no non-mutating probe, so an unprimed worker query
+            // is refused; but sibling tests in this parallel binary may
+            // have primed the process-global umask cache, in which case a
+            // read-only cached query legitimately succeeds. Mutating
+            // (Some) always fails closed for workers.
+            match umask_for_role(true, None) {
+                Ok(m) => assert!(m <= 0o777, "cached umask {m:o} exceeds 0o777"),
+                Err(UnixError::PermissionDenied(_)) => {}
+                Err(other) => panic!("unexpected worker umask query error: {other:?}"),
+            }
             assert!(matches!(
                 umask_for_role(true, Some(0o022)),
                 Err(UnixError::PermissionDenied(_))

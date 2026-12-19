@@ -454,24 +454,29 @@ registerIpv6Test("NNET-11 ipv6Only excludes IPv4", async () => {
 
 test("NNET-12/15 Unix sockets work, unlink on close, and re-listen (both engines)", async () => {
     if (IS_WINDOWS) return;
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-6a1-"));
-    const sockPath = path.join(dir, "echo.sock");
-    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
-    await listen(server, sockPath);
-    assert.strictEquals(server.address(), sockPath);
-    const client = net.connect(sockPath);
-    await once(client, "connect");
-    const echo = once(client, "data");
-    client.write("ipc");
-    assert.strictEquals((await echo)[0].toString(), "ipc");
-    client.destroy();
-    await closeServer(server);
-    assert.strictEquals(fs.existsSync(sockPath), false, "stale unix socket file must be unlinked");
-    const server2 = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("again"); });
-    await listen(server2, sockPath);
-    await closeServer(server2);
-    assert.strictEquals(fs.existsSync(sockPath), false);
-    fs.rmSync(dir, { recursive: true, force: true });
+    // Short /tmp prefix: macOS os.tmpdir() paths exceed the 104-byte
+    // sun_path limit once the socket name is appended (EIO there).
+    const dir = fs.mkdtempSync("/tmp/v6a1-");
+    try {
+        const sockPath = path.join(dir, "echo.sock");
+        const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
+        await listen(server, sockPath);
+        assert.strictEquals(server.address(), sockPath);
+        const client = net.connect(sockPath);
+        await once(client, "connect");
+        const echo = once(client, "data");
+        client.write("ipc");
+        assert.strictEquals((await echo)[0].toString(), "ipc");
+        client.destroy();
+        await closeServer(server);
+        assert.strictEquals(fs.existsSync(sockPath), false, "stale unix socket file must be unlinked");
+        const server2 = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("again"); });
+        await listen(server2, sockPath);
+        await closeServer(server2);
+        assert.strictEquals(fs.existsSync(sockPath), false);
+    } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
 });
 
 test("NNET-13 DNS failures report ENOTFOUND", async () => {
@@ -533,15 +538,20 @@ test("NNET-03/22 keepalive, fd rejection, listen signal, highWaterMark", async (
 
 test("NNET-22 listen() with readableAll/writableAll Unix permissions", async () => {
     if (IS_WINDOWS) return;
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-6a1p-"));
-    const sockPath = path.join(dir, "perm.sock");
-    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
-    await listen(server, { path: sockPath, readableAll: true, writableAll: true });
-    const mode = fs.statSync(sockPath).mode;
-    assert.ok((mode & 0o444) === 0o444, `expected world-readable socket, mode=${mode.toString(8)}`);
-    assert.ok((mode & 0o222) === 0o222, `expected world-writable socket, mode=${mode.toString(8)}`);
-    await closeServer(server);
-    fs.rmSync(dir, { recursive: true, force: true });
+    // Short /tmp prefix: macOS os.tmpdir() paths exceed the 104-byte
+    // sun_path limit once the socket name is appended (EIO there).
+    const dir = fs.mkdtempSync("/tmp/v6a1-");
+    try {
+        const sockPath = path.join(dir, "perm.sock");
+        const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
+        await listen(server, { path: sockPath, readableAll: true, writableAll: true });
+        const mode = fs.statSync(sockPath).mode;
+        assert.ok((mode & 0o444) === 0o444, `expected world-readable socket, mode=${mode.toString(8)}`);
+        assert.ok((mode & 0o222) === 0o222, `expected world-writable socket, mode=${mode.toString(8)}`);
+        await closeServer(server);
+    } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
 });
 
 test("NTLS-01/32 authorized reflects real verification (client)", async () => {

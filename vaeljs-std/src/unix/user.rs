@@ -396,7 +396,7 @@ pub fn umask(mask: Option<u32>) -> Result<u32, UnixError> {
 /// rather than this module, so it calls this after a successful
 /// set/read to keep `node:process.umask()` (which reads through here)
 /// in sync. No-op on non-Unix targets.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "fs"))]
 pub(crate) fn note_umask_cache(mask: u32) {
     unix_impl::store_cached_umask(mask);
 }
