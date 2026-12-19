@@ -192,6 +192,19 @@ struct Slot {
     keep_alive: Option<(bool, u64)>,
     reset: bool,
     cancel_token: Option<u32>,
+    #[cfg(unix)]
+    unix_unlink: Option<(String, Option<(u64, u64)>)>,
+}
+
+#[cfg(unix)]
+impl Slot {
+    /// Single-owner transfer of the unix-socket unlink duty: the caller
+    /// that `take`s under `control.lock()` is the only one that ever
+    /// receives `(path, inode)` and may unlink; every later teardown or
+    /// shutdown caller observes `None`.
+    fn take_unix_unlink(&mut self) -> Option<(String, Option<(u64, u64)>)> {
+        self.unix_unlink.take()
+    }
 }
 
 #[derive(Default)]
@@ -1056,8 +1069,8 @@ struct Listener {
     accept: Option<OpId>,
     handshakes: Vec<Id>,
     ready: VecDeque<Id>,
-    #[cfg(unix)]
-    unix: Option<(String, Option<(u64, u64)>)>,
+    // No `unix` path/inode here: single ownership lives in
+    // `Slot.unix_unlink` (see `Slot::take_unix_unlink`).
 }
 
 struct Handshake {
@@ -1730,6 +1743,13 @@ impl Tables {
                             address,
                             ..Snapshot::default()
                         }));
+                        #[cfg(unix)]
+                        {
+                            // Single owner: transferred into the slot
+                            // under `control.lock()`; the local clone
+                            // above only covers the bind-failure path.
+                            meta.slot.unix_unlink = unix_info.clone();
+                        }
                         Ok(())
                     })();
                     if let Err(error) = bind_result {
@@ -1749,8 +1769,6 @@ impl Tables {
                             accept: None,
                             handshakes: Vec::new(),
                             ready: VecDeque::new(),
-                            #[cfg(unix)]
-                            unix: unix_info,
                         },
                     );
                     Ok(Output::Number(id))
@@ -1995,15 +2013,24 @@ impl Tables {
         let Some(mut listener) = self.listeners.remove(&id) else {
             return false;
         };
-        if control
-            .lock()
-            .listeners
-            .get(&id)
-            .is_none_or(|m| m.slot.closed)
-        {
+        #[cfg(unix)]
+        let mut unix_to_unlink: Option<(String, Option<(u64, u64)>)> = None;
+        let closed = {
+            #[allow(unused_mut)]
+            let mut state = control.lock();
+            let closed = state.listeners.get(&id).is_none_or(|m| m.slot.closed);
             #[cfg(unix)]
-            if let Some((path, inode)) = &listener.unix {
-                vaeljs_node_core::net::unlink_unix_socket_if_same(path, *inode);
+            if closed && let Some(meta) = state.listeners.get_mut(&id) {
+                // Single-owner transfer under the lock; the guard is
+                // dropped (below) before any filesystem I/O.
+                unix_to_unlink = meta.slot.take_unix_unlink();
+            }
+            closed
+        };
+        if closed {
+            #[cfg(unix)]
+            if let Some((path, inode)) = unix_to_unlink {
+                vaeljs_node_core::net::unlink_unix_socket_if_same(&path, inode);
             }
             drop(listener.stream);
             for sid in listener.handshakes.into_iter().chain(listener.ready) {
@@ -2322,9 +2349,21 @@ fn drive(control: Arc<Control>) {
         let _ = socket.stream.shutdown(Shutdown::Both);
     }
     #[cfg(unix)]
-    for listener in tables.listeners.into_values() {
-        if let Some((path, inode)) = &listener.unix {
-            vaeljs_node_core::net::unlink_unix_socket_if_same(path, *inode);
+    {
+        // Runtime shutdown: collect every remaining single-owner transfer
+        // under the lock, then unlink after releasing it. Entries already
+        // taken by JS close / driver poll yield `None` here, so at most
+        // one caller ever unlinks a given socket file.
+        let pending: Vec<(String, Option<(u64, u64)>)> = {
+            let mut state = control.lock();
+            state
+                .listeners
+                .values_mut()
+                .filter_map(|meta| meta.slot.take_unix_unlink())
+                .collect()
+        };
+        for (path, inode) in pending {
+            vaeljs_node_core::net::unlink_unix_socket_if_same(&path, inode);
         }
     }
 }
@@ -2603,6 +2642,8 @@ fn update(
     let Some(net) = reactor.borrow().net.clone() else {
         return;
     };
+    #[cfg(unix)]
+    let mut unix_to_unlink: Option<(String, Option<(u64, u64)>)> = None;
     let unref = {
         let mut state = net.shared.lock();
         let table = if listener {
@@ -2634,7 +2675,15 @@ fn update(
         let slot = &mut meta.slot;
         let mut unref = None;
         match update {
-            Update::Close => slot.closed = true,
+            Update::Close => {
+                slot.closed = true;
+                #[cfg(unix)]
+                if listener {
+                    // Single-owner transfer under `control.lock()`; the
+                    // guard drops before the unlink below.
+                    unix_to_unlink = slot.take_unix_unlink();
+                }
+            }
             Update::Ref(value) => {
                 slot.unref = value;
                 unref = slot.parked.map(|op| (op, value));
@@ -2646,6 +2695,13 @@ fn update(
         net.shared.notify(&mut state);
         unref
     };
+    // The state guard is dropped here, before any filesystem I/O. Unlink
+    // synchronously before returning to JS so the socket file is gone by
+    // the time `server.close()` emits `"close"` (NNET-12/15 race).
+    #[cfg(unix)]
+    if let Some((path, inode)) = unix_to_unlink {
+        vaeljs_node_core::net::unlink_unix_socket_if_same(&path, inode);
+    }
     if let Some((op, value)) = unref {
         reactor.borrow_mut().set_op_unref(op, value);
     }
@@ -3241,8 +3297,6 @@ mod tests {
             accept: Some(1),
             handshakes: Vec::new(),
             ready: VecDeque::new(),
-            #[cfg(unix)]
-            unix: None,
         };
         {
             let mut state = control.lock();
@@ -3383,6 +3437,45 @@ mod tests {
                 started.elapsed()
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unlink_take_transfers_to_first_caller_only() {
+        // Deterministic single-owner proof (no threads, no filesystem):
+        // the three cleanup sites — JS `update(Close)`, driver
+        // `poll_listener`, and drive-tail shutdown — all call
+        // `take_unix_unlink()` under `control.lock()`. Serialized by that
+        // lock, exactly the first caller receives `(path, inode)`; every
+        // later caller gets `None` and therefore cannot unlink. A socket
+        // re-bound at the same path (new slot, new inode) is untouched by
+        // stale takes against the old slot.
+        let path = "/tmp/vaeljs-lite-single-owner.sock".to_owned();
+        let mut slot = Slot {
+            unix_unlink: Some((path.clone(), Some((10, 20)))),
+            ..Slot::default()
+        };
+        // First teardown caller (e.g. JS close) owns the unlink duty.
+        assert_eq!(
+            slot.take_unix_unlink(),
+            Some((path.clone(), Some((10, 20))))
+        );
+        // Subsequent driver-close and shutdown callers get nothing.
+        assert_eq!(slot.take_unix_unlink(), None);
+        let shutdown_pending: Vec<(String, Option<(u64, u64)>)> = std::iter::once(&mut slot)
+            .filter_map(|s| s.take_unix_unlink())
+            .collect();
+        assert!(shutdown_pending.is_empty());
+        assert_eq!(slot.take_unix_unlink(), None);
+        // Re-bind at the same path: fresh slot with a new inode. Stale
+        // takes on the old slot still yield `None` and do not disturb it.
+        let mut rebound = Slot {
+            unix_unlink: Some((path.clone(), Some((11, 21)))),
+            ..Slot::default()
+        };
+        assert_eq!(slot.take_unix_unlink(), None);
+        assert_eq!(rebound.take_unix_unlink(), Some((path, Some((11, 21)))));
+        assert_eq!(rebound.take_unix_unlink(), None);
     }
 }
 

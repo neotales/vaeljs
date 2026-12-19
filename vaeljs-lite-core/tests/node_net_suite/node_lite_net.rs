@@ -1281,6 +1281,44 @@ export async function goawayDelivery() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_socket_unlinked_synchronously_on_close_and_relisten_survives_old_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("close-race.sock");
+    run(&format!(
+        r#"
+import net from "node:net";
+import fs from "node:fs";
+import {{ once }} from "node:events";
+import {{ setTimeout }} from "node:timers/promises";
+import {{ strictEqual }} from "node:assert";
+const sockPath = {};
+const server = net.createServer();
+await once(server.listen(sockPath), "listening");
+strictEqual(fs.existsSync(sockPath), true);
+await new Promise(resolve => server.close(resolve));
+// No delay: the socket file must already be unlinked when "close" fires.
+strictEqual(fs.existsSync(sockPath), false, "unix socket must be unlinked by close");
+const server2 = net.createServer();
+await once(server2.listen(sockPath), "listening");
+strictEqual(fs.existsSync(sockPath), true);
+// Give the old listener's background driver teardown time to wake up; its
+// inode-checked unlink must not remove the new socket at the same path.
+await setTimeout(100);
+strictEqual(fs.existsSync(sockPath), true, "old teardown must not unlink new socket");
+const client = net.connect(sockPath);
+await once(client, "connect");
+const clientClosed = once(client, "close");
+client.destroy();
+await clientClosed;
+await new Promise(resolve => server2.close(resolve));
+strictEqual(fs.existsSync(sockPath), false, "second close must unlink synchronously");
+"#,
+        serde_json::to_string(sock_path.to_str().unwrap()).unwrap()
+    ));
+}
+
 #[cfg(feature = "virtual-fs")]
 #[test]
 fn virtual_filesystem_denies_network_work() {
