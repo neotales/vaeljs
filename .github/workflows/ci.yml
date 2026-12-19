@@ -1203,8 +1203,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MBX_TARGET_VIEWS: "0"
-      MBX_SHARE_OUT_DIR: "0"
 
     steps:
 
@@ -1219,31 +1217,17 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Install SHA-256-verified mbx 2.2.0
-        uses: ./.github/actions/install-mbx
-
-      - name: Set up mbx (mr-boxington)
-        uses: jdx/mr-boxington-action@a34932a06d87d50e23f9a772a023ffde78c05740 # post-v1.10.1 semver fix (a34932a; v1.10.1 tag = b150db08)
-        with:
-          github-token: ""
-          backend: local
-          empty-volume-fallback: "false"
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache-key-suffix: test-lite-cli
-          save-on-pull-request: false
-          save-on-workflow-dispatch: false
-
+      # Plain Cargo, mbx-free (parity with test-win-lite-cli / test-macos-lite-cli):
+      # disposable `backend: local` mbx gave no cross-run cache (`github-token: ""`,
+      # `save-on-pull-request: false`), so drop its packing overhead. Compile
+      # vaeljs-quickjs-sys at opt-level=2 and run shared JS/TS in parallel
+      # (4 workers = ubuntu-24.04 vCPUs) instead of serially at -O0.
       - name: Build vjs-lite binary and run shared JS/TS and Node.js conformance suites
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-          if [ "${#shared_tests[@]}" -eq 0 ]; then
-            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
-            exit 1
-          fi
-          mbx build --locked -p vaeljs-lite --bin vjs-lite
-          ./target/debug/vjs-lite test "${shared_tests[@]}"
+          cargo build --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' -p vaeljs-lite --bin vjs-lite
+          ./target/debug/vjs-lite test eng/run-js-tests-parallel.test.ts
+          ./target/debug/vjs-lite eng/run-js-tests-parallel.ts --binary ./target/debug/vjs-lite --workers 4 'tests/js/shared/*.test.js' 'tests/js/shared/*.test.ts'
           VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs
 
   test-lite-tokio-db:
