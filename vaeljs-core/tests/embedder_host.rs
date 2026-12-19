@@ -830,8 +830,16 @@ fn output_redirection_and_force_tty_across_subsystems() {
 #[test]
 fn memory_limit_returns_error_without_aborting_and_drop_cleans_captured_handles() {
     // 1. Trigger V8 OOM trap and ensure process survives with Error::MemoryLimitExceeded.
+    // The heap limit must clear default isolate bootstrap: adding
+    // `Vael.permissions` (on top of `URLPattern`, `ReadableStreamBYOBRequest`,
+    // and `WebSocket`) nudged the bootstrap footprint past the previous
+    // 16 MiB, so `Runtime::with_options` itself OOMed before user JS ran
+    // (the same class of bump as `worker_thread_runtime.rs` in 808000e).
+    // 24 MiB bootstraps cleanly while the unbounded allocation loop below
+    // still deterministically exceeds it and traps as
+    // `Error::MemoryLimitExceeded` without aborting.
     let mut oom_rt =
-        Runtime::with_options(RuntimeOptions::new().with_memory_limit(16 * 1024 * 1024))
+        Runtime::with_options(RuntimeOptions::new().with_memory_limit(24 * 1024 * 1024))
             .expect("oom_rt");
     let err = oom_rt
         .run_source(

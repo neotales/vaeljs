@@ -147,7 +147,21 @@ impl CanonicalPath {
     /// unapproved UNC/device paths, drive-relative paths, invalid components,
     /// NUL/control characters, or traversal above the root.
     pub fn parse_absolute(raw: &str) -> Result<Self, PermissionError> {
-        Self::parse_host_path(raw, None, true)
+        Self::parse_host_path(raw, None, true, false)
+    }
+
+    /// Parses a trusted host base path (for example the canonicalized
+    /// process working directory). Unlike guest-supplied selectors, a
+    /// trusted base may legitimately contain non-ASCII Windows components
+    /// (a temp dir named e.g. `napi café …`): the OS produced this path,
+    /// and ASCII case folding in component comparison leaves non-ASCII
+    /// components compared exactly, so accepting them opens no matching
+    /// ambiguity. Every other Windows component rule (8.3 aliases,
+    /// reserved names, trailing dot/space, embedded `:`) still applies,
+    /// and guest selectors parsed through [`Self::parse_absolute`] keep
+    /// rejecting non-ASCII components.
+    fn parse_absolute_trusted_base(raw: &str) -> Result<Self, PermissionError> {
+        Self::parse_host_path(raw, None, true, true)
     }
 
     /// Resolves a selector or event path relative to an absolute `base`.
@@ -158,7 +172,7 @@ impl CanonicalPath {
     /// or [`PermissionError::InvalidTarget`] for malformed input.
     pub fn resolve(raw: &str, base: &Path) -> Result<Self, PermissionError> {
         let base = validate_base(base)?;
-        Self::parse_host_path(raw, Some(&base), false).map_err(|error| {
+        Self::parse_host_path(raw, Some(&base), false, false).map_err(|error| {
             if error == PermissionError::InvalidBase {
                 PermissionError::InvalidTarget
             } else {
@@ -171,6 +185,7 @@ impl CanonicalPath {
         raw: &str,
         base: Option<&Self>,
         require_absolute: bool,
+        allow_non_ascii_windows_components: bool,
     ) -> Result<Self, PermissionError> {
         reject_syntax_text(raw, PermissionError::InvalidTarget)?;
         let expected_flavor = base.map(|base| base.flavor);
@@ -189,7 +204,14 @@ impl CanonicalPath {
             }
             let drive = (bytes[0] as char).to_ascii_uppercase();
             let rest = &raw[3..];
-            let components = collect_components(rest, PathFlavor::Windows, &[], b"/\\", true)?;
+            let components = collect_components(
+                rest,
+                PathFlavor::Windows,
+                &[],
+                b"/\\",
+                true,
+                allow_non_ascii_windows_components,
+            )?;
             return Ok(Self::from_parts(
                 PathFlavor::Windows,
                 Some(drive),
@@ -216,7 +238,7 @@ impl CanonicalPath {
             if rest.starts_with('/') {
                 return Err(PermissionError::InvalidTarget);
             }
-            let components = collect_components(rest, PathFlavor::Unix, &[], b"/", true)?;
+            let components = collect_components(rest, PathFlavor::Unix, &[], b"/", true, false)?;
             return Ok(Self::from_parts(PathFlavor::Unix, None, components));
         }
 
@@ -231,7 +253,8 @@ impl CanonicalPath {
         if base.flavor == PathFlavor::Windows && raw.contains(':') {
             return Err(PermissionError::InvalidTarget);
         }
-        let components = collect_components(raw, base.flavor, &base.components, separators, true)?;
+        let components =
+            collect_components(raw, base.flavor, &base.components, separators, true, false)?;
         Ok(Self::from_parts(base.flavor, base.drive, components))
     }
 
@@ -311,6 +334,7 @@ fn collect_components(
     initial: &[String],
     separators: &[u8],
     reject_root_escape: bool,
+    allow_non_ascii_windows_components: bool,
 ) -> Result<Vec<String>, PermissionError> {
     let mut components = initial.to_vec();
     if raw.is_empty() {
@@ -340,17 +364,22 @@ fn collect_components(
             continue;
         }
         if flavor == PathFlavor::Windows {
-            validate_windows_component(part)?;
+            validate_windows_component(part, allow_non_ascii_windows_components)?;
         }
         components.push(part.to_owned());
     }
     Ok(components)
 }
 
-fn validate_windows_component(component: &str) -> Result<(), PermissionError> {
-    if !component.is_ascii() {
+fn validate_windows_component(
+    component: &str,
+    allow_non_ascii: bool,
+) -> Result<(), PermissionError> {
+    if !allow_non_ascii && !component.is_ascii() {
         // Non-ASCII Windows names have ambiguous Unicode case mappings, so
-        // reject them instead of partially matching.
+        // reject guest-supplied ones instead of partially matching.
+        // Trusted host bases (see `CanonicalPath::parse_absolute_trusted_base`)
+        // skip only this check; every rule below still applies to them.
         return Err(PermissionError::InvalidTarget);
     }
     if component.contains(':') {
@@ -453,7 +482,7 @@ pub(crate) fn validate_base(base: &Path) -> Result<CanonicalPath, PermissionErro
     // through -- so ordinary drive bases validate, while UNC bases still
     // fail in `parse_absolute` (UNC selectors stay unsupported).
     let stripped = strip_windows_verbatim_prefix_str(raw);
-    CanonicalPath::parse_absolute(&stripped).map_err(|_| PermissionError::InvalidBase)
+    CanonicalPath::parse_absolute_trusted_base(&stripped).map_err(|_| PermissionError::InvalidBase)
 }
 
 /// A lexically normalized absolute virtual filesystem path.
@@ -476,7 +505,7 @@ impl CanonicalVfsPath {
         if !raw.starts_with('/') || raw.starts_with("//") || raw.contains('\\') {
             return Err(PermissionError::InvalidTarget);
         }
-        let components = collect_components(&raw[1..], PathFlavor::Unix, &[], b"/", true)?;
+        let components = collect_components(&raw[1..], PathFlavor::Unix, &[], b"/", true, false)?;
         let text = if components.is_empty() {
             "/".to_owned()
         } else {
@@ -2391,6 +2420,31 @@ mod tests {
         assert_eq!(
             CanonicalPath::parse_absolute(r"\\?\C:\Users\dev\work"),
             Err(PermissionError::InvalidTarget)
+        );
+        // A trusted host base may carry non-ASCII Windows components (the
+        // canonicalized cwd of a run started in e.g. a `napi café …` temp
+        // dir): `validate_base` accepts it (with or without the verbatim
+        // prefix), while guest-supplied selectors keep rejecting it, as
+        // do 8.3 aliases in a trusted base.
+        assert_eq!(
+            validate_base(Path::new("C:\\Users\\dev\\napi café work"))
+                .expect("non-ASCII trusted base")
+                .as_str(),
+            "C:/Users/dev/napi café work"
+        );
+        assert_eq!(
+            validate_base(Path::new(r"\\?\C:\Users\dev\napi café work"))
+                .expect("verbatim non-ASCII trusted base")
+                .as_str(),
+            "C:/Users/dev/napi café work"
+        );
+        assert_eq!(
+            CanonicalPath::parse_absolute("C:\\Users\\dev\\napi café work"),
+            Err(PermissionError::InvalidTarget)
+        );
+        assert_eq!(
+            validate_base(Path::new(r"C:\Users\RUNNER~1\work")),
+            Err(PermissionError::InvalidBase)
         );
     }
 

@@ -421,6 +421,9 @@ required-features = ["npm"]
 name = "npm_suite"
 required-features = ["npm"]
 
+# No `required-features`: feature-independent `Vael.permissions` tests
+# (seal/lock, default fast path, descriptor parity) must still run under
+# `--no-default-features`; tests that import `vael:os/env`, `vael:fs`, or
+# `node:*` modules are gated in-file on the exact features they need.
 [[test]]
 name = "permissions"
-required-features = ["vael-env", "vael-fs", "node-compat"]

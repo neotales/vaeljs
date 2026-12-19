@@ -5,6 +5,11 @@
 //! The Lite twin of this suite is `vaeljs-lite-core/tests/permissions.rs`;
 //! both drive the same guest scripts against a scoped
 //! `PermissionEngine` built through the public embedder API.
+//! Tests that import feature-gated modules (`vael:os/env`, `vael:fs`,
+//! `node:*`) are gated on the exact features they need so this suite
+//! still compiles and its feature-independent `Vael.permissions` tests
+//! (seal/lock, default fast path, descriptor parity) run under
+//! `--no-default-features`.
 
 use std::path::{Path, PathBuf};
 
@@ -59,6 +64,7 @@ fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
 /// env/fs scripts branch on this placeholder: granted-tree successes on
 /// Unix, explicit fail-closed denials on Windows. Pure env/permission
 /// assertions stay unconditional on both.
+#[cfg(feature = "node-compat")]
 fn checked_fs_ok() -> &'static str {
     if cfg!(unix) { "true" } else { "false" }
 }
@@ -72,6 +78,7 @@ fn run_scoped(source: &str, flags: &[String], base: &Path) {
         .expect("permission script succeeds");
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn tree_flags(dir: &Path) -> Vec<String> {
     vec![
         "--allow-env=read@glob:VAEL_PERM_*".to_owned(),
@@ -88,6 +95,7 @@ fn tree_flags(dir: &Path) -> Vec<String> {
     ]
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 const API_AND_ENFORCEMENT_SCRIPT: &str = r#"
 import { get as vaelGet, has as vaelHas, set as vaelSet, remove as vaelRemove, toObject } from "vael:os/env";
 import * as vfs from "vael:fs";
@@ -249,6 +257,7 @@ await rejectsCode(() => perms.revoke({ domain: "env", bogus: true }), "VAEL_PERM
 console.log("permissions acceptance script passed");
 "#;
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn env_and_fs_enforcement_paired_with_revoke() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -349,6 +358,7 @@ fn default_runtime_is_sealed_allow_all_fast_path() {
         .expect("default allow-all script succeeds");
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn worker_inherits_parent_engine_and_parent_revoke_narrows_child() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -393,7 +403,7 @@ fn worker_inherits_parent_engine_and_parent_revoke_narrows_child() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn anchored_symlink_dotdot_chdir_and_retained_handles() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -481,6 +491,7 @@ nfs.closeSync(fd);
     run_scoped(&source, &flags, &root);
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn env_convenience_list_defineproperty_and_unwired_modules_fail_closed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -577,6 +588,7 @@ fn descriptor_parity_pollution_undefined_symbol_surrogate_and_null_prototype() {
     );
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 const UNWIRED_AND_RECURSIVE_SCRIPT: &str = r#"
 import * as vfs from "vael:fs";
 import * as nfs from "node:fs";
@@ -717,6 +729,7 @@ if (CHECKED_FS_OK) {
 console.log("unwired backends + recursive prewalk acceptance passed");
 "#;
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn unwired_backends_and_recursive_ops_fail_closed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -770,6 +783,7 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
     );
 }
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn env_read_only_without_list_resolves_direct_key() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -800,6 +814,7 @@ fn env_read_only_without_list_resolves_direct_key() {
     );
 }
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn watchfile_denial_surfaces_and_stops_polling() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -879,7 +894,7 @@ if (CHECKED_FS_OK) {
     run_scoped(&source, &flags, &root);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn root_stat_sync_and_async_in_checked_mode() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -910,7 +925,7 @@ fn root_stat_sync_and_async_in_checked_mode() {
 // Unix-only (like the symlink/root-stat tests above). Windows
 // fail-closed behavior is asserted by the mixed tests and by
 // `vaeljs-std`'s checked unit tests.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn checked_mutations_pinned_round_trip() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -966,6 +981,7 @@ assert(nfs.existsSync(ROOT + "/out/moved.txt"), "vael move checked");
     run_scoped(&source, &flags, &root);
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 #[test]
 fn numeric_open_modes_dir_read_channels_and_env_defineproperty() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1096,4 +1112,64 @@ assert(vaelGet("VAEL_PERM_DEFINE_OK") === undefined, "env key deleted");
     run_scoped(&source, &flags, &root);
     // SAFETY: same disjoint test key; remove the guest-written value.
     unsafe { std::env::remove_var("VAEL_PERM_DEFINE_OK") };
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn array_iterator_poison_before_lazy_node_fs_import_still_enforces_gates() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = canonical_temp_root(&dir);
+    std::fs::create_dir_all(root.join("in")).unwrap();
+    std::fs::create_dir_all(root.join("secret")).unwrap();
+    std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
+    std::fs::write(root.join("secret/b.txt"), "top\n").unwrap();
+    let flags = vec![format!(
+        "--allow-fs=read,list,metadata@tree:{}",
+        root.join("in").display()
+    )];
+    let source = r#"
+// Poison the array iterator before the first (lazy) load of node:fs:
+// the fs factory must not consult it while copying the host bag or
+// installing the permission/open/fd gates.
+let iteratorCalled = false;
+Array.prototype[Symbol.iterator] = () => { iteratorCalled = true; return { next: () => ({ done: true }) }; };
+const nfs = await import("node:fs");
+const ROOT = __ROOT__;
+const CHECKED_FS_OK = __CHECKED_FS_OK__;
+function assert(cond, msg) { if (!cond) throw new Error("assertion failed: " + msg); }
+function throwsCode(fn, code, msg) {
+  try { fn(); } catch (e) { assert(e.code === code, msg + " (got " + e.code + ")"); return; }
+  throw new Error("expected throw: " + msg);
+}
+assert(!iteratorCalled, "lazy node:fs factory never consults Array.prototype[Symbol.iterator]");
+assert(typeof nfs.readFileSync === "function", "node:fs initializes under poisoned iterator");
+assert(typeof nfs.openSync === "function" && typeof nfs.fstatSync === "function", "node:fs open/fstat present under poisoned iterator");
+assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/in/a.txt" }).state === "granted", "poison: read granted for in tree");
+assert(Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:" + ROOT + "/secret/b.txt" }).state === "denied", "poison: read denied for secret tree");
+// Single-path, open, and metadata gates all survive the poison.
+throwsCode(() => nfs.readFileSync(ROOT + "/secret/b.txt", "utf8"), "ERR_ACCESS_DENIED", "poison: readFileSync denied");
+throwsCode(() => nfs.statSync(ROOT + "/secret/b.txt"), "ERR_ACCESS_DENIED", "poison: statSync denied");
+throwsCode(() => nfs.openSync(ROOT + "/secret/b.txt", "r"), "ERR_ACCESS_DENIED", "poison: openSync denied");
+if (CHECKED_FS_OK) {
+  assert(nfs.readFileSync(ROOT + "/in/a.txt", "utf8") === "hello\n", "poison: allowed read succeeds");
+  const fd = nfs.openSync(ROOT + "/in/a.txt", "r");
+  assert(nfs.fstatSync(fd).size === 6, "poison: fd fstat before revoke");
+  Vael.permissions.revokeSync({ domain: "fs", verb: "read", target: "tree:" + ROOT + "/in" });
+  throwsCode(() => nfs.fstatSync(fd), "ERR_ACCESS_DENIED", "poison: fd gate denied after revoke");
+  nfs.closeSync(fd);
+} else {
+  throwsCode(() => nfs.readFileSync(ROOT + "/in/a.txt", "utf8"), "ERR_ACCESS_DENIED", "poison: windows fail-closed read");
+}
+"#;
+    let source = source
+        .replace(
+            "__ROOT__",
+            &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
+        )
+        .replace("__CHECKED_FS_OK__", checked_fs_ok());
+    run_scoped(&source, &flags, &root);
+    assert_eq!(
+        std::fs::read_to_string(root.join("secret/b.txt")).unwrap(),
+        "top\n"
+    );
 }

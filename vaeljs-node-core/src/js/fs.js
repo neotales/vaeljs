@@ -10,6 +10,14 @@
         if (isNpmFsPath(path)) npmFsReadOnly();
     }
     const { fsMod, fsPromisesMod, toFsPath } = ((host) => {
+    // The call site below passes `host` as an unconditional
+    // `{ __proto__: null, ...host }` copy: the engine bag is frozen
+    // (both V8 and Lite), but this group wraps `host.fs*` entries in
+    // place (npm routing, permission gates, fd gates), and object
+    // spread (CopyDataProperties) never consults
+    // `Array.prototype[Symbol.iterator]` — unlike a `for...of` copy,
+    // which guest code could empty by poisoning that iterator before
+    // the first lazy `import("node:fs")`, skipping every gate wrap.
     const BigIntCtor = bootProtos.NativeBigInt;
     // Boot-captured path helpers: glob/cp must not consult the mutable
     // `pathMod` object at call time (SEC-L14).
@@ -442,7 +450,9 @@
             wrapFsGate2(`fs${twoPathGates[i][0]}Sync`, twoPathGates[i][1]);
             wrapFsGate2(`fs${twoPathGates[i][0]}Async`, twoPathGates[i][1]);
         }
-        for (const suffix of ["Sync", "Async"]) {
+        const openSuffixes = ["Sync", "Async"];
+        for (let i = 0; i < openSuffixes.length; i++) {
+            const suffix = openSuffixes[i];
             const openName = `fsOpen${suffix}`;
             const originalOpen = host[openName];
             if (typeof originalOpen === "function") {
@@ -477,7 +487,9 @@
         };
     }
     if (fsPermissionGateFd !== null) {
-        for (const suffix of ["Sync", "Async"]) {
+        const fdSuffixes = ["Sync", "Async"];
+        for (let i = 0; i < fdSuffixes.length; i++) {
+            const suffix = fdSuffixes[i];
             wrapFsGateFd(`fsRead${suffix}`, "read");
             wrapFsGateFd(`fsWrite${suffix}`, "write");
             wrapFsGateFd(`fsFstat${suffix}`, "read");
@@ -5554,4 +5566,4 @@
     // The closures above stay private to this factory; only the facade object
     // is mutable, matching Node.
     return { fsMod: fsSyncFields, fsPromisesMod, toFsPath };
-    })(hasNpmFs ? { __proto__: null, ...host } : host);
+    })({ __proto__: null, ...host });
