@@ -52,6 +52,27 @@
         const replArraySort = bootArraySort;
         const replStringRepeat = bootProtos.stringRepeatIntrinsic;
         const replStringSplit = bootProtos.stringSplitIntrinsic;
+        const replStringToLowerCase = stringToLowerCase;
+        // Windows realpathSync returns verbatim extended-length paths
+        // (`\\?\C:\...`, `\\?\UNC\server\share`) while resolve()
+        // returns plain `C:\...`. Strip the verbatim prefix so
+        // confinement comparisons see one canonical form (only
+        // meaningful on win32; callers gate on the platform).
+        function stripWinVerbatim(p) {
+            if (typeof p !== "string") return p;
+            if (stringStartsWith(p, "\\\\?\\UNC\\")) {
+                return "\\\\" + stringSlice(p, 8);
+            }
+            if (stringStartsWith(p, "\\\\?\\") && p.length >= 6) {
+                const letter = bootStringCharCodeAt(p, 4);
+                const isLetter = (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122);
+                if (isLetter && bootStringCharCodeAt(p, 5) === 58
+                    && p.length >= 7 && bootStringCharCodeAt(p, 6) === 92) {
+                    return stringSlice(p, 4);
+                }
+            }
+            return p;
+        }
         const MAX_LINES = 100000;
         // Reserved words that can never be a persisted REPL binding.
         // `__proto__` is checked explicitly alongside this table:
@@ -1154,7 +1175,10 @@
                     try {
                         const fsMod = deps._getBuiltin("node:fs");
                         if (fsMod && typeof fsMod.realpathSync === "function") {
-                            this._fileCommandRootCanonical = fsMod.realpathSync(this.fileCommandRoot);
+                            const realRoot = fsMod.realpathSync(this.fileCommandRoot);
+                            this._fileCommandRootCanonical = ownOpt(processMod, "platform") === "win32"
+                                ? stripWinVerbatim(realRoot)
+                                : realRoot;
                         }
                     } catch (_) {
                         this._fileCommandRootCanonical = null;
@@ -1462,6 +1486,14 @@
                     if (onLoaded) scheduleMicrotask(() => onLoaded(null, this));
                     return;
                 }
+                // Resolve once (filePath is a non-empty string here:
+                // parseHistoryOptions rejects non-strings and the ""
+                // disable case returned above) so the confinement
+                // check, the Windows symlink probes, and every open
+                // below all name the identical path — a getter-backed
+                // or re-resolved spelling cannot swap the file between
+                // check and open.
+                const resolvedPath = pathMod.resolve(filePath);
                 if (this.allowFileCommands === false) {
                     if (this._historyListener !== null) {
                         this.removeListener("line", this._historyListener);
@@ -1482,7 +1514,7 @@
                 // the history path: an outside-root path must not
                 // become an existence/size oracle, and no OS error
                 // from outside the root may leak to the caller.
-                if (this.fileCommandRoot !== null && this._fileCommandError(filePath) !== null) {
+                if (this.fileCommandRoot !== null && this._fileCommandError(resolvedPath) !== null) {
                     if (this._historyListener !== null) {
                         this.removeListener("line", this._historyListener);
                         this._historyListener = null;
@@ -1525,17 +1557,62 @@
                             : null;
                         const nofollow = !isWin && constants !== null
                             && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : null;
+                        if (nofollow === null && typeof fsMod.lstatSync === "function") {
+                            // Windows has no O_NOFOLLOW: refuse an
+                            // existing (or dangling) symlink BEFORE any
+                            // open follows it. ENOENT means the file
+                            // will be created exclusively below; the
+                            // post-open lstatSync/fstatSync checks after
+                            // the open still run as a second barrier.
+                            let preStats = null;
+                            try {
+                                preStats = fsMod.lstatSync(resolvedPath);
+                            } catch (preErr) {
+                                if (ownOpt(preErr, "code") !== "ENOENT") throw preErr;
+                            }
+                            if (preStats && typeof preStats.isSymbolicLink === "function"
+                                && preStats.isSymbolicLink()) {
+                                throw makeNodeError(
+                                    makeTypeError,
+                                    "ERR_INVALID_ARG_VALUE",
+                                    "The \"filePath\" option must refer to a regular file, not a symbolic link",
+                                );
+                            }
+                        }
                         let fd;
                         try {
                             if (nofollow !== null && typeof constants.O_CREAT === "number"
                                 && typeof constants.O_RDWR === "number") {
                                 fd = fsMod.openSync(
-                                    filePath,
+                                    resolvedPath,
                                     constants.O_RDWR | constants.O_CREAT | nofollow,
                                     0o600,
                                 );
+                            } else if (isWin) {
+                                // Windows: never open the history file
+                                // with "a+"/O_APPEND — FILE_APPEND_DATA
+                                // breaks ftruncateSync(fd, 0) and the
+                                // positional writeSync(fd, ..., 0) in
+                                // _flushHistoryNow, so history would
+                                // silently never persist. Open
+                                // read+write without append instead,
+                                // creating exclusively when missing.
+                                try {
+                                    fd = fsMod.openSync(resolvedPath, "r+", 0o600);
+                                } catch (openErr) {
+                                    if (ownOpt(openErr, "code") !== "ENOENT") throw openErr;
+                                    try {
+                                        fd = fsMod.openSync(resolvedPath, "wx+", 0o600);
+                                    } catch (createErr) {
+                                        if (ownOpt(createErr, "code") === "EEXIST") {
+                                            fd = fsMod.openSync(resolvedPath, "r+", 0o600);
+                                        } else {
+                                            throw createErr;
+                                        }
+                                    }
+                                }
                             } else {
-                                fd = fsMod.openSync(filePath, "a+", 0o600);
+                                fd = fsMod.openSync(resolvedPath, "a+", 0o600);
                             }
                         } catch (openError) {
                             const code = ownOpt(openError, "code");
@@ -1557,7 +1634,7 @@
                         }
                         historyFd = fd;
                         if (nofollow === null && typeof fsMod.lstatSync === "function") {
-                            const linkStats = fsMod.lstatSync(filePath);
+                            const linkStats = fsMod.lstatSync(resolvedPath);
                             if (linkStats && typeof linkStats.isSymbolicLink === "function"
                                 && linkStats.isSymbolicLink()) {
                                 throw makeNodeError(
@@ -1734,7 +1811,9 @@
                     const sep = typeof pathMod.sep === "string" && pathMod.sep.length > 0
                         ? pathMod.sep
                         : "/";
-                    const target = pathMod.resolve(String(file));
+                    const isWin = ownOpt(processMod, "platform") === "win32";
+                    let target = pathMod.resolve(String(file));
+                    if (isWin) target = stripWinVerbatim(target);
                     const rel = pathMod.relative(root, target);
                     if (rel === ".." || stringStartsWith(rel, ".." + sep) || pathMod.isAbsolute(rel)) {
                         return "outside";
@@ -1766,8 +1845,13 @@
                         } catch (_) {
                             return "outside";
                         }
+                        if (isWin) canon = stripWinVerbatim(canon);
                         const rootPrefix = stringEndsWith(root, sep) ? root : root + sep;
-                        if (canon !== root && !stringStartsWith(canon, rootPrefix)) {
+                        // Windows paths compare case-insensitively.
+                        const canonCmp = isWin ? replStringToLowerCase(canon) : canon;
+                        const rootCmp = isWin ? replStringToLowerCase(root) : root;
+                        const rootPrefixCmp = isWin ? replStringToLowerCase(rootPrefix) : rootPrefix;
+                        if (canonCmp !== rootCmp && !stringStartsWith(canonCmp, rootPrefixCmp)) {
                             return "outside";
                         }
                     }
@@ -2188,10 +2272,21 @@
             }
             let down = 0;
             let up = 0;
-            for (let index = 0; index < cmd.length; index++) {
-                const code = bootStringCharCodeAt(cmd, index);
-                if (code === 123 || code === 40 || code === 91) down++;
-                else if (code === 125 || code === 41 || code === 93) up++;
+            // Count brackets with native indexOf scans instead of a
+            // per-character JS loop: editor lines can be megabytes
+            // (NREPL-10), and a char-by-char scan costs seconds on
+            // slow debug engines. Six passes stay strictly O(N).
+            const bracketChars = ["{", "(", "[", "}", ")", "]"];
+            for (let bi = 0; bi < bracketChars.length; bi++) {
+                const bch = bracketChars[bi];
+                let from = 0;
+                let at = stringIndexOf(cmd, bch, from);
+                while (at !== -1) {
+                    if (bi < 3) down++;
+                    else up++;
+                    from = at + 1;
+                    at = stringIndexOf(cmd, bch, from);
+                }
             }
             let depth = down - up;
             if (depth > 0) {

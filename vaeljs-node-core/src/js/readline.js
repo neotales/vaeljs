@@ -697,8 +697,15 @@
                     const end = idx === -1 ? text.length : idx;
                     if (end > pos) {
                         const chunk = rlStringSlice(text, pos, end);
-                        this.line = rlStringSlice(this.line, 0, this.cursor)
-                            + chunk + rlStringSlice(this.line, this.cursor);
+                        if (this.cursor === this.line.length) {
+                            // Append-at-end fast path: one concatenation
+                            // instead of slicing both sides around the
+                            // cursor (keeps large pastes linear).
+                            this.line += chunk;
+                        } else {
+                            this.line = rlStringSlice(this.line, 0, this.cursor)
+                                + chunk + rlStringSlice(this.line, this.cursor);
+                        }
                         this.cursor += chunk.length;
                         this._buffer = this.line;
                         pos = end;

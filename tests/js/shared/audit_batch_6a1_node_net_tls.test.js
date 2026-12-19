@@ -191,7 +191,7 @@ test("NNET-02 socket/server asyncDispose, destroySoon, resetAndDestroy exist and
     assert.strictEquals(typeof new net.Socket().bufferSize, "number");
     assert.strictEquals(new net.Server().connections, undefined);
 
-    const server = net.createServer((sock) => sock.on("data", (d) => sock.write(d)));
+    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
     await listen(server, 0, "127.0.0.1");
     const client = net.connect(server.address().port, "127.0.0.1");
     await once(client, "connect");
@@ -215,7 +215,7 @@ test("NNET-02 socket/server asyncDispose, destroySoon, resetAndDestroy exist and
 });
 
 test("NNET-04/NTLS-03 native handles cannot be forged from options", async () => {
-    const server = net.createServer((sock) => sock.on("data", (d) => sock.write(d)));
+    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
     await listen(server, 0, "127.0.0.1");
     const victim = net.connect(server.address().port, "127.0.0.1");
     await once(victim, "connect");
@@ -299,9 +299,16 @@ test("NNET-01 pending dials are capped and destroy() cancels them", async () => 
 
 test("NNET-05 destroy() settles writes blocked on a non-draining peer", async () => {
     let peerSocket = null;
-    const server = net.createServer({ pauseOnConnect: true }, (sock) => { peerSocket = sock; });
+    const server = net.createServer({ pauseOnConnect: true }, (sock) => {
+        // macOS/Windows send a TCP RST when the client is destroyed
+        // with unread kernel buffers; without an "error" listener the
+        // peer socket's ECONNRESET crashes the whole test runner.
+        sock.on("error", () => {});
+        peerSocket = sock;
+    });
     await listen(server, 0, "127.0.0.1");
     const client = net.connect(server.address().port, "127.0.0.1");
+    client.on("error", () => {});
     await once(client, "connect");
     const callbacks = [];
     // Fill the OS buffers until a write is genuinely pending: Windows
@@ -437,7 +444,7 @@ test("NNET-12/15 Unix sockets work, unlink on close, and re-listen (both engines
     if (IS_WINDOWS) return;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-6a1-"));
     const sockPath = path.join(dir, "echo.sock");
-    const server = net.createServer((sock) => sock.on("data", (d) => sock.write(d)));
+    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
     await listen(server, sockPath);
     assert.strictEquals(server.address(), sockPath);
     const client = net.connect(sockPath);
@@ -474,7 +481,7 @@ test("NNET-14/20 BlockList validation and family-strict matching", async () => {
 
 test("NNET-19 writes larger than the 16 MiB host cap are chunked", async () => {
     let received = 0;
-    const server = net.createServer((sock) => sock.on("data", (d) => { received += d.length; }));
+    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => { received += d.length; }); });
     await listen(server, 0, "127.0.0.1");
     const client = net.connect(server.address().port, "127.0.0.1");
     await once(client, "connect");
@@ -1049,7 +1056,7 @@ test("R2-H2 tls.connect destroy() cancels a pending dial promptly", async () => 
 });
 
 test("R2-H4 Promise.prototype.then poisoning cannot forge socket ids", async () => {
-    const server = net.createServer((sock) => sock.on("data", (d) => sock.write(d)));
+    const server = net.createServer((sock) => { sock.on("error", () => {}); sock.on("data", (d) => sock.write(d)); });
     await listen(server, 0, "127.0.0.1");
     const port = server.address().port;
     const origThen = Promise.prototype.then;

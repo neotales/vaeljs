@@ -3759,6 +3759,15 @@ fn host_worker_spawn<'js>(
             "worker nesting-depth limit exceeded",
         ));
     }
+    // R2-SEC-H2 (Lite JS spawn path): prime the cached main-thread
+    // umask snapshot before the worker starts so a worker 0-arg
+    // `process.umask()` read on macOS/BSD (no read-only probe) returns
+    // the snapshot instead of failing with EIO. Only main-thread
+    // spawns (`depth == 1`) prime it, after the depth/budget checks —
+    // mirroring `spawn` above and V8's `spawn_worker_inner`.
+    if depth == 1 {
+        let _ = vaeljs_node_core::process::umask_for_role(false, None);
+    }
 
     struct SavedTransferPort {
         port_id: u64,
@@ -5264,6 +5273,17 @@ mod tests {
                     return "spawned";
                 } catch (error) { return error && error.code ? error.code : String(error); }
             };
+            // Parameterized padding depth: 140 frames fits the default
+            // 1 MiB debug C stack on every OS; 250 does not (see the
+            // 2 MiB-stack run in the host test below).
+            exports.spawnViaPaddedReflectApplyN = (spawnFn, count) => {
+                try {
+                    let a = [spawnFn, null, []];
+                    for (let i = 0; i < count; i += 1) a = [Reflect.apply, null, a];
+                    Reflect.apply(Reflect.apply, null, a);
+                    return "spawned";
+                } catch (error) { return error && error.code ? error.code : String(error); }
+            };
             "#,
         )
         .expect("write helper cjs");
@@ -5337,11 +5357,48 @@ mod tests {
             "#,
         )
         .expect("write main mjs");
-        let mut runtime = crate::Runtime::with_options(
+        // Default 1 MiB stack: 140 nested Reflect.apply frames still
+        // fits the debug C stack on macOS/Windows/Linux and must stay
+        // denied (past MAX_STACK_FRAMES = 128).
+        let main140 = dir.path().join("main140.mjs");
+        std::fs::write(
+            &main140,
+            r#"
+            import { Worker } from "node:worker_threads";
+            import { createRequire } from "node:module";
+            const requireFn = createRequire(import.meta.url);
+            const helper = requireFn("./helper.cjs");
+            if (helper.value !== 42) throw new Error("helper.cjs did not load");
+            const trampolineSpawn = () => new Worker("1 + 1", { eval: true });
+            const viaPadded140 = helper.spawnViaPaddedReflectApplyN(trampolineSpawn, 140);
+            if (viaPadded140 !== "ERR_ACCESS_DENIED") {
+                throw new Error("140-frame padded Reflect.apply spawn not denied: " + viaPadded140);
+            }
+            "#,
+        )
+        .expect("write main140 mjs");
+        let mut runtime140 = crate::Runtime::with_options(
             crate::RuntimeOptions::new()
                 .with_local_cjs_root(dir.path())
                 .with_node_compat(true)
                 .with_worker_host(true),
+        )
+        .expect("esm+cjs runtime (default stack)");
+        runtime140
+            .run_file(&main140)
+            .expect("140-frame padded spawn denied under default stack");
+        drop(runtime140);
+        // 250 nested Reflect.apply C frames overflow the default
+        // 1 MiB debug C stack on macOS/Windows before reaching the
+        // spawn; run the full scenario under a 2 MiB stack (still
+        // <= 8 MiB, so the extended probe runs) to exercise all 250
+        // real frames on every OS.
+        let mut runtime = crate::Runtime::with_options(
+            crate::RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_node_compat(true)
+                .with_worker_host(true)
+                .with_max_stack_size(2 * 1024 * 1024),
         )
         .expect("esm+cjs runtime");
         runtime

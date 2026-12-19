@@ -3327,7 +3327,7 @@ mod tests {
         assert_eq!(relative(Style::Win32, "/a", "/a").unwrap(), "");
         assert_eq!(relative(Style::Win32, "\\a", "\\a").unwrap(), "");
         assert_eq!(relative(Style::Win32, "C:", "C:").unwrap(), "");
-        assert_eq!(relative(Style::Win32, "a", "C:\\b").unwrap(), "C:\\b");
+        assert_eq!(relative(Style::Win32, "D:\\a", "C:\\b").unwrap(), "C:\\b");
         assert_eq!(
             relative(Style::Win32, "\\\\foo\\baz-quux", "\\\\foo\\baz").unwrap(),
             "..\\baz"

@@ -2,19 +2,28 @@
     // fields. Strings use UTF-16 to preserve lone surrogates. Reference ids
     // are implicit, assigned in encounter order before visiting children.
     //
-    // Limits (NV8-14): 32 MiB output cap, depth 256, 1,048,576 references,
+    // Limits (NV8-14): 32 MiB output cap, depth 512, 1,048,576 references,
     // array length 4,194,304. All container state is read through
     // boot-captured intrinsics (NV8-01/NV8-02), never through overridable
     // guest accessors, iterators, or prototype methods.
     function createLiteCloneClasses() {
         const cap = 32 * 1024 * 1024;
-        const maxDepth = 256;
+        const maxDepth = 512;
         const maxReferences = 1048576;
         const maxArrayLength = 4194304;
         const defaultViews = Symbol();
         const viewNames = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
             "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array",
             "BigInt64Array", "BigUint64Array", "Float16Array", "DataView", "Buffer"];
+        // Null-prototype twin for index-driven lookup: an out-of-range
+        // byte can never walk (possibly guest-polluted) Array.prototype.
+        const viewNamesByIndex = {
+            __proto__: null,
+            0: "Int8Array", 1: "Uint8Array", 2: "Uint8ClampedArray", 3: "Int16Array",
+            4: "Uint16Array", 5: "Int32Array", 6: "Uint32Array", 7: "Float32Array",
+            8: "Float64Array", 9: "BigInt64Array", 10: "BigUint64Array",
+            11: "Float16Array", 12: "DataView", 13: "Buffer", length: 14,
+        };
         const tag = {
             undefined: 0, null: 1, false: 2, true: 3, number: 4, bigint: 5, string: 6,
             reference: 7, object: 8, array: 9, date: 10, regexp: 11, map: 12, set: 13,
@@ -68,7 +77,6 @@
         const nativeBigIntCtor = bootProtos.NativeBigInt;
         const uint16ArrayCtor = bootProtos.typedArrayCtors.Uint16Array;
         const dvGetUint8 = fnCallBind(DataView.prototype.getUint8);
-        const arrayPushIntrinsic = fnCallBind(nativeArrayCtor.prototype.push);
         const regExpTestIntrinsic = fnCallBind(RegExp.prototype.test);
         const digitPattern = /^-?[0-9a-f]+$/;
         const weakMapHasBrand = fnCallBind(WeakMap.prototype.has);
@@ -282,13 +290,14 @@
                     }
                     this.#length = startLength;
                     const iter = bootProtos.mapEntriesIntrinsic(this.#seen);
-                    const stale = [];
+                    const stale = objectCreate(null);
+                    let staleLen = 0;
                     for (;;) {
                         const step = bootProtos.mapIterProtoNext(iter);
                         if (step.done) break;
-                        if (step.value[1] >= startReferences) arrayPushIntrinsic(stale, step.value[0]);
+                        if (step.value[1] >= startReferences) stale[staleLen++] = step.value[0];
                     }
-                    for (let i = 0; i < stale.length; i += 1) {
+                    for (let i = 0; i < staleLen; i += 1) {
                         bootProtos.mapDeleteIntrinsic(this.#seen, stale[i]);
                     }
                     throw error;
@@ -296,161 +305,221 @@
                     this.#writing = false;
                 }
             }
-            #value(value, depth) {
-                if (depth > maxDepth) oversized();
-                if (value === null) { this.#byte(tag.null); return; }
-                switch (typeof value) {
-                    case "undefined": this.#byte(tag.undefined); return;
-                    case "boolean": this.#byte(value ? tag.true : tag.false); return;
-                    case "number": this.#byte(tag.number); this.writeDouble(value); return;
-                    case "bigint": this.#byte(tag.bigint); this.#string(bigintToString(value, 16)); return;
-                    case "string": this.#byte(tag.string); this.#string(value); return;
-                    case "object": break;
-                    default: cloneValueError();
-                }
-                // NV8-03: proxies are rejected before any trap can run.
-                if (hostIsProxy !== null && hostIsProxy(value)) cloneValueError();
-                const existing = mapGetIntrinsic(this.#seen, value);
-                if (existing !== undefined) {
-                    this.#byte(tag.reference); this.writeUint32(existing); return;
-                }
-                if (bootProtos.mapSizeGet(this.#seen) >= maxReferences) oversized();
-                mapSetIntrinsic(this.#seen, value, bootProtos.mapSizeGet(this.#seen));
-                let arrayLength;
-                // R2 H5: genuine internal-slot brand checks. The old
-                // Object.prototype.toString dispatch read guest
-                // @@toStringTag (throwing getters broke legitimate Maps,
-                // and forged tags smuggled Promises/WeakMaps/etc. past
-                // the cloneability check as plain objects). Brand probes
-                // use captured intrinsic methods that throw on objects
-                // lacking the internal slot and never consult the tag.
-                if (isSharedArrayBuffer(value)) cloneValueError();
-                // R3 H5: native trap-free predicates; no `.then` brand
-                // probe (SpeciesConstructor / child promises) at all.
-                if (hostIsPromise !== null && hostIsPromise(value)) cloneValueError();
-                if (hasBrand(weakMapHasBrand, value, brandProbeKey)) cloneValueError();
-                if (hasBrand(weakSetHasBrand, value, brandProbeKey)) cloneValueError();
-                if (weakRefDerefBrand !== null && hasBrand(weakRefDerefBrand, value)) cloneValueError();
-                if (finalizationUnregisterBrand !== null
-                    && hasBrand(finalizationUnregisterBrand, value, brandProbeKey)) cloneValueError();
-                if (hasBrand(symbolValueOfBrand, value)) cloneValueError();
-                if (hostIsModuleNamespace !== null && hostIsModuleNamespace(value)) cloneValueError();
-                let dateTime;
-                let isDateBrand = false;
-                try { dateTime = bootProtos.dateGetTimeIntrinsic(value); isDateBrand = true; } catch { dateTime = undefined; }
-                let regexpSource = null;
-                // R3 M3: RegExp.prototype itself must not serialize as
-                // a RegExp (its source getter returns "(?:)").
-                if (value !== regExpProto) {
-                    try { regexpSource = bootProtos.regExpSourceGet(value); } catch { regexpSource = null; }
-                }
-                let mapSize = -1;
-                try { mapSize = bootProtos.mapSizeGet(value); } catch { mapSize = -1; }
-                let setSize = -1;
-                try { setSize = bootProtos.setSizeGet(value); } catch { setSize = -1; }
-                if (arrayIsArray(value)) {
-                    arrayLength = value.length;
-                    if (!bootNumberIsSafeInteger(arrayLength) || arrayLength < 0 || arrayLength > maxArrayLength) oversized();
-                    this.#byte(tag.array); this.writeUint32(arrayLength);
-                } else if (isDateBrand) {
-                    this.#byte(tag.date); this.writeDouble(dateTime); return;
-                } else if (regexpSource !== null) {
-                    this.#byte(tag.regexp);
-                    this.#string(regexpSource);
-                    this.#string(regExpFlagsOf(value));
-                    return;
-                } else if (mapSize >= 0) {
-                    // NV8-01: internal size + intrinsic entries iterator,
-                    // bounded to the captured size.
-                    this.#byte(tag.map); this.writeUint32(mapSize);
-                    const iter = bootProtos.mapEntriesIntrinsic(value);
-                    let count = 0;
-                    for (;;) {
-                        const step = bootProtos.mapIterProtoNext(iter);
-                        if (step.done) break;
-                        if (count >= mapSize) cloneValueError();
-                        count += 1;
-                        this.#value(step.value[0], depth + 1); this.#value(step.value[1], depth + 1);
+            #value(rootValue, rootDepth) {
+                // Iterative work stack (NV8-14): nested objects must
+                // not consume one JS (and C) stack frame per level —
+                // on macOS/Windows debug QuickJS builds 200 nested
+                // objects overflow the 1 MiB C stack before the depth
+                // cap is reached. Containers are driven by explicit
+                // continuation frames (kind 1 object/array key, 2 map,
+                // 3 set, 4 error); wire order and reference encounter
+                // order are unchanged from the recursive form.
+                const stack = objectCreate(null);
+                let sp = 0;
+                stack[sp++] = { __proto__: null, kind: 0, value: rootValue, depth: rootDepth };
+                while (sp > 0) {
+                    const task = stack[--sp];
+                    delete stack[sp];
+                    if (task.kind === 1) {
+                        if (task.index < task.keys.length) {
+                            const key = task.keys[task.index];
+                            task.index += 1;
+                            if (task.arrayLength !== undefined) checkArrayKey(key, task.arrayLength);
+                            this.#string(key);
+                            stack[sp++] = task;
+                            stack[sp++] = { __proto__: null, kind: 0, value: task.value[key], depth: task.depth + 1 };
+                        }
+                        continue;
                     }
-                    if (count !== mapSize) cloneValueError();
-                    return;
-                } else if (setSize >= 0) {
-                    this.#byte(tag.set); this.writeUint32(setSize);
-                    const iter = bootProtos.setValuesIntrinsic(value);
-                    let count = 0;
-                    for (;;) {
-                        const step = bootProtos.setIterProtoNext(iter);
-                        if (step.done) break;
-                        if (count >= setSize) cloneValueError();
-                        count += 1;
-                        this.#value(step.value, depth + 1);
+                    if (task.kind === 2) {
+                        const step = bootProtos.mapIterProtoNext(task.iter);
+                        if (step.done) {
+                            if (task.count !== task.size) cloneValueError();
+                            continue;
+                        }
+                        if (task.count >= task.size) cloneValueError();
+                        task.count += 1;
+                        stack[sp++] = task;
+                        stack[sp++] = { __proto__: null, kind: 0, value: step.value[1], depth: task.depth + 1 };
+                        stack[sp++] = { __proto__: null, kind: 0, value: step.value[0], depth: task.depth + 1 };
+                        continue;
                     }
-                    if (count !== setSize) cloneValueError();
-                    return;
-                } else if (isRealArrayBuffer(value)) {
-                    // NV8-07: O(1) reverse transfer lookup.
-                    const transferId = mapGetIntrinsic(this.#transferByBuffer, value);
-                    if (transferId !== undefined) {
-                        this.#byte(tag.transferred); this.writeUint32(transferId); return;
+                    if (task.kind === 3) {
+                        const step = bootProtos.setIterProtoNext(task.iter);
+                        if (step.done) {
+                            if (task.count !== task.size) cloneValueError();
+                            continue;
+                        }
+                        if (task.count >= task.size) cloneValueError();
+                        task.count += 1;
+                        stack[sp++] = task;
+                        stack[sp++] = { __proto__: null, kind: 0, value: step.value, depth: task.depth + 1 };
+                        continue;
                     }
-                    const bytes = new makeUint8Array(value);
-                    this.#byte(tag.buffer); this.writeUint32(bytes.length); this.writeRawBytes(bytes);
-                    return;
-                } else if (bootArrayBufferIsView(value)) {
-                    const type = bufferIsBuffer(value) ? "Buffer" : taTagOf(value) ?? "DataView";
-                    const dataView = type === "DataView";
-                    const index = indexOfViewName(type);
-                    if (index < 0) cloneValueError();
-                    const length = dataView ? dvByteLengthOf(value) : taByteLengthOf(value);
-                    if (this.#defaultViews) {
-                        // Like Node's DefaultSerializer, never include bytes
-                        // outside the visible view (e.g. pooled Buffer data).
-                        this.#byte(tag.viewBytes); this.#byte(index);
-                        this.writeUint32(length);
-                        this.writeRawBytes(value);
+                    if (task.kind === 4) {
+                        if (task.stage === 0) {
+                            task.stage = 1;
+                            stack[sp++] = task;
+                            const stackValue = typeof task.value.stack === "string" ? task.value.stack : undefined;
+                            stack[sp++] = { __proto__: null, kind: 0, value: stackValue, depth: task.depth + 1 };
+                        } else {
+                            stack[sp++] = { __proto__: null, kind: 0, value: task.value.cause, depth: task.depth + 1 };
+                        }
+                        continue;
+                    }
+                    const value = task.value;
+                    const depth = task.depth;
+                    if (depth > maxDepth) oversized();
+                    if (value === null) { this.#byte(tag.null); continue; }
+                    switch (typeof value) {
+                        case "undefined": this.#byte(tag.undefined); continue;
+                        case "boolean": this.#byte(value ? tag.true : tag.false); continue;
+                        case "number": this.#byte(tag.number); this.writeDouble(value); continue;
+                        case "bigint": this.#byte(tag.bigint); this.#string(bigintToString(value, 16)); continue;
+                        case "string": this.#byte(tag.string); this.#string(value); continue;
+                        case "object": break;
+                        default: cloneValueError();
+                    }
+                    // NV8-03: proxies are rejected before any trap can run.
+                    if (hostIsProxy !== null && hostIsProxy(value)) cloneValueError();
+                    const existing = mapGetIntrinsic(this.#seen, value);
+                    if (existing !== undefined) {
+                        this.#byte(tag.reference); this.writeUint32(existing); continue;
+                    }
+                    if (bootProtos.mapSizeGet(this.#seen) >= maxReferences) oversized();
+                    mapSetIntrinsic(this.#seen, value, bootProtos.mapSizeGet(this.#seen));
+                    let arrayLength;
+                    // R2 H5: genuine internal-slot brand checks. The old
+                    // Object.prototype.toString dispatch read guest
+                    // @@toStringTag (throwing getters broke legitimate Maps,
+                    // and forged tags smuggled Promises/WeakMaps/etc. past
+                    // the cloneability check as plain objects). Brand probes
+                    // use captured intrinsic methods that throw on objects
+                    // lacking the internal slot and never consult the tag.
+                    if (isSharedArrayBuffer(value)) cloneValueError();
+                    // R3 H5: native trap-free predicates; no `.then` brand
+                    // probe (SpeciesConstructor / child promises) at all.
+                    if (hostIsPromise !== null && hostIsPromise(value)) cloneValueError();
+                    if (hasBrand(weakMapHasBrand, value, brandProbeKey)) cloneValueError();
+                    if (hasBrand(weakSetHasBrand, value, brandProbeKey)) cloneValueError();
+                    if (weakRefDerefBrand !== null && hasBrand(weakRefDerefBrand, value)) cloneValueError();
+                    if (finalizationUnregisterBrand !== null
+                        && hasBrand(finalizationUnregisterBrand, value, brandProbeKey)) cloneValueError();
+                    if (hasBrand(symbolValueOfBrand, value)) cloneValueError();
+                    if (hostIsModuleNamespace !== null && hostIsModuleNamespace(value)) cloneValueError();
+                    let dateTime;
+                    let isDateBrand = false;
+                    try { dateTime = bootProtos.dateGetTimeIntrinsic(value); isDateBrand = true; } catch { dateTime = undefined; }
+                    let regexpSource = null;
+                    // R3 M3: RegExp.prototype itself must not serialize as
+                    // a RegExp (its source getter returns "(?:)").
+                    if (value !== regExpProto) {
+                        try { regexpSource = bootProtos.regExpSourceGet(value); } catch { regexpSource = null; }
+                    }
+                    let mapSize = -1;
+                    try { mapSize = bootProtos.mapSizeGet(value); } catch { mapSize = -1; }
+                    let setSize = -1;
+                    try { setSize = bootProtos.setSizeGet(value); } catch { setSize = -1; }
+                    if (arrayIsArray(value)) {
+                        arrayLength = value.length;
+                        if (!bootNumberIsSafeInteger(arrayLength) || arrayLength < 0 || arrayLength > maxArrayLength) oversized();
+                        this.#byte(tag.array); this.writeUint32(arrayLength);
+                    } else if (isDateBrand) {
+                        this.#byte(tag.date); this.writeDouble(dateTime); continue;
+                    } else if (regexpSource !== null) {
+                        this.#byte(tag.regexp);
+                        this.#string(regexpSource);
+                        this.#string(regExpFlagsOf(value));
+                        continue;
+                    } else if (mapSize >= 0) {
+                        // NV8-01: internal size + intrinsic entries iterator,
+                        // bounded to the captured size. The kind-2 frame
+                        // advances it one entry at a time.
+                        this.#byte(tag.map); this.writeUint32(mapSize);
+                        stack[sp++] = {
+                            __proto__: null,
+                            kind: 2,
+                            iter: bootProtos.mapEntriesIntrinsic(value),
+                            count: 0,
+                            size: mapSize,
+                            depth,
+                        };
+                        continue;
+                    } else if (setSize >= 0) {
+                        this.#byte(tag.set); this.writeUint32(setSize);
+                        stack[sp++] = {
+                            __proto__: null,
+                            kind: 3,
+                            iter: bootProtos.setValuesIntrinsic(value),
+                            count: 0,
+                            size: setSize,
+                            depth,
+                        };
+                        continue;
+                    } else if (isRealArrayBuffer(value)) {
+                        // NV8-07: O(1) reverse transfer lookup.
+                        const transferId = mapGetIntrinsic(this.#transferByBuffer, value);
+                        if (transferId !== undefined) {
+                            this.#byte(tag.transferred); this.writeUint32(transferId); continue;
+                        }
+                        const bytes = new makeUint8Array(value);
+                        this.#byte(tag.buffer); this.writeUint32(bytes.length); this.writeRawBytes(bytes);
+                        continue;
+                    } else if (bootArrayBufferIsView(value)) {
+                        const type = bufferIsBuffer(value) ? "Buffer" : taTagOf(value) ?? "DataView";
+                        const dataView = type === "DataView";
+                        const index = indexOfViewName(type);
+                        if (index < 0) cloneValueError();
+                        const length = dataView ? dvByteLengthOf(value) : taByteLengthOf(value);
+                        if (this.#defaultViews) {
+                            // Like Node's DefaultSerializer, never include bytes
+                            // outside the visible view (e.g. pooled Buffer data).
+                            this.#byte(tag.viewBytes); this.#byte(index);
+                            this.writeUint32(length);
+                            this.writeRawBytes(value);
+                        } else {
+                            this.#byte(tag.view); this.#byte(index);
+                            this.writeUint32(dataView ? dvByteOffsetOf(value) : taByteOffsetOf(value));
+                            this.writeUint32(length);
+                            stack[sp++] = {
+                                __proto__: null,
+                                kind: 0,
+                                value: dataView ? dvBufferOf(value) : taBufferOf(value),
+                                depth: depth + 1,
+                            };
+                        }
+                        continue;
+                    } else if (isErrorBrand(value)) {
+                        this.#byte(tag.error); this.#string(stringCoerce(value.name)); this.#string(stringCoerce(value.message));
+                        stack[sp++] = { __proto__: null, kind: 4, value, depth, stage: 0 };
+                        continue;
                     } else {
-                        this.#byte(tag.view); this.#byte(index);
-                        this.writeUint32(dataView ? dvByteOffsetOf(value) : taByteOffsetOf(value));
-                        this.writeUint32(length);
-                        this.#value(dataView ? dvBufferOf(value) : taBufferOf(value), depth + 1);
+                        // NV8-13: boxed primitives via captured valueOf brand
+                        // probes (throwing valueOf = not that boxed type).
+                        try {
+                            const prim = bootProtos.numberValueOfIntrinsic(value);
+                            this.#byte(tag.boxedNumber); this.writeDouble(prim); continue;
+                        } catch { /* not a boxed Number */ }
+                        try {
+                            const prim = bootProtos.stringValueOfIntrinsic(value);
+                            this.#byte(tag.boxedString); this.#string(prim); continue;
+                        } catch { /* not a boxed String */ }
+                        try {
+                            const prim = bootProtos.booleanValueOfIntrinsic(value);
+                            this.#byte(tag.boxedBoolean); this.writeUint32(prim ? 1 : 0); continue;
+                        } catch { /* not a boxed Boolean */ }
+                        try {
+                            const prim = bootProtos.bigintValueOfIntrinsic(value);
+                            this.#byte(tag.boxedBigInt); this.#string(bigintToString(prim, 16)); continue;
+                        } catch { /* not a boxed BigInt */ }
+                        // NV8-12: any remaining object (class instances,
+                        // null-prototype, cross-realm) clones as a plain bag
+                        // of own enumerable string-keyed properties.
+                        this.#byte(tag.object);
                     }
-                    return;
-                } else if (isErrorBrand(value)) {
-                    this.#byte(tag.error); this.#string(stringCoerce(value.name)); this.#string(stringCoerce(value.message));
-                    this.#value(typeof value.stack === "string" ? value.stack : undefined, depth + 1);
-                    this.#value(value.cause, depth + 1);
-                    return;
-                } else {
-                    // NV8-13: boxed primitives via captured valueOf brand
-                    // probes (throwing valueOf = not that boxed type).
-                    try {
-                        const prim = bootProtos.numberValueOfIntrinsic(value);
-                        this.#byte(tag.boxedNumber); this.writeDouble(prim); return;
-                    } catch { /* not a boxed Number */ }
-                    try {
-                        const prim = bootProtos.stringValueOfIntrinsic(value);
-                        this.#byte(tag.boxedString); this.#string(prim); return;
-                    } catch { /* not a boxed String */ }
-                    try {
-                        const prim = bootProtos.booleanValueOfIntrinsic(value);
-                        this.#byte(tag.boxedBoolean); this.writeUint32(prim ? 1 : 0); return;
-                    } catch { /* not a boxed Boolean */ }
-                    try {
-                        const prim = bootProtos.bigintValueOfIntrinsic(value);
-                        this.#byte(tag.boxedBigInt); this.#string(bigintToString(prim, 16)); return;
-                    } catch { /* not a boxed BigInt */ }
-                    // NV8-12: any remaining object (class instances,
-                    // null-prototype, cross-realm) clones as a plain bag
-                    // of own enumerable string-keyed properties.
-                    this.#byte(tag.object);
-                }
-                const keys = objectKeys(value);
-                this.writeUint32(keys.length);
-                for (let ki = 0; ki < keys.length; ki += 1) {
-                    const key = keys[ki];
-                    if (arrayLength !== undefined) checkArrayKey(key, arrayLength);
-                    this.#string(key);
-                    this.#value(value[key], depth + 1);
+                    const keys = objectKeys(value);
+                    this.writeUint32(keys.length);
+                    stack[sp++] = { __proto__: null, kind: 1, keys, index: 0, value, depth, arrayLength };
                 }
             }
         }
@@ -471,7 +540,8 @@
             #data;
             #offset = 0;
             #version = 0;
-            #seen = [];
+            #seen = objectCreate(null);
+            #seenLen = 0;
             #transfers = new nativeMapCtor();
             constructor(buffer) {
                 const bytes = bytesOf(buffer);
@@ -562,100 +632,235 @@
                 mapSetIntrinsic(this.#transfers, id >>> 0, buffer);
             }
             readValue() { return this.#value(0); }
-            #value(depth) {
-                if (depth > maxDepth) oversized();
-                const type = this.#byte();
-                switch (type) {
-                    case tag.undefined: return undefined;
-                    case tag.null: return null;
-                    case tag.false: return false;
-                    case tag.true: return true;
-                    case tag.number: return this.readDouble();
-                    case tag.string: return this.#string();
-                    case tag.bigint: {
-                        const digits = this.#string();
-                        if (!regExpTestIntrinsic(digitPattern, digits)) invalidData();
-                        return digits[0] === "-" ? -nativeBigIntCtor("0x" + stringSlice(digits, 1)) : nativeBigIntCtor("0x" + digits);
+            #value(rootDepth) {
+                // Iterative counterpart of the serializer's work stack
+                // (NV8-14): containers are created and registered in
+                // #seen before their children are read (so cyclic
+                // references resolve exactly as in the recursive form),
+                // then explicit frames collect each child as it
+                // completes: obj/array defineDataProp per key, map pairs
+                // key-then-value, set adds, error defines stack/cause,
+                // view creates the view once its buffer has decoded.
+                // Depth is still enforced per read at maxDepth.
+                const stack = objectCreate(null);
+                let sp = 0;
+                let depth = rootDepth;
+                let completed;
+                let reading = true;
+                const advance = (frame) => {
+                    if (frame.kind === "obj") {
+                        if (frame.index >= frame.count) return false;
+                        frame.key = this.#string();
+                        if (frame.arrayLength !== undefined) checkArrayKey(frame.key, frame.arrayLength);
+                        frame.index += 1;
+                        depth = frame.depth + 1;
+                        return true;
                     }
-                    case tag.reference: {
-                        const refId = this.readUint32();
-                        if (refId >= this.#seen.length || this.#seen[refId] === undefined) invalidData();
-                        return this.#seen[refId];
+                    if (frame.kind === "map") {
+                        if (frame.stage === 0 && frame.index >= frame.count) return false;
+                        depth = frame.depth + 1;
+                        return true;
                     }
-                    case tag.boxedNumber: return this.#boxed(depth, new NumberCtor(this.readDouble()));
-                    case tag.boxedString: return this.#boxed(depth, new StringCtor(this.#string()));
-                    case tag.boxedBoolean: {
-                        const flag = this.readUint32();
-                        if (flag > 1) invalidData();
-                        return this.#boxed(depth, new BooleanCtor(flag === 1));
+                    if (frame.kind === "set") {
+                        if (frame.index >= frame.count) return false;
+                        depth = frame.depth + 1;
+                        return true;
                     }
-                    case tag.boxedBigInt: {
-                        const digits = this.#string();
-                        if (!regExpTestIntrinsic(digitPattern, digits)) invalidData();
-                        const prim = digits[0] === "-" ? -nativeBigIntCtor("0x" + stringSlice(digits, 1)) : nativeBigIntCtor("0x" + digits);
-                        return this.#boxed(depth, ObjectCtor(prim));
-                    }
-                }
-                if (this.#seen.length >= maxReferences) oversized();
-                const id = this.#seen.length;
-                arrayPushIntrinsic(this.#seen, undefined);
-                const save = (value) => (this.#seen[id] = value);
-                switch (type) {
-                    case tag.object:
-                    case tag.array: {
-                        const length = type === tag.array ? this.readUint32() : undefined;
-                        if (length > maxArrayLength) oversized();
-                        const result = save(length === undefined ? {} : new nativeArrayCtor(length));
-                        const count = this.#count(5);
-                        for (let i = 0; i < count; i++) {
-                            const key = this.#string();
-                            if (length !== undefined) checkArrayKey(key, length);
-                            defineDataProp(result, key, this.#value(depth + 1));
+                    depth = frame.depth + 1;
+                    return true;
+                };
+                while (true) {
+                    if (!reading) {
+                        if (sp === 0) return completed;
+                        const frame = stack[sp - 1];
+                        if (frame.kind === "obj") {
+                            defineDataProp(frame.result, frame.key, completed);
+                            if (advance(frame)) { reading = true; continue; }
+                            delete stack[--sp];
+                            completed = frame.result;
+                            continue;
                         }
-                        return result;
+                        if (frame.kind === "map") {
+                            if (frame.stage === 0) {
+                                frame.key = completed;
+                                frame.stage = 1;
+                                depth = frame.depth + 1;
+                                reading = true;
+                                continue;
+                            }
+                            mapSetIntrinsic(frame.result, frame.key, completed);
+                            frame.key = undefined;
+                            frame.stage = 0;
+                            frame.index += 1;
+                            if (advance(frame)) { reading = true; continue; }
+                            delete stack[--sp];
+                            completed = frame.result;
+                            continue;
+                        }
+                        if (frame.kind === "set") {
+                            setAddIntrinsic(frame.result, completed);
+                            frame.index += 1;
+                            if (advance(frame)) { reading = true; continue; }
+                            delete stack[--sp];
+                            completed = frame.result;
+                            continue;
+                        }
+                        if (frame.kind === "error") {
+                            if (frame.stage === 0) {
+                                if (completed !== undefined) {
+                                    objectDefineProperty(frame.result, "stack", dataDescriptor(completed));
+                                }
+                                frame.stage = 1;
+                                depth = frame.depth + 1;
+                                reading = true;
+                                continue;
+                            }
+                            if (completed !== undefined) {
+                                objectDefineProperty(frame.result, "cause", dataDescriptor(completed));
+                            }
+                            delete stack[--sp];
+                            completed = frame.result;
+                            continue;
+                        }
+                        // view frame: buffer child just completed.
+                        const viewResult = createView(frame.name, completed, frame.offset, frame.length);
+                        this.#seen[frame.id] = viewResult;
+                        completed = viewResult;
+                        delete stack[--sp];
+                        continue;
                     }
-                    case tag.date: return save(new nativeDateCtor(this.readDouble()));
-                    case tag.regexp: return save(new bootProtos.NativeRegExp(this.#string(), this.#string()));
-                    case tag.map: {
-                        const result = save(new bootProtos.NativeMap());
-                        const count = this.#count(2);
-                        for (let i = 0; i < count; i++) mapSetIntrinsic(result, this.#value(depth + 1), this.#value(depth + 1));
-                        return result;
+                    if (depth > maxDepth) oversized();
+                    const type = this.#byte();
+                    switch (type) {
+                        case tag.undefined: completed = undefined; reading = false; continue;
+                        case tag.null: completed = null; reading = false; continue;
+                        case tag.false: completed = false; reading = false; continue;
+                        case tag.true: completed = true; reading = false; continue;
+                        case tag.number: completed = this.readDouble(); reading = false; continue;
+                        case tag.string: completed = this.#string(); reading = false; continue;
+                        case tag.bigint: {
+                            const digits = this.#string();
+                            if (!regExpTestIntrinsic(digitPattern, digits)) invalidData();
+                            completed = digits[0] === "-" ? -nativeBigIntCtor("0x" + stringSlice(digits, 1)) : nativeBigIntCtor("0x" + digits);
+                            reading = false;
+                            continue;
+                        }
+                        case tag.reference: {
+                            const refId = this.readUint32();
+                            if (!(refId >= 0 && refId < this.#seenLen) || this.#seen[refId] === undefined) invalidData();
+                            completed = this.#seen[refId];
+                            reading = false;
+                            continue;
+                        }
+                        case tag.boxedNumber: completed = this.#boxed(depth, new NumberCtor(this.readDouble())); reading = false; continue;
+                        case tag.boxedString: completed = this.#boxed(depth, new StringCtor(this.#string())); reading = false; continue;
+                        case tag.boxedBoolean: {
+                            const flag = this.readUint32();
+                            if (flag > 1) invalidData();
+                            completed = this.#boxed(depth, new BooleanCtor(flag === 1));
+                            reading = false;
+                            continue;
+                        }
+                        case tag.boxedBigInt: {
+                            const digits = this.#string();
+                            if (!regExpTestIntrinsic(digitPattern, digits)) invalidData();
+                            const prim = digits[0] === "-" ? -nativeBigIntCtor("0x" + stringSlice(digits, 1)) : nativeBigIntCtor("0x" + digits);
+                            completed = this.#boxed(depth, ObjectCtor(prim));
+                            reading = false;
+                            continue;
+                        }
                     }
-                    case tag.set: {
-                        const result = save(new bootProtos.NativeSet());
-                        const count = this.#count(1);
-                        for (let i = 0; i < count; i++) setAddIntrinsic(result, this.#value(depth + 1));
-                        return result;
+                    if (this.#seenLen >= maxReferences) oversized();
+                    const id = this.#seenLen;
+                    this.#seenLen += 1;
+                    const save = (value) => (this.#seen[id] = value);
+                    switch (type) {
+                        case tag.object:
+                        case tag.array: {
+                            const length = type === tag.array ? this.readUint32() : undefined;
+                            if (length > maxArrayLength) oversized();
+                            const result = save(length === undefined ? {} : new nativeArrayCtor(length));
+                            const count = this.#count(5);
+                            const frame = { __proto__: null, kind: "obj", result, count, index: 0, arrayLength: length, depth, key: undefined };
+                            stack[sp++] = frame;
+                            if (advance(frame)) {
+                                reading = true;
+                            } else {
+                                delete stack[--sp];
+                                completed = result;
+                                reading = false;
+                            }
+                            continue;
+                        }
+                        case tag.date: completed = save(new nativeDateCtor(this.readDouble())); reading = false; continue;
+                        case tag.regexp: completed = save(new bootProtos.NativeRegExp(this.#string(), this.#string())); reading = false; continue;
+                        case tag.map: {
+                            const result = save(new bootProtos.NativeMap());
+                            const count = this.#count(2);
+                            const frame = { __proto__: null, kind: "map", result, count, index: 0, stage: 0, key: undefined, depth };
+                            stack[sp++] = frame;
+                            if (advance(frame)) {
+                                reading = true;
+                            } else {
+                                delete stack[--sp];
+                                completed = result;
+                                reading = false;
+                            }
+                            continue;
+                        }
+                        case tag.set: {
+                            const result = save(new bootProtos.NativeSet());
+                            const count = this.#count(1);
+                            const frame = { __proto__: null, kind: "set", result, count, index: 0, depth };
+                            stack[sp++] = frame;
+                            if (advance(frame)) {
+                                reading = true;
+                            } else {
+                                delete stack[--sp];
+                                completed = result;
+                                reading = false;
+                            }
+                            continue;
+                        }
+                        case tag.buffer: completed = save(this.#readBacking(this.#count(1))); reading = false; continue;
+                        case tag.transferred: {
+                            const buffer = mapGetIntrinsic(this.#transfers, this.readUint32());
+                            if (buffer === undefined) invalidData();
+                            completed = save(buffer);
+                            reading = false;
+                            continue;
+                        }
+                        case tag.view: {
+                            const viewIdx = this.#byte();
+                            if (!(viewIdx >= 0 && viewIdx < viewNamesByIndex.length)) invalidData();
+                            const name = viewNamesByIndex[viewIdx];
+                            const offset = this.readUint32();
+                            const length = this.readUint32();
+                            stack[sp++] = { __proto__: null, kind: "view", id, name, offset, length, depth };
+                            depth = depth + 1;
+                            reading = true;
+                            continue;
+                        }
+                        case tag.viewBytes: {
+                            const viewIdx = this.#byte();
+                            if (!(viewIdx >= 0 && viewIdx < viewNamesByIndex.length)) invalidData();
+                            const name = viewNamesByIndex[viewIdx];
+                            const length = this.#count(1);
+                            completed = save(createView(name, this.#readBacking(length), 0, length));
+                            reading = false;
+                            continue;
+                        }
+                        case tag.error: {
+                            const name = this.#string();
+                            const Ctor = bootProtos.cloneErrorCtors[name] ?? makeError;
+                            const result = save(new Ctor(this.#string()));
+                            stack[sp++] = { __proto__: null, kind: "error", result, stage: 0, depth };
+                            depth = depth + 1;
+                            reading = true;
+                            continue;
+                        }
+                        default: invalidData();
                     }
-                    case tag.buffer: return save(this.#readBacking(this.#count(1)));
-                    case tag.transferred: {
-                        const buffer = mapGetIntrinsic(this.#transfers, this.readUint32());
-                        if (buffer === undefined) invalidData();
-                        return save(buffer);
-                    }
-                    case tag.view: {
-                        const name = viewNames[this.#byte()];
-                        const offset = this.readUint32();
-                        const length = this.readUint32();
-                        return save(createView(name, this.#value(depth + 1), offset, length));
-                    }
-                    case tag.viewBytes: {
-                        const name = viewNames[this.#byte()];
-                        const length = this.#count(1);
-                        return save(createView(name, this.#readBacking(length), 0, length));
-                    }
-                    case tag.error: {
-                        const name = this.#string();
-                        const Ctor = bootProtos.cloneErrorCtors[name] ?? makeError;
-                        const result = save(new Ctor(this.#string()));
-                        const stack = this.#value(depth + 1);
-                        const cause = this.#value(depth + 1);
-                        if (stack !== undefined) objectDefineProperty(result, "stack", dataDescriptor(stack));
-                        if (cause !== undefined) objectDefineProperty(result, "cause", dataDescriptor(cause));
-                        return result;
-                    }
-                    default: invalidData();
                 }
             }
             // Registers a boxed primitive in the reference table (NV8-13).
@@ -663,9 +868,8 @@
             // (they have no cloned children), so a plain save suffices;
             // the wrapper keeps the switch above table-driven.
             #boxed(_depth, value) {
-                if (this.#seen.length >= maxReferences) oversized();
-                const id = this.#seen.length;
-                arrayPushIntrinsic(this.#seen, value);
+                if (this.#seenLen >= maxReferences) oversized();
+                this.#seen[this.#seenLen++] = value;
                 return value;
             }
         }

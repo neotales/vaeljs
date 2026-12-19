@@ -1219,3 +1219,138 @@ test("R5-L: parentPort registration/dispatch ignore Array.prototype[0] setter", 
         await worker.terminate().catch(() => {});
     }
 });
+
+// ---------------------------------------------------------------------------
+// R2 final (Sec M1 / reviewer): Lite clone work stacks, frame objects, the
+// deserializer reference table (#seen), the serializer rollback list, and
+// view-name lookup must all be prototype-safe. A throwing or hijacking
+// setter installed at index "0" on Array.prototype or Object.prototype
+// must never intercept stack[0], a frame, #seen[0], a rollback entry, or
+// an out-of-range view index during serialize/deserialize. The wire
+// format and reference encounter order are unchanged (fixed Lite bytes
+// below), and the depth boundary is exactly 512 pass / 513 RangeError.
+// ---------------------------------------------------------------------------
+
+test("R2-M1: Array/Object.prototype[0] setters cannot intercept clone stacks or #seen", () => {
+    const buf = new ArrayBuffer(8);
+    new Uint8Array(buf).set([1, 2, 3, 4, 5, 6, 7, 8]);
+    const cyclic = { name: "cyc" };
+    cyclic.self = cyclic;
+    const payload = {
+        nested: {
+            arr: [1, "two", { deep: true }],
+            map: new Map([["k", { v: 2 }]]),
+            set: new Set([3, 4]),
+        },
+        view: new Uint8Array(buf, 2, 3),
+        dv: new DataView(buf, 1, 4),
+        boxedNum: new Number(5),
+        boxedStr: new String("hi"),
+        boxedBool: new Boolean(true),
+        boxedBig: Object(7n),
+        err: new Error("boom42", { cause: { why: 1 } }),
+        cyclic,
+        list: [cyclic, { x: 9 }],
+    };
+    const checkPayload = (decoded) => {
+        assert.deepEqual(decoded.nested.arr, [1, "two", { deep: true }]);
+        assert.equal(decoded.nested.map.get("k").v, 2);
+        assert.ok(decoded.nested.set.has(3) && decoded.nested.set.has(4));
+        assert.deepEqual(Array.from(decoded.view), [3, 4, 5]);
+        assert.equal(decoded.dv.byteLength, 4);
+        assert.equal(decoded.dv.getUint8(0), 2);
+        assert.equal(decoded.boxedNum.valueOf(), 5);
+        assert.equal(decoded.boxedStr.valueOf(), "hi");
+        assert.equal(decoded.boxedBool.valueOf(), true);
+        assert.equal(decoded.boxedBig.valueOf(), 7n);
+        assert.equal(decoded.err.message, "boom42");
+        assert.deepEqual(decoded.err.cause, { why: 1 });
+        assert.equal(decoded.cyclic.self, decoded.cyclic);
+        assert.equal(decoded.list[0], decoded.cyclic);
+        assert.deepEqual(decoded.list[1], { x: 9 });
+    };
+    checkPayload(v8.deserialize(v8.serialize(payload)));
+    for (const proto of [Array.prototype, Object.prototype]) {
+        for (const mode of ["throw", "hijack"]) {
+            let hijacked;
+            Object.defineProperty(proto, "0", {
+                configurable: true,
+                set(value) {
+                    if (mode === "throw") throw new Error("polluted-0-setter");
+                    hijacked = value;
+                },
+            });
+            let decoded;
+            try {
+                decoded = v8.deserialize(v8.serialize(payload));
+            } finally {
+                delete proto[0];
+            }
+            checkPayload(decoded);
+            assert.equal(hijacked, undefined, "index-0 hijack setter must not capture clone state");
+        }
+    }
+});
+
+test("R2-M1: fixed Lite wire bytes and reference ordering are unchanged", () => {
+    const fixedPayload = () => {
+        const shared = { n: 1 };
+        shared.self = shared;
+        const err = new Error("boom", { cause: "why" });
+        Object.defineProperty(err, "stack", { value: "STACK", configurable: true, writable: true });
+        const buf = new ArrayBuffer(4);
+        new Uint8Array(buf).set([10, 20, 30, 40]);
+        return {
+            shared,
+            again: shared,
+            view: new Uint8Array(buf),
+            dv: new DataView(buf, 1, 2),
+            err,
+            boxed: new Number(7),
+            map: new Map([["k", 3]]),
+            set: new Set([4]),
+        };
+    };
+    const bytes = v8.serialize(fixedPayload());
+    if (isLite) {
+        // Format-1 wire bytes captured from the pre-R2 serializer: the
+        // null-prototype stack/#seen refactor must not change a single
+        // byte or the reference encounter order.
+        assert.equal(
+            bytes.toString("hex"),
+            "564a4c010808000000060000007300680061007200650064000802000000010000006e0004000000000000f03f04000000730065006c00660007010000000500000061006700610069006e0007010000000400000076006900650077001201040000000a141e280200000064007600120c02000000141e0300000065007200720010050000004500720072006f0072000400000062006f006f006d00060500000053005400410043004b0006030000007700680079000500000062006f00780065006400130000000000001c40030000006d00610070000c0100000006010000006b00040000000000000840030000007300650074000d01000000040000000000001040",
+        );
+    }
+    assert.ok(bytes.equals(v8.serialize(fixedPayload())), "wire bytes must be deterministic");
+    const decoded = v8.deserialize(bytes);
+    assert.equal(decoded.shared.self, decoded.shared);
+    assert.equal(decoded.again, decoded.shared);
+    assert.deepEqual(Array.from(decoded.view), [10, 20, 30, 40]);
+    assert.equal(decoded.dv.byteLength, 2);
+    assert.equal(decoded.dv.getUint8(0), 20);
+    assert.equal(decoded.err.name, "Error");
+    assert.equal(decoded.err.message, "boom");
+    assert.equal(decoded.err.stack, "STACK");
+    assert.equal(decoded.err.cause, "why");
+    assert.equal(decoded.boxed.valueOf(), 7);
+    assert.equal(decoded.map.get("k"), 3);
+    assert.ok(decoded.set.has(4));
+});
+
+test("R2-M1: depth boundary is exactly 512 pass / 513 RangeError for all containers", () => {
+    const nest = (kind, n) => {
+        let value = 1;
+        for (let i = 0; i < n; i += 1) {
+            if (kind === "obj") value = { a: value };
+            else if (kind === "arr") value = [value];
+            else if (kind === "map") value = new Map([["k", value]]);
+            else value = new Set([value]);
+        }
+        return value;
+    };
+    for (const kind of ["obj", "arr", "map", "set"]) {
+        // 512 nested containers round-trip; 513 is rejected.
+        v8.deserialize(v8.serialize(nest(kind, 512)));
+        assert.throws(() => v8.serialize(nest(kind, 513)), RangeError);
+    }
+});

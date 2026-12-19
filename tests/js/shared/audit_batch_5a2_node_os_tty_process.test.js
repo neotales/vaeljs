@@ -389,8 +389,18 @@ test("NPROC-15/NPROC-10: invalid env writes are ignored/truncated and never pois
 test("NPROC-20: env enumeration keys match named reads", () => {
     const keys = Object.keys(process.env);
     assert.ok(Array.isArray(keys));
-    assert.ok(keys.includes("PATH") || process.env.PATH === undefined);
-    if (process.env.PATH !== undefined) assert.ok(keys.includes("PATH"));
+    // Windows enumerates the environment block verbatim (usually
+    // "Path"), so PATH must be matched case-insensitively there.
+    if (process.platform === "win32") {
+        if (process.env.PATH !== undefined) {
+            assert.ok(keys.some((k) => k.toUpperCase() === "PATH"), `PATH not enumerated in ${JSON.stringify(keys)}`);
+        }
+    } else if (process.env.PATH !== undefined) {
+        assert.ok(keys.includes("PATH"));
+    }
+    for (const k of keys) {
+        assert.notStrictEqual(process.env[k], undefined, `enumerated env key ${JSON.stringify(k)} must resolve`);
+    }
 });
 
 test("NPROC-22: exitCode validation matches Node", () => {
