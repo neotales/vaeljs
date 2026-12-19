@@ -186,6 +186,105 @@ where
     read_file_cancellable_with_fifo_guard(path, options, cancel, allow_fifo, || Ok(()), on_bytes)
 }
 
+/// Checked-mode [`read_file_cancellable_with_budget`]: same budget,
+/// cancellation, and FIFO semantics, but the descriptor comes from a
+/// handle-relative no-follow open (see
+/// [`super::checked::open_checked_nofollow`]) so no symlink at any
+/// component can redirect the read after the caller's path check.
+pub fn read_file_checked_nofollow_cancellable<F>(
+    path: impl AsRef<Path>,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    allow_fifo: bool,
+    on_bytes: F,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnMut(usize) -> Result<(), FsError>,
+{
+    read_file_checked_nofollow_cancellable_with_fifo_guard(
+        path,
+        options,
+        cancel,
+        allow_fifo,
+        || Ok(()),
+        on_bytes,
+    )
+}
+
+/// Checked-mode [`read_file_cancellable_with_fifo_guard`]; see
+/// [`read_file_checked_nofollow_cancellable`].
+pub fn read_file_checked_nofollow_cancellable_with_fifo_guard<G, F, B>(
+    path: impl AsRef<Path>,
+    options: ReadOptions,
+    cancel: Option<&AtomicBool>,
+    allow_fifo: bool,
+    on_fifo: F,
+    mut on_bytes: B,
+) -> Result<Vec<u8>, FsError>
+where
+    F: FnOnce() -> Result<G, FsError>,
+    B: FnMut(usize) -> Result<(), FsError>,
+{
+    let path = path.as_ref();
+    validate_path(path)?;
+    check_cancel(cancel)?;
+    let mut file = super::checked::open_checked_nofollow(
+        path,
+        &super::checked::CheckedOpenOptions {
+            read: true,
+            nonblock: cfg!(unix),
+            ..super::checked::CheckedOpenOptions::default()
+        },
+    )?;
+    check_cancel(cancel)?;
+    let meta = file.metadata().map_err(map_io_error)?;
+    if meta.is_dir() {
+        return Err(FsError::IsADirectory {
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    #[cfg(unix)]
+    let fifo = ops::is_fifo(&meta);
+    #[cfg(not(unix))]
+    let fifo = false;
+    if fifo {
+        if !allow_fifo {
+            return Err(FsError::InvalidArgument {
+                reason: "target path must be a regular file",
+            });
+        }
+    } else if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
+    }
+    if options
+        .max_bytes
+        .is_some_and(|max| meta.is_file() && meta.len() > max)
+    {
+        return Err(FsError::TooLarge {
+            limit: options.max_bytes.unwrap(),
+            actual: Some(meta.len()),
+        });
+    }
+    if fifo {
+        #[cfg(unix)]
+        {
+            let _fifo_guard = on_fifo()?;
+            return read_fifo_cancellable(&mut file, options, cancel, &mut on_bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = on_fifo;
+            return Err(FsError::InvalidArgument {
+                reason: "target path must be a regular file",
+            });
+        }
+    }
+    ops::clear_nonblock(&file)?;
+    read_regular_cancellable(&mut file, options, cancel, &mut on_bytes)
+}
+
 /// Like [`read_file_cancellable_with_budget`], acquiring `on_fifo`'s guard only
 /// after the opened descriptor's own metadata confirms a FIFO.
 ///
@@ -600,6 +699,53 @@ pub fn write_file_cancellable(
     }
     let mut file = ops::open_with_creation_gate(&open, path, options.create, options.create_new, 0)
         .map_err(|e| ops::map_open_file_error(path, e))?;
+    ops::require_regular_then_prepare(&file, !options.append && !options.create_new)?;
+    if let Some(mode) = options.mode {
+        set_mode(&file, mode)?;
+    }
+    write_chunks(&mut file, bytes, cancel)?;
+    check_cancel(cancel)
+}
+/// Checked-mode [`write_file_cancellable`]: same option semantics, but
+/// the destination handle comes from a handle-relative no-follow open
+/// (see [`super::checked::open_checked_nofollow`]). Truncation happens
+/// only after the opened handle is proven a regular file; append and
+/// exclusive-create semantics match the unchecked variant.
+pub fn write_file_checked_nofollow_cancellable(
+    path: impl AsRef<Path>,
+    bytes: impl AsRef<[u8]>,
+    options: WriteFileOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), FsError> {
+    let path = path.as_ref();
+    let bytes = bytes.as_ref();
+    validate_path(path)?;
+    validate_mode(options.mode)?;
+    if options.create_new && options.append {
+        return Err(invalid("create_new conflicts with append"));
+    }
+    if options
+        .max_bytes
+        .is_some_and(|max| bytes.len() as u64 > max)
+    {
+        return Err(FsError::TooLarge {
+            limit: options.max_bytes.unwrap(),
+            actual: Some(bytes.len() as u64),
+        });
+    }
+    check_cancel(cancel)?;
+    let mut file = super::checked::open_checked_nofollow(
+        path,
+        &super::checked::CheckedOpenOptions {
+            write: true,
+            create: options.create,
+            create_new: options.create_new,
+            append: options.append,
+            nonblock: cfg!(unix),
+            mode: options.mode.or(Some(0o666)),
+            ..super::checked::CheckedOpenOptions::default()
+        },
+    )?;
     ops::require_regular_then_prepare(&file, !options.append && !options.create_new)?;
     if let Some(mode) = options.mode {
         set_mode(&file, mode)?;

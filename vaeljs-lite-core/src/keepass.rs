@@ -48,6 +48,17 @@ pub(super) const EXPORTS: &[&str] = &[
     "Database",
 ];
 
+/// Host-file vault backends are not permission-mediated: in checked
+/// mode (including missing permission state) they fail closed with
+/// `VAEL_PERMISSION_DENIED`. In-memory byte operations remain allowed.
+fn host_file_denied(ctx: &Ctx<'_>) -> bool {
+    !crate::perm_state::snapshot(ctx).fast_path
+}
+
+fn permission_denied() -> Boundary {
+    Boundary::Keepass(KeePassError::permission_denied())
+}
+
 fn factory_source() -> String {
     // `concat!` only accepts literals. The shared facade is a `&str`, so the
     // expression parentheses are added here. The bytes match the previous
@@ -564,6 +575,7 @@ fn parse_credentials<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     allow_key_path: bool,
+    host_denied: bool,
 ) -> KResult<CredentialInput> {
     let mut input = CredentialInput::default();
     let mut key_path: Option<String> = None;
@@ -589,6 +601,9 @@ fn parse_credentials<'js>(
                         "credentials.keyFile must be a Uint8Array",
                         keepass::MAX_KEY_FILE_BYTES,
                     )?));
+                }
+                "keyFilePath" if host_denied => {
+                    return Err(Boundary::Keepass(KeePassError::permission_denied()));
                 }
                 "keyFilePath" if allow_key_path => {
                     key_path = Some(read_string(
@@ -642,7 +657,12 @@ fn parse_optional_credentials<'js>(
     if value.is_undefined() {
         Ok(None)
     } else {
-        Ok(Some(parse_credentials(ctx, value, allow_key_path)?))
+        Ok(Some(parse_credentials(
+            ctx,
+            value,
+            allow_key_path,
+            host_file_denied(ctx),
+        )?))
     }
 }
 
@@ -1295,6 +1315,9 @@ fn subtract_pending_source(ctx: &Ctx<'_>, bytes: usize) -> KResult<()> {
 /// aggregate-cap accounting by the caller.
 fn open_pending_sync(ctx: &Ctx<'_>, entry: &mut HandleEntry) -> KResult<usize> {
     let _open_guard = entry.try_begin_open()?;
+    if entry.pending_is_file() && host_file_denied(ctx) {
+        return Err(permission_denied());
+    }
     if entry.pending_is_file() && virtual_fs_refusal(ctx).is_some() {
         return Err(Boundary::Keepass(KeePassError::new(
             keepass::KeePassErrorCode::Unsupported,
@@ -1324,6 +1347,9 @@ fn save_sync_to_file(
     options: &SaveOptions,
     target: Option<String>,
 ) -> KResult<()> {
+    if host_file_denied(ctx) {
+        return Err(permission_denied());
+    }
     if virtual_fs_refusal(ctx).is_some() {
         return Err(Boundary::Keepass(KeePassError::new(
             keepass::KeePassErrorCode::Unsupported,
@@ -1561,6 +1587,9 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             let limits = parse_limits(ctx, &options_value)?;
             let entry = match kind.as_str() {
                 "file" => {
+                    if host_file_denied(ctx) {
+                        return Err(permission_denied());
+                    }
                     if virtual_fs_refusal(ctx).is_some() {
                         return Err(Boundary::Keepass(KeePassError::new(
                             keepass::KeePassErrorCode::Unsupported,
@@ -1574,7 +1603,8 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                             "invalid KDBX path",
                         )));
                     }
-                    let input = parse_credentials(ctx, &credentials_value, true)?;
+                    let input =
+                        parse_credentials(ctx, &credentials_value, true, host_file_denied(ctx))?;
                     drop(keepass::build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::File(path.clone()),
@@ -1592,7 +1622,8 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
                         "bytes must be a Uint8Array",
                         vault_limit,
                     )?;
-                    let input = parse_credentials(ctx, &credentials_value, false)?;
+                    let input =
+                        parse_credentials(ctx, &credentials_value, false, host_file_denied(ctx))?;
                     drop(keepass::build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
@@ -1607,6 +1638,9 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             Ok(json::ok(&id.to_string()))
         }
         "open" | "openFile" => {
+            if method == "openFile" && host_file_denied(ctx) {
+                return Err(permission_denied());
+            }
             if method == "openFile" && virtual_fs_refusal(ctx).is_some() {
                 return Err(Boundary::Keepass(KeePassError::new(
                     keepass::KeePassErrorCode::Unsupported,
@@ -1623,7 +1657,12 @@ fn module_call<'js>(ctx: &Ctx<'js>, method: &str, args: &Array<'js>) -> KResult<
             } else {
                 Value::new_undefined(ctx.clone())
             };
-            let input = parse_credentials(ctx, &credentials_value, method == "openFile")?;
+            let input = parse_credentials(
+                ctx,
+                &credentials_value,
+                method == "openFile",
+                host_file_denied(ctx),
+            )?;
             let limits = parse_limits(ctx, &options_value)?;
             let bound_path = if method == "openFile" {
                 Some(read_string(ctx, &first, "path must be a string")?)
@@ -2521,6 +2560,7 @@ fn host_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             .get(1)
             .ok_or_else(|| Exception::throw_type(&ctx, "credentials are required"))?,
         false,
+        host_file_denied(&ctx),
     ) {
         Ok(input) => input,
         Err(Boundary::Js(error)) => return Err(error),
@@ -2596,12 +2636,16 @@ fn host_open_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         Err(Boundary::Js(error)) => return Err(error),
         Err(other) => return finish(&ctx, Err(other)),
     };
+    if host_file_denied(&ctx) {
+        return finish(&ctx, Err(permission_denied()));
+    }
     let input = match parse_credentials(
         &ctx,
         args.0
             .get(1)
             .ok_or_else(|| Exception::throw_type(&ctx, "credentials are required"))?,
         true,
+        host_file_denied(&ctx),
     ) {
         Ok(input) => input,
         Err(Boundary::Js(error)) => return Err(error),
@@ -2678,6 +2722,9 @@ fn host_open_handle<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<
     // before cloning the source or credentials.
     let (open_guard, pending) = match with_entry_mut(&ctx, handle, |entry| {
         let guard = entry.try_begin_open()?;
+        if entry.pending_is_file() && host_file_denied(&ctx) {
+            return Err(permission_denied());
+        }
         if entry.pending_is_file() && virtual_fs_refusal(&ctx).is_some() {
             return Err(Boundary::Keepass(KeePassError::new(
                 keepass::KeePassErrorCode::Unsupported,
@@ -2836,6 +2883,9 @@ fn host_to_bytes<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
 }
 
 fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if host_file_denied(&ctx) {
+        return finish(&ctx, Err(permission_denied()));
+    }
     if let Some(result) = virtual_fs_refusal(&ctx) {
         return result;
     }
@@ -2923,6 +2973,9 @@ fn host_save_as<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
 }
 
 fn host_save_bound<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if host_file_denied(&ctx) {
+        return finish(&ctx, Err(permission_denied()));
+    }
     if let Some(result) = virtual_fs_refusal(&ctx) {
         return result;
     }

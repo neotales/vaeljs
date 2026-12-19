@@ -1208,6 +1208,21 @@
     const hostProcessEnvSet = typeof host.processEnvSet === "function" ? host.processEnvSet : null;
     const hostProcessEnvDelete = typeof host.processEnvDelete === "function" ? host.processEnvDelete : null;
     const hostProcessEnvVersion = typeof host.processEnvVersion === "function" ? host.processEnvVersion : null;
+    // Rust permission gate for `process.env`: when a scoped engine is
+    // installed this throws `ERR_ACCESS_DENIED` for denied keys before the
+    // JS snapshot cache is consulted, so the cache can never serve a value
+    // after `Vael.permissions.revokeSync`. Absent on pre-gate host bags.
+    const hostProcessEnvGate = typeof host.processEnvGate === "function" ? host.processEnvGate : null;
+    const hostProcessEnvListGate = typeof host.processEnvListGate === "function" ? host.processEnvListGate : null;
+    // Direct per-key host read (`op_node_process_env_get_one` /
+    // `host_process_env_get_one`): re-checks `env:read` for the single
+    // key in Rust and reads it straight from the env store. The JS
+    // snapshot cache is populated from entries filtered by BOTH
+    // `env:list` and `env:read`, so a read-only grant without `list`
+    // would otherwise make `process.env.KEY` come back `undefined`.
+    const hostProcessEnvGetOne = typeof host.processEnvGetOne === "function"
+        ? host.processEnvGetOne
+        : (typeof host.processEnvGet === "function" ? host.processEnvGet : null);
     // Captured at factory time (after the fs.js npm-routing wrappers were
     // installed on the host bag) so `process.loadEnvFile` reads through an
     // unpatched internal helper, never the mutable `node:fs` module object.
@@ -1242,23 +1257,40 @@
     // V8's optional-string op represents an absent value as null; QuickJS
     // returns undefined. Both mean the property is absent.
     function processEnvGet(key) {
+        if (hostProcessEnvGate !== null) hostProcessEnvGate(key, "read");
         refreshEnvCache();
         if (envIsWin32) {
             const actual = envCacheActualKey(key);
-            return actual === undefined ? undefined : envCache[actual];
+            if (actual !== undefined) return envCache[actual];
+        } else if (hasOwn(envCache, key)) {
+            return envCache[key];
         }
-        return hasOwn(envCache, key) ? envCache[key] : undefined;
+        // Cache miss: read the single key directly from the host store
+        // (its Rust side re-checks `env:read` for this key). This is
+        // what makes `--allow-env=read@key:K` (with zero `env:list`)
+        // return K's value from `process.env.K`, `'K' in process.env`,
+        // and its own-property descriptor, while enumeration still
+        // throws. V8 absent values are `null`; normalize to undefined.
+        if (hostProcessEnvGetOne !== null) {
+            const direct = hostProcessEnvGetOne(key);
+            return direct === null ? undefined : direct;
+        }
+        return undefined;
     }
 
     const processEnv = new Proxy(objectCreate(null), {
         get(_target, prop) {
             if (typeof prop === "symbol") return undefined;
+            // The read gate runs before the JS override/cache layers so a
+            // value captured earlier can never be served after revocation.
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "read");
             if (envOverrideHas(prop)) return envOverrideGet(prop);
             if (envDeletedHas(prop)) return undefined;
             return processEnvGet(prop);
         },
         set(_target, prop, value) {
             if (typeof prop === "symbol") return false;
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "write");
             let nextValue = stringCoerce(value);
             // Node truncates values at the first NUL (NPROC-15).
             const nulAt = reflectApplyIntrinsic(nativeStringIndexOf, nextValue, ["\0"]);
@@ -1311,12 +1343,14 @@
         },
         has(_target, prop) {
             if (typeof prop === "symbol") return false;
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "read");
             if (envOverrideHas(prop)) return true;
             if (envDeletedHas(prop)) return false;
             return processEnvGet(prop) !== undefined;
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "remove");
             if (!isValidProcessEnvKey(prop)) return true;
             if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
                 envOverrideDelete(prop);
@@ -1332,7 +1366,49 @@
             envJsVersion += 1;
             return true;
         },
+        defineProperty(_target, prop, descriptor) {
+            if (typeof prop === "symbol") return false;
+            // Defining a `process.env` entry is a write: gate it in Rust
+            // instead of mutating the proxy target ungated.
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "write");
+            if (!isValidProcessEnvKey(prop)) return true;
+            // Pre-validate the descriptor BEFORE any environment write:
+            // process.env entries are always writable/enumerable/
+            // configurable data properties, so any other attribute shape
+            // (including accessor descriptors) is a TypeError and must
+            // leave the environment untouched.
+            if (descriptor === null || typeof descriptor !== "object"
+                || hasOwn(descriptor, "get") || hasOwn(descriptor, "set")
+                || descriptor.configurable !== true
+                || descriptor.enumerable !== true
+                || descriptor.writable !== true) {
+                throw new makeTypeError(
+                    "process.env properties must be defined as writable, enumerable, configurable data properties",
+                );
+            }
+            if (!hasOwn(descriptor, "value")) {
+                return false;
+            }
+            let nextValue = stringCoerce(descriptor.value);
+            const nulAt = reflectApplyIntrinsic(nativeStringIndexOf, nextValue, ["\0"]);
+            if (nulAt !== -1) {
+                nextValue = stringSlice(nextValue, 0, nulAt);
+            }
+            if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
+                envDeletedDelete(prop);
+                envOverrideDelete(prop);
+                envJsVersion += 1;
+                return true;
+            }
+            envDeletedDelete(prop);
+            envOverrideSet(prop, nextValue);
+            envJsVersion += 1;
+            return true;
+        },
         ownKeys() {
+            // Zero `env:list` permission throws instead of silently
+            // yielding no keys.
+            if (hostProcessEnvListGate !== null) hostProcessEnvListGate();
             refreshEnvCache();
             const keys = [];
             const seen = new makeSet();
@@ -1346,6 +1422,13 @@
                 // On Windows a differently-cased override for a host key was
                 // already emitted above under the host casing.
                 if (envIsWin32 && envCacheActualKey(k) !== undefined) return;
+                if (hostProcessEnvGate !== null) {
+                    try {
+                        hostProcessEnvGate(k, "list");
+                    } catch {
+                        return;
+                    }
+                }
                 if (!bootSetHas(seen, k)) {
                     bootSetAdd(seen, k);
                     arrayPushIntrinsic(keys, k);
@@ -1355,6 +1438,7 @@
         },
         getOwnPropertyDescriptor(_target, prop) {
             if (typeof prop === "symbol") return undefined;
+            if (hostProcessEnvGate !== null) hostProcessEnvGate(prop, "read");
             let value;
             if (envOverrideHas(prop)) {
                 value = envOverrideGet(prop);
@@ -1382,6 +1466,7 @@
     // passes `envp` bytes through untouched. Explicit `options.env`
     // string values are unaffected.
     function snapshotProcessEnv() {
+        if (hostProcessEnvListGate !== null) hostProcessEnvListGate();
         refreshEnvCache();
         const entries = [];
         const seen = new makeSet();
@@ -1395,6 +1480,18 @@
             bootSetAdd(seen, key);
         }
         envMapForEach(envOverrides, (value, key) => {
+            if (hostProcessEnvGate !== null) {
+                try {
+                    // Both `list` (key may be enumerated) and `read`
+                    // (value may be copied into the child snapshot) must
+                    // authorize the key before its override value leaks
+                    // into `snapshotProcessEnv()`.
+                    hostProcessEnvGate(key, "list");
+                    hostProcessEnvGate(key, "read");
+                } catch {
+                    return;
+                }
+            }
             if (envIsWin32) {
                 const actual = envCacheActualKey(key);
                 if (actual !== undefined && bootSetHas(seen, actual)) return;

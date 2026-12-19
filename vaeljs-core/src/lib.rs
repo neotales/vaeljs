@@ -487,6 +487,8 @@ mod npm_loader;
 mod nss_limit;
 mod os;
 mod path;
+mod perm_state;
+mod permissions_api;
 #[cfg(any(
     feature = "node-compat",
     feature = "vael-unix",
@@ -549,6 +551,13 @@ pub use vaeljs_manifest::ImportResolver;
 pub use vaeljs_module_policy::host::{
     HostAsyncFn, HostAsyncFuture, HostBigInt, HostCallContext, HostError, HostMarshalLimits,
     HostModule, HostModuleValidationError, HostSyncFn, HostValue, JsFunctionHandle,
+};
+/// Engine-neutral runtime permission policy re-exported from
+/// `vaeljs-module-policy`. The same module (with nominal type identity) is
+/// available from `vaeljs-lite-core` as well.
+pub use vaeljs_module_policy::permissions;
+pub use vaeljs_module_policy::permissions::{
+    PermissionEngine, PermissionEngineBuilder, PermissionPolicy, PermissionRule,
 };
 #[cfg(feature = "node-compat")]
 pub use vaeljs_node_core::sea::{SeaAssetError, SeaAssets};

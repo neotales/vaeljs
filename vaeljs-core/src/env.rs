@@ -60,7 +60,128 @@ fn unavailable_store_error() -> EnvBindingError {
 enum EnvBindingError {
     Type(&'static str),
     Range(&'static str),
+    PermissionDenied { verb: &'static str },
     Env(StdEnvError),
+}
+
+/// Runtime permission gate for the `vael:os/env` ops, evaluated in Rust
+/// before the environment store (or the live process environment) is read
+/// or mutated. Skipped entirely on the sealed `allow_all` fast path.
+fn check_perm(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::EnvVerb,
+    key: &str,
+    operation: &str,
+) -> Result<(), EnvBindingError> {
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        // Missing permission state fails closed.
+        return Err(EnvBindingError::PermissionDenied {
+            verb: vaeljs_module_policy::permissions::Verb::Env(verb).name(),
+        });
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(());
+    }
+    crate::perm_state::check_env(&perm.engine, verb, key, "vael:os/env", operation).map_err(
+        |denied| EnvBindingError::PermissionDenied {
+            verb: denied.verb.name(),
+        },
+    )
+}
+
+fn path_env_key() -> &'static str {
+    if cfg!(windows) { "Path" } else { "PATH" }
+}
+
+/// Reads one environment variable from the worker store (when
+/// installed) or the host process environment. Callers must authorize
+/// `key` before calling this.
+fn read_env_candidate(state: &OpState, key: &str) -> Option<String> {
+    match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_get(key),
+        None => process::get(key),
+    }
+}
+
+/// Convenience-helper candidate selection: iterates `keys` in order,
+/// authorizing each candidate with `env:read` before reading it, and
+/// returns the first authorized non-empty value. Denied candidates are
+/// never read. When no candidate is authorized the helper fails closed
+/// with a denial; when at least one is authorized but none is set the
+/// result is `None`.
+fn env_convenience_candidates(
+    state: &OpState,
+    keys: &[&str],
+    operation: &str,
+) -> Result<Option<String>, EnvBindingError> {
+    let mut any_authorized = false;
+    for key in keys {
+        if check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            key,
+            operation,
+        )
+        .is_ok()
+        {
+            any_authorized = true;
+            if let Some(value) = read_env_candidate(state, key).filter(|v| !v.is_empty()) {
+                return Ok(Some(value));
+            }
+        }
+    }
+    if any_authorized {
+        Ok(None)
+    } else {
+        Err(EnvBindingError::PermissionDenied { verb: "env:read" })
+    }
+}
+
+/// `home()` candidate selection, including the Windows
+/// `HOMEDRIVE` + `HOMEPATH` pair (both halves must be authorized).
+fn env_home_candidate(state: &OpState) -> Result<Option<String>, EnvBindingError> {
+    use vaeljs_module_policy::permissions::EnvVerb;
+    if !cfg!(windows) {
+        return env_convenience_candidates(state, &["HOME"], "home");
+    }
+    fn try_key(state: &OpState, key: &str) -> (bool, Option<String>) {
+        if check_perm(state, EnvVerb::Read, key, "home").is_ok() {
+            (
+                true,
+                read_env_candidate(state, key).filter(|v| !v.is_empty()),
+            )
+        } else {
+            (false, None)
+        }
+    }
+    let mut any_authorized = false;
+    let (auth, value) = try_key(state, "USERPROFILE");
+    any_authorized |= auth;
+    if let Some(value) = value {
+        return Ok(Some(value));
+    }
+    let drive_ok = check_perm(state, EnvVerb::Read, "HOMEDRIVE", "home").is_ok();
+    let path_ok = check_perm(state, EnvVerb::Read, "HOMEPATH", "home").is_ok();
+    if drive_ok && path_ok {
+        any_authorized = true;
+        let drive = read_env_candidate(state, "HOMEDRIVE").filter(|v| !v.is_empty());
+        let path = read_env_candidate(state, "HOMEPATH").filter(|v| !v.is_empty());
+        if let (Some(drive), Some(path)) = (drive, path) {
+            return Ok(Some(format!("{drive}{path}")));
+        }
+    } else {
+        any_authorized |= drive_ok || path_ok;
+    }
+    let (auth, value) = try_key(state, "HOME");
+    any_authorized |= auth;
+    if let Some(value) = value {
+        return Ok(Some(value));
+    }
+    if any_authorized {
+        Ok(None)
+    } else {
+        Err(EnvBindingError::PermissionDenied { verb: "env:read" })
+    }
 }
 
 impl From<StdEnvError> for EnvBindingError {
@@ -159,6 +280,16 @@ fn set_failure<'s>(
 ) {
     set_bool(scope, object, "ok", false);
     match err {
+        EnvBindingError::PermissionDenied { verb } => {
+            set_string(scope, object, "name", "Error");
+            set_string(scope, object, "code", "VAEL_PERMISSION_DENIED");
+            set_string(
+                scope,
+                object,
+                "message",
+                &format!("Permission denied: {verb}"),
+            );
+        }
         EnvBindingError::Type(msg) => {
             set_string(scope, object, "name", "TypeError");
             set_string(scope, object, "message", msg);
@@ -345,6 +476,12 @@ fn op_vael_env_get<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            &key,
+            "get",
+        )?;
         let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
             Some(store) => store.vael_get(&key),
             None => process::get(&key),
@@ -364,6 +501,12 @@ fn op_vael_env_set<'s, 'i>(
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
         let value = read_strict_string(scope, value, "value must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            &key,
+            "set",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -381,6 +524,12 @@ fn op_vael_env_has<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            &key,
+            "has",
+        )?;
         let found = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
             Some(store) => store.vael_has(&key),
             None => process::get(&key).is_some(),
@@ -398,6 +547,12 @@ fn op_vael_env_remove<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Remove,
+            &key,
+            "remove",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -413,11 +568,73 @@ fn op_vael_env_to_object<'s, 'i>(
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let vars: Vec<(String, String)> = match state.try_borrow::<crate::runtime::WorkerEnvStore>()
-        {
-            Some(store) => store.vael_to_object(),
-            None => process::to_object().into_iter().collect(),
+        // Missing permission state fails closed instead of enumerating
+        // the host environment.
+        let perm_snapshot = {
+            let perm = state.try_borrow::<crate::perm_state::PermissionRuntimeState>();
+            match perm {
+                None => {
+                    return Err(EnvBindingError::PermissionDenied { verb: "env:list" });
+                }
+                Some(perm) if perm.is_unrestricted_fast_path() => None,
+                Some(perm) => Some((
+                    std::sync::Arc::clone(&perm.engine),
+                    perm.startup_cwd.clone(),
+                )),
+            }
         };
+        // Zero `env:list` permission at all fails closed with a denial
+        // instead of silently returning an empty snapshot.
+        if let Some((engine, cwd)) = &perm_snapshot {
+            match crate::perm_state::env_list_state(engine, cwd) {
+                Ok(vaeljs_module_policy::permissions::PermissionState::Denied) | Err(_) => {
+                    return Err(EnvBindingError::PermissionDenied { verb: "env:list" });
+                }
+                Ok(_) => {}
+            }
+        }
+        let mut vars: Vec<(String, String)> =
+            match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+                Some(store) => store.vael_to_object(),
+                None => process::to_object().into_iter().collect(),
+            };
+        // Zero listable keys (with a non-empty universe) also fails
+        // closed instead of returning an empty snapshot.
+        if let Some((engine, cwd)) = &perm_snapshot {
+            let candidates: Vec<String> = vars.iter().map(|(key, _)| key.clone()).collect();
+            if crate::perm_state::env_list_gate_denied(
+                engine,
+                cwd,
+                &candidates,
+                "vael:os/env",
+                "toObject",
+            ) {
+                return Err(EnvBindingError::PermissionDenied { verb: "env:list" });
+            }
+        }
+        // Scoped enumeration: a name is only exposed when both `env:list`
+        // and `env:read` allow that key; denied values never reach JS.
+        if let Some((engine, _cwd)) = &perm_snapshot {
+            let engine = engine.clone();
+            vars.retain(|(key, _)| {
+                crate::perm_state::check_env(
+                    &engine,
+                    vaeljs_module_policy::permissions::EnvVerb::List,
+                    key,
+                    "vael:os/env",
+                    "toObject",
+                )
+                .is_ok()
+                    && crate::perm_state::check_env(
+                        &engine,
+                        vaeljs_module_policy::permissions::EnvVerb::Read,
+                        key,
+                        "vael:os/env",
+                        "toObject",
+                    )
+                    .is_ok()
+            });
+        }
         let prototype = v8::null(scope);
         let obj = v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[]);
         for (k, v) in &vars {
@@ -444,6 +661,14 @@ fn op_vael_env_merge<'s, 'i>(
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid merge entries"))?;
+        for (key, value) in &entries {
+            let verb = if value.is_some() {
+                vaeljs_module_policy::permissions::EnvVerb::Write
+            } else {
+                vaeljs_module_policy::permissions::EnvVerb::Remove
+            };
+            check_perm(state, verb, key, "merge")?;
+        }
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -463,6 +688,14 @@ fn op_vael_env_union<'s, 'i>(
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid union entries"))?;
+        for (key, value) in &entries {
+            let verb = if value.is_some() {
+                vaeljs_module_policy::permissions::EnvVerb::Write
+            } else {
+                vaeljs_module_policy::permissions::EnvVerb::Remove
+            };
+            check_perm(state, verb, key, "union")?;
+        }
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -477,11 +710,10 @@ fn op_vael_env_home<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::home),
-        None => process::home(),
-    };
-    let res = opt_string_to_v8(scope, val);
+    let res = (|| {
+        let val = env_home_candidate(state)?;
+        opt_string_to_v8(scope, val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -490,11 +722,15 @@ fn op_vael_env_hostname<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::hostname),
-        None => process::hostname(),
-    };
-    let res = opt_string_to_v8(scope, val);
+    let res = (|| {
+        let keys: &[&str] = if cfg!(windows) {
+            &["COMPUTERNAME", "HOSTNAME", "HOST"]
+        } else {
+            &["HOSTNAME", "HOST", "COMPUTERNAME"]
+        };
+        let val = env_convenience_candidates(state, keys, "hostname")?;
+        opt_string_to_v8(scope, val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -503,11 +739,15 @@ fn op_vael_env_shell<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::shell),
-        None => process::shell(),
-    };
-    let res = opt_string_to_v8(scope, val);
+    let res = (|| {
+        let keys: &[&str] = if cfg!(windows) {
+            &["COMSPEC", "SHELL"]
+        } else {
+            &["SHELL", "COMSPEC"]
+        };
+        let val = env_convenience_candidates(state, keys, "shell")?;
+        opt_string_to_v8(scope, val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -516,11 +756,12 @@ fn op_vael_env_os<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::os),
-        None => process::os(),
-    };
-    let res = opt_string_to_v8(scope, val);
+    let res = (|| {
+        // Each candidate is authorized before it is read: an `OSTYPE`
+        // grant must never disclose `OS`, and vice versa.
+        let val = env_convenience_candidates(state, &["OS", "OSTYPE"], "os")?;
+        opt_string_to_v8(scope, val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -529,11 +770,15 @@ fn op_vael_env_user<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::user),
-        None => process::user(),
-    };
-    let res = opt_string_to_v8(scope, val);
+    let res = (|| {
+        let keys: &[&str] = if cfg!(windows) {
+            &["USERNAME", "USER", "LOGNAME"]
+        } else {
+            &["USER", "LOGNAME", "USERNAME"]
+        };
+        let val = env_convenience_candidates(state, keys, "user")?;
+        opt_string_to_v8(scope, val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -542,11 +787,19 @@ fn op_vael_env_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
 ) -> v8::Local<'s, v8::Value> {
-    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::path),
-        None => process::path(),
-    };
-    let res = v8_string(scope, &val);
+    let res = (|| {
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            path_env_key(),
+            "path",
+        )?;
+        let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::path),
+            None => process::path(),
+        };
+        v8_string(scope, &val)
+    })();
     outcome_value(scope, res)
 }
 
@@ -558,6 +811,12 @@ fn op_vael_env_set_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let value = read_strict_string(scope, value, "value must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            path_env_key(),
+            "setPath",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -579,6 +838,14 @@ fn op_vael_env_split_path<'s, 'i>(
         } else {
             Some(read_strict_string(scope, value, "value must be a string")?)
         };
+        if opt.is_none() {
+            check_perm(
+                state,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                path_env_key(),
+                "splitPath",
+            )?;
+        }
         let parts = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
             Some(store) => store.vael_with_memory(|m| m.split_path(opt.as_deref())),
             None => process::split_path(opt.as_deref()),
@@ -630,6 +897,12 @@ fn op_vael_env_prepend_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            path_env_key(),
+            "prependPath",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -647,6 +920,12 @@ fn op_vael_env_append_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            path_env_key(),
+            "appendPath",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -664,6 +943,12 @@ fn op_vael_env_has_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            path_env_key(),
+            "hasPath",
+        )?;
         let found = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
             Some(store) => store.vael_with_memory(|m| m.has_path(&entry)),
             None => process::has_path(&entry),
@@ -681,6 +966,12 @@ fn op_vael_env_remove_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            path_env_key(),
+            "removePath",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -700,6 +991,12 @@ fn op_vael_env_replace_path<'s, 'i>(
     let res = (|| {
         let old_entry = read_strict_string(scope, old_entry, "oldEntry must be a string")?;
         let new_entry = read_strict_string(scope, new_entry, "newEntry must be a string")?;
+        check_perm(
+            state,
+            vaeljs_module_policy::permissions::EnvVerb::Write,
+            path_env_key(),
+            "replacePath",
+        )?;
         let store = state
             .try_borrow::<crate::runtime::WorkerEnvStore>()
             .ok_or_else(unavailable_store_error)?;
@@ -740,6 +1037,15 @@ fn op_vael_env_exec_command_sync<'s, 'i>(
     payload_json: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
+        // Command substitution spawns subprocesses (the `run` domain is
+        // not mediated yet): fail closed in checked mode and when no
+        // permission state is installed.
+        match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+            Some(perm) if perm.is_unrestricted_fast_path() => {}
+            _ => {
+                return Err(EnvBindingError::PermissionDenied { verb: "run:spawn" });
+            }
+        }
         let json_str = read_strict_string(scope, payload_json, "invalid command payload")?;
         let req: WireCommandRequest = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid command payload"))?;
@@ -786,6 +1092,14 @@ impl AsyncCommandOutcome {
                 name: None,
                 code: None,
                 message: None,
+                command: None,
+            },
+            Err(EnvBindingError::PermissionDenied { verb }) => Self {
+                ok: false,
+                value: None,
+                name: Some("Error"),
+                code: Some("VAEL_PERMISSION_DENIED"),
+                message: Some(format!("Permission denied: {verb}")),
                 command: None,
             },
             Err(EnvBindingError::Type(msg)) => Self {
@@ -844,6 +1158,22 @@ async fn op_vael_env_exec_command_async(
     state: Rc<RefCell<OpState>>,
     #[string] payload_json: String,
 ) -> String {
+    // Command substitution spawns subprocesses: fail closed in checked mode.
+    {
+        let guard = state.borrow();
+        let allowed = guard
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            .is_some_and(|perm| perm.is_unrestricted_fast_path());
+        if !allowed {
+            let outcome =
+                AsyncCommandOutcome::from_result(Err(EnvBindingError::PermissionDenied {
+                    verb: "run:spawn",
+                }));
+            return serde_json::to_string(&outcome).unwrap_or_else(|_| {
+                "{\"ok\":false,\"name\":\"Error\",\"code\":\"VAEL_PERMISSION_DENIED\",\"message\":\"Permission denied: run:spawn\"}".to_owned()
+            });
+        }
+    }
     let outcome = match serde_json::from_str::<WireCommandRequest>(&payload_json) {
         Err(_) => {
             AsyncCommandOutcome::from_result(Err(EnvBindingError::Type("invalid command payload")))

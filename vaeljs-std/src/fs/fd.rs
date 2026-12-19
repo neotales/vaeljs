@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 #[cfg(windows)]
 use std::io::{Seek as _, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::fs::error::{FsError, map_io_error};
@@ -317,6 +317,9 @@ struct FdEntry {
     readable: bool,
     writable: bool,
     append: bool,
+    /// Anchored path the descriptor was opened on, when known. Used by
+    /// embedder permission gates to re-tag retained descriptors.
+    path: Option<PathBuf>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -373,6 +376,18 @@ impl FdTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         lock(&self.entries).is_empty()
+    }
+
+    /// Returns the tagged `(path, readable, writable)` for `fd` when the
+    /// descriptor was opened through [`Self::open`] with a known path.
+    #[must_use]
+    pub fn path_info(&self, fd: u32) -> Option<(PathBuf, bool, bool)> {
+        let entry = self.get_entry(fd).ok()?;
+        let entry = lock(&entry);
+        entry
+            .path
+            .clone()
+            .map(|path| (path, entry.readable, entry.writable))
     }
 
     fn allocate_fd(&self, entries: &HashMap<u32, Arc<Mutex<FdEntry>>>) -> Option<u32> {
@@ -524,6 +539,7 @@ impl FdTable {
                 readable,
                 writable,
                 append,
+                path: Some(path.to_path_buf()),
             })),
         );
         Ok(fd)
@@ -687,6 +703,23 @@ impl FdTable {
         writable: bool,
         append: bool,
     ) -> Result<u32, FsError> {
+        self.register_file_with_path(file, readable, writable, append, None)
+    }
+
+    /// Registers an already-opened file under a fresh virtual descriptor,
+    /// tagging it with its canonical path so checked-mode descriptor
+    /// operations can re-authorize against the live permission engine.
+    ///
+    /// Used by `mkstemp`, whose created path must be recorded or its
+    /// descriptor would bypass revocation checks in checked mode.
+    pub fn register_file_with_path(
+        &self,
+        file: File,
+        readable: bool,
+        writable: bool,
+        append: bool,
+        path: Option<PathBuf>,
+    ) -> Result<u32, FsError> {
         let mut entries = lock(&self.entries);
         if entries.len() >= self.max_open {
             return Err(self.too_many_open_files());
@@ -701,6 +734,96 @@ impl FdTable {
                 readable,
                 writable,
                 append,
+                path,
+            })),
+        );
+        Ok(fd)
+    }
+
+    /// Checked-mode [`Self::open`]: opens `path` through the
+    /// handle-relative no-follow helper (see
+    /// [`super::checked::open_checked_nofollow`]) and tags the descriptor
+    /// with the anchored `path` for later revocation rechecks. Flag
+    /// validation mirrors [`Self::open`] exactly.
+    pub fn open_checked_nofollow(
+        &self,
+        path: impl AsRef<Path>,
+        flags: u32,
+        mode: u32,
+    ) -> Result<u32, FsError> {
+        let path = path.as_ref();
+        validate_path(path)?;
+
+        if self.len() >= self.max_open {
+            return Err(self.too_many_open_files());
+        }
+
+        let accmode = flags & O_ACCMODE;
+        let (readable, writable) = match accmode {
+            O_RDONLY => (true, false),
+            O_WRONLY => (false, true),
+            O_RDWR => (true, true),
+            _ => {
+                return Err(FsError::InvalidArgument {
+                    reason: "invalid file open access mode",
+                });
+            }
+        };
+
+        let create = (flags & O_CREAT) != 0;
+        let excl = (flags & O_EXCL) != 0;
+        let trunc = (flags & O_TRUNC) != 0;
+        let append = (flags & O_APPEND) != 0;
+
+        if trunc && !writable {
+            return Err(FsError::InvalidArgument {
+                reason: "O_TRUNC requires write access",
+            });
+        }
+        if flags & !known_open_flags_mask() != 0 {
+            return Err(FsError::InvalidArgument {
+                reason: "unrecognized file open flag bits",
+            });
+        }
+        let extra_flags = flags & forwardable_open_flags_mask();
+
+        let options = super::checked::CheckedOpenOptions {
+            read: readable,
+            write: writable,
+            append,
+            truncate: trunc,
+            create,
+            create_new: create && excl,
+            directory: (flags & O_DIRECTORY) != 0,
+            nonblock: (flags & O_NONBLOCK) != 0,
+            mode: Some(mode),
+            extra_flags,
+        };
+        // Creation takes the process-wide creation gate, mirroring
+        // `open` above; the guard is held across the helper open.
+        let _gate = if create {
+            Some(super::creation_gate())
+        } else {
+            None
+        };
+        let file = super::checked::open_checked_nofollow(path, &options)?;
+        drop(_gate);
+
+        let mut entries = lock(&self.entries);
+        if entries.len() >= self.max_open {
+            return Err(self.too_many_open_files());
+        }
+        let fd = self
+            .allocate_fd(&entries)
+            .ok_or_else(|| self.too_many_open_files())?;
+        entries.insert(
+            fd,
+            Arc::new(Mutex::new(FdEntry {
+                file,
+                readable,
+                writable,
+                append,
+                path: Some(path.to_path_buf()),
             })),
         );
         Ok(fd)

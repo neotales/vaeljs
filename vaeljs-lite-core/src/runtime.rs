@@ -1170,6 +1170,7 @@ pub struct RuntimeOptions {
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
     tokio_handle: Option<tokio::runtime::Handle>,
     test_filter: Option<String>,
+    permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 }
 
 impl Default for RuntimeOptions {
@@ -1257,7 +1258,47 @@ impl RuntimeOptions {
             #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
             tokio_handle: None,
             test_filter: None,
+            permissions: std::sync::Arc::new(
+                vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
+            ),
         }
+    }
+
+    /// Sets the runtime permission engine checked by the Rust `env`/`fs`
+    /// adapters on both the `vael:*` and `node:*` surfaces and exposed to
+    /// guests as the frozen `Vael.permissions` facade.
+    ///
+    /// The default is a sealed `allow_all` engine (the zero-overhead
+    /// unrestricted fast path). The same `Arc` is propagated to
+    /// `node:worker_threads` children, so a child can never widen rights
+    /// beyond its parent and a parent revocation narrows live children
+    /// immediately.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_permissions(
+        mut self,
+        engine: vaeljs_module_policy::permissions::PermissionEngine,
+    ) -> Self {
+        self.permissions = std::sync::Arc::new(engine);
+        self
+    }
+
+    /// Sets the runtime permission engine from a shared `Arc`, for sharing
+    /// one engine across runtimes and `node:worker_threads` children.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_permissions_arc(
+        mut self,
+        engine: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    ) -> Self {
+        self.permissions = engine;
+        self
+    }
+
+    /// Returns the shared permission engine for this runtime.
+    #[must_use]
+    pub fn permissions(
+        &self,
+    ) -> std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine> {
+        std::sync::Arc::clone(&self.permissions)
     }
 
     /// Restricts `run_tests` to tests whose name contains `filter`.
@@ -2171,6 +2212,7 @@ impl Runtime {
             options.test_filter,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
+            options.permissions,
         )
     }
 
@@ -2343,6 +2385,7 @@ impl Runtime {
             options.test_filter,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
+            options.permissions,
         )
     }
 
@@ -2411,6 +2454,7 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
             std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>,
         >,
+        permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
     ) -> Result<Self, Error> {
         #[cfg(feature = "virtual-fs")]
         let virtual_fs = match virtual_fs_files {
@@ -2577,6 +2621,7 @@ impl Runtime {
                     .with_force_tty(force_tty)
                     .with_parent_exec_argv(exec_argv.clone().unwrap_or_default())
                     .with_sea_assets(sea_assets.clone())
+                    .with_permissions_arc(Arc::clone(&permissions))
                     .with_output_sinks(stdout.clone(), stderr.clone()),
                 ),
             )))
@@ -3031,6 +3076,7 @@ impl Runtime {
                         feature = "vael-trace"
                     )))]
                     None,
+                    permissions,
                 )?;
                 if !cfg!(feature = "node-compat") || !node_compat {
                     crate::web_platform::install_native(&ctx, allow_web_crypto)?;

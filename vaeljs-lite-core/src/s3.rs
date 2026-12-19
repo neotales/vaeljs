@@ -496,6 +496,21 @@ fn host_env_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
         ));
     }
     let name = read_strict_string(&ctx, &args.0[0], "env name must be a string")?;
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path
+            && crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                &name,
+                "vael:s3",
+                "envGet",
+            )
+            .is_err()
+        {
+            return Ok(Value::new_undefined(ctx));
+        }
+    }
     // Exclusive: only the runtime's configured env store is consulted;
     // the host process environment is never read for vael:s3.
     #[allow(unused_mut)]

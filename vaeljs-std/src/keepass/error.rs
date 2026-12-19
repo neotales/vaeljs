@@ -42,6 +42,9 @@ pub enum KeePassErrorCode {
     Random,
     /// A mutex was poisoned, a worker panicked, or a message was refused.
     Internal,
+    /// The runtime permission policy denied a host-file operation in
+    /// checked (non-fast-path) mode.
+    PermissionDenied,
 }
 
 impl KeePassErrorCode {
@@ -64,6 +67,7 @@ impl KeePassErrorCode {
             Self::UnsafePath => "VAEL_KEEPASS_UNSAFE_PATH",
             Self::Random => "VAEL_KEEPASS_RANDOM",
             Self::Internal => "VAEL_KEEPASS_INTERNAL",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }
@@ -303,6 +307,13 @@ impl KeePassError {
     pub fn unsafe_path() -> Self {
         Self::new(KeePassErrorCode::UnsafePath, "KDBX path is a symlink")
     }
+
+    /// Creates the fixed permission-denied error used when a host-file
+    /// vault operation is refused in checked permission mode.
+    #[must_use]
+    pub fn permission_denied() -> Self {
+        Self::fixed(KeePassErrorCode::PermissionDenied)
+    }
 }
 
 impl std::fmt::Display for KeePassError {
@@ -343,5 +354,8 @@ fn fixed_message(code: KeePassErrorCode) -> &'static str {
         KeePassErrorCode::UnsafePath => "KDBX path is a symlink",
         KeePassErrorCode::Random => "operating system random number generator failed",
         KeePassErrorCode::Internal => "KDBX operation failed",
+        KeePassErrorCode::PermissionDenied => {
+            "Permission denied: vael:keepass host-file operations are not mediated in checked mode"
+        }
     }
 }

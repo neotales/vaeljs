@@ -98,6 +98,7 @@ fn main() -> ExitCode {
             node_compat,
             node_globals,
             env,
+            permissions,
         } => {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
@@ -115,6 +116,7 @@ fn main() -> ExitCode {
                     npm,
                     compat,
                     local_cjs_root,
+                    permissions,
                 ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
@@ -128,6 +130,7 @@ fn main() -> ExitCode {
             node_compat,
             node_globals,
             env,
+            permissions,
         } => {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
@@ -145,6 +148,7 @@ fn main() -> ExitCode {
                     &config,
                     npm,
                     compat,
+                    permissions,
                 ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
@@ -176,6 +180,7 @@ fn main() -> ExitCode {
             node_globals,
             env,
             shell,
+            permissions,
         } => {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
@@ -185,7 +190,15 @@ fn main() -> ExitCode {
                 Err(message) => return startup_failure(&prog_name, &message),
             };
             match CompatInputs::snapshot(node_globals, node_compat, npm) {
-                Ok(compat) => repl_cli::run(&prog_name, allow_remote, &config, npm, compat, shell),
+                Ok(compat) => repl_cli::run(
+                    &prog_name,
+                    allow_remote,
+                    &config,
+                    npm,
+                    compat,
+                    shell,
+                    permissions,
+                ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -257,6 +270,7 @@ enum Command {
         node_globals: NodeGlobals,
         /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
         env: Vec<(String, String)>,
+        permissions: CliPermissions,
     },
     Test {
         patterns: Vec<String>,
@@ -269,6 +283,7 @@ enum Command {
         node_globals: NodeGlobals,
         /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
         env: Vec<(String, String)>,
+        permissions: CliPermissions,
     },
     Types {
         profile: Profile,
@@ -313,6 +328,7 @@ enum Command {
         node_globals: NodeGlobals,
         env: Vec<(String, String)>,
         shell: vaeljs_std::repl::ShellFlags,
+        permissions: CliPermissions,
     },
     ReplHelp,
     Help,
@@ -373,6 +389,249 @@ impl AllowRemote {
         *self = requested;
         Ok(())
     }
+}
+
+/// Explicit runtime permission flags collected from the command line:
+/// `--only-explicit` plus validated `--allow-*`/`--deny-*` permission
+/// flags (excluding the independent host switches `--allow-remote`,
+/// `--no-allow-remote`, `--allow-scripts`, `--deny-lifecycle-scripts`,
+/// and the bare legacy `--allow-native` switch).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CliPermissions {
+    pub(crate) only_explicit: bool,
+    pub(crate) flags: Vec<String>,
+}
+
+impl CliPermissions {
+    fn present(&self) -> bool {
+        self.only_explicit || !self.flags.is_empty()
+    }
+
+    fn reject_on(&self, command: &str) -> Result<(), String> {
+        if self.present() {
+            Err(format!(
+                "`{command}` does not accept runtime permission flags (`--only-explicit`, `--allow-*`, `--deny-*`)"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Returns whether `text` is a runtime permission flag in the
+/// `--allow-<domain>...` / `--deny-<domain>...` / `--only-explicit` grammar.
+/// The independent host switches are deliberately excluded by exact
+/// spelling before any prefix dispatch.
+pub(crate) fn is_permission_flag(text: &str) -> bool {
+    if matches!(
+        text,
+        "--allow-remote"
+            | "--no-allow-remote"
+            | "--allow-scripts"
+            | "--deny-lifecycle-scripts"
+            | "--allow-native"
+    ) {
+        return false;
+    }
+    text == "--only-explicit"
+        || text == "--allow-all"
+        || text == "--deny-all"
+        || text == "--policy"
+        || text.starts_with("--policy=")
+        || text.starts_with("--allow-")
+        || text.starts_with("--deny-")
+}
+
+/// Validates and records one permission flag. Invalid syntax is a startup
+/// (exit 2) error at parse time.
+pub(crate) fn record_permission_flag(text: &str, cli: &mut CliPermissions) -> Result<(), String> {
+    if text == "--only-explicit" {
+        cli.only_explicit = true;
+        return Ok(());
+    }
+    if text == "--policy" || text.starts_with("--policy=") {
+        return Err(
+            "`--policy` policy scripts are not yet supported: refusing to start with an \
+             explicit policy script"
+                .to_string(),
+        );
+    }
+    vaeljs_module_policy::permissions::parse_cli_permission_flag(text, &startup_cwd_path()?)
+        .map_err(|error| format!("invalid permission flag `{text}`: {}", error.message()))?;
+    cli.flags.push(text.to_owned());
+    Ok(())
+}
+
+/// The absolute startup working directory anchoring relative permission
+/// selectors and environment-variable rules. A failed lookup is a
+/// startup error (exit 2 at the callers) rather than a silent fallback
+/// to `/`, which would anchor every relative selector at the wrong root.
+pub(crate) fn startup_cwd_path() -> Result<PathBuf, String> {
+    std::env::current_dir()
+        .map_err(|error| format!("cannot determine current working directory: {error}"))
+}
+
+const RECOGNIZED_PERMISSION_ENV_KEYS: [&str; 18] = [
+    "VAELJS_ALLOW_ALL",
+    "VAELJS_DENY_ALL",
+    "VAELJS_ALLOW_FS",
+    "VAELJS_ALLOW_ENV",
+    "VAELJS_ALLOW_NET",
+    "VAELJS_ALLOW_RUN",
+    "VAELJS_ALLOW_FFI",
+    "VAELJS_ALLOW_NATIVE",
+    "VAELJS_ALLOW_SYS",
+    "VAELJS_DENY_FS",
+    "VAELJS_DENY_ENV",
+    "VAELJS_DENY_NET",
+    "VAELJS_DENY_RUN",
+    "VAELJS_DENY_FFI",
+    "VAELJS_DENY_NATIVE",
+    "VAELJS_DENY_SYS",
+    "VAELJS_PERMISSIONS",
+    "VAELJS_POLICY",
+];
+
+fn is_recognized_permission_env_key(key: &str) -> bool {
+    RECOGNIZED_PERMISSION_ENV_KEYS.iter().any(|known| {
+        #[cfg(windows)]
+        {
+            key.eq_ignore_ascii_case(known)
+        }
+        #[cfg(not(windows))]
+        {
+            key == *known
+        }
+    })
+}
+
+/// Collects the recognized `VAELJS_*` permission environment variables
+/// once from the process OS environment. A non-UTF-8 value for any
+/// recognized permission key is a startup error (fail closed) rather
+/// than being silently dropped.
+fn permission_env_entries() -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        if !key.to_ascii_uppercase().starts_with("VAELJS_") {
+            continue;
+        }
+        match value.to_str() {
+            Some(value) => entries.push((key.to_owned(), value.to_owned())),
+            None if is_recognized_permission_env_key(key) => {
+                return Err(format!("environment variable `{key}` must be valid UTF-8"));
+            }
+            None => continue,
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether the collected environment entries carry a positive native
+/// permission rule (`VAELJS_ALLOW_NATIVE=1`, a non-empty rule body, or a
+/// `--allow-native*` token in `VAELJS_PERMISSIONS`). Lite has no native
+/// addon engine, so any such grant fails closed at startup.
+fn env_entries_have_positive_native(entries: &[(String, String)]) -> bool {
+    entries.iter().any(|(key, value)| {
+        if key.eq_ignore_ascii_case("VAELJS_ALLOW_NATIVE") {
+            !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+        } else if key.eq_ignore_ascii_case("VAELJS_PERMISSIONS") {
+            value
+                .split_whitespace()
+                .any(|token| token.starts_with("--allow-native"))
+        } else {
+            false
+        }
+    })
+}
+
+/// Resolves the effective permission engine for one run.
+///
+/// With no CLI permission flags, no `--only-explicit`, no `VAELJS_*`
+/// permission variables, and no manifest `permissions` block, this is the
+/// sealed `allow_all` fast path (zero behavior change for existing
+/// scripts). When any input is present, CLI, environment, and active
+/// local manifest layers compose via `compose_cli_permissions` with
+/// revocation enabled (a purely unconditional `--allow-all` composition
+/// keeps the sealed fast path instead). `--only-explicit` discards the
+/// environment and manifest layers entirely.
+pub(crate) fn resolve_cli_permissions(
+    cli: &CliPermissions,
+    manifest_layers: Vec<vaeljs_module_policy::permissions::ManifestPermissionLayer>,
+    remote_run: bool,
+) -> Result<std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>, String> {
+    use vaeljs_module_policy::permissions::{
+        EnvPermissionConfig, LauncherPermissionInputs, ManifestPermissionMode, PermissionEngine,
+        PermissionLayer, compose_cli_permissions, parse_env_permissions,
+    };
+    let cwd = startup_cwd_path()?;
+    let env_config = if cli.only_explicit {
+        EnvPermissionConfig::default()
+    } else {
+        let entries = permission_env_entries()?;
+        if env_entries_have_positive_native(&entries) {
+            return Err(
+                "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_string(),
+            );
+        }
+        parse_env_permissions(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())), &cwd)
+            .map_err(|error| format!("invalid permission environment: {}", error.message()))?
+    };
+    let manifest_layers = if remote_run || cli.only_explicit {
+        Vec::new()
+    } else {
+        manifest_layers
+    };
+    let any_present = cli.present()
+        || env_config.has_any_rule
+        || env_config.policy_path.is_some()
+        || !manifest_layers.is_empty();
+    if !any_present {
+        return Ok(std::sync::Arc::new(PermissionEngine::allow_all()));
+    }
+    let mut cli_layer = PermissionLayer::closed();
+    for flag in &cli.flags {
+        let rule = vaeljs_module_policy::permissions::parse_cli_permission_flag(flag, &cwd)
+            .map_err(|error| format!("invalid permission flag `{flag}`: {}", error.message()))?;
+        cli_layer
+            .insert_rule(rule)
+            .map_err(|error| format!("invalid permission flag `{flag}`: {}", error.message()))?;
+    }
+    let composed = compose_cli_permissions(LauncherPermissionInputs {
+        only_explicit: cli.only_explicit,
+        env_config,
+        manifest_mode: ManifestPermissionMode::ActiveLocal,
+        manifest_layers,
+        cli_layer,
+        cli_policy: None,
+    })
+    .map_err(|error| format!("invalid permissions: {}", error.message()))?;
+    if composed.policy_path.is_some() {
+        return Err(
+            "`--policy`/`VAELJS_POLICY` policy scripts are not yet supported: refusing to \
+             start with an explicit policy script"
+                .to_string(),
+        );
+    }
+    if composed.policy.layers().any(|layer| {
+        layer.has_positive_domain(vaeljs_module_policy::permissions::PermissionDomain::Native)
+    }) {
+        return Err(
+            "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_string(),
+        );
+    }
+    let engine = if composed.policy.is_unrestricted_fast_path() {
+        PermissionEngine::allow_all()
+    } else {
+        PermissionEngine::builder(composed.policy)
+            .with_revocation(true)
+            .try_build()
+            .map_err(|error| format!("invalid permissions: {}", error.message()))?
+    };
+    engine.lock();
+    Ok(std::sync::Arc::new(engine))
 }
 
 fn resolve_allow_remote(choice: AllowRemote) -> Result<bool, String> {
@@ -637,9 +896,10 @@ fn is_runtime_option_flag(text: &str) -> bool {
             | "--no-config"
             | "--config"
     ) || text.starts_with("--config=")
-        || text.starts_with("--allow-native=")
+        || is_permission_flag(text)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consume_runtime_option(
     args: &[OsString],
     index: usize,
@@ -648,6 +908,7 @@ fn consume_runtime_option(
     config: &mut ConfigChoice,
     npm: &mut NpmFlags,
     node_compat: &mut bool,
+    permissions: &mut CliPermissions,
 ) -> Result<Option<usize>, String> {
     #[cfg(not(feature = "npm"))]
     let _ = &npm;
@@ -657,6 +918,18 @@ fn consume_runtime_option(
     let Some(text) = argument.to_str() else {
         return Ok(None);
     };
+    // Permission grammar is dispatched only after the exact host-switch
+    // spellings in `is_permission_flag` have been excluded. Lite rejects
+    // positive native grants; negative native rules remain portable.
+    if is_permission_flag(text) {
+        record_permission_flag(text, permissions)?;
+        if text.starts_with("--allow-native") {
+            return Err(
+                "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+            );
+        }
+        return Ok(Some(1));
+    }
     match text {
         "--allow-native" => {
             Err("ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned())
@@ -818,6 +1091,7 @@ fn parse_args_with_local_root(
     #[cfg_attr(not(feature = "npm"), allow(unused_mut))]
     let mut npm = NpmFlags::default();
     let mut node_compat = true;
+    let mut permissions = CliPermissions::default();
     let mut eval: Option<String> = None;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut add_prefix = add_install_cli::AddPrefix::default();
@@ -848,6 +1122,7 @@ fn parse_args_with_local_root(
                     &mut config,
                     &mut npm,
                     &mut node_compat,
+                    &mut permissions,
                 )? {
                     index += consumed;
                     continue;
@@ -964,6 +1239,7 @@ fn parse_args_with_local_root(
             node_compat,
             node_globals,
             env,
+            permissions,
         });
     }
     let Some(first) = rest.first() else {
@@ -980,6 +1256,7 @@ fn parse_args_with_local_root(
             node_compat,
             node_globals,
             env,
+            permissions,
         ));
     }
 
@@ -1007,6 +1284,7 @@ fn parse_args_with_local_root(
                     node_compat,
                     node_globals,
                     env,
+                    permissions,
                 });
             }
             "test" => {
@@ -1018,6 +1296,7 @@ fn parse_args_with_local_root(
                     node_compat,
                     node_globals,
                     env,
+                    permissions,
                 );
             }
             "types" => {
@@ -1033,6 +1312,7 @@ fn parse_args_with_local_root(
                     );
                 }
                 reject_node_globals_conflict(node_globals, node_compat)?;
+                permissions.reject_on("types")?;
                 reject_node_globals_flag("types", node_globals)?;
                 if allow_remote != AllowRemote::Unspecified
                     || config != ConfigChoice::Auto
@@ -1052,6 +1332,7 @@ fn parse_args_with_local_root(
                 return parse_types_args(&rest[1..]);
             }
             "tasks" => {
+                permissions.reject_on("tasks")?;
                 return tasks_cli::parse_tasks_args(
                     &rest[1..],
                     config,
@@ -1073,13 +1354,16 @@ fn parse_args_with_local_root(
                     npm,
                     node_compat,
                     env,
+                    permissions,
                 );
             }
             "lsp" => {
+                permissions.reject_on("lsp")?;
                 reject_node_globals_flag("lsp", node_globals)?;
                 return Err("`lsp` is not available in vjs-lite".to_string());
             }
             "db" => {
+                permissions.reject_on("db")?;
                 reject_node_globals_flag("db", node_globals)?;
                 return Err("`db` is not available in vjs-lite".to_string());
             }
@@ -1087,6 +1371,7 @@ fn parse_args_with_local_root(
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::AddHelp);
                 }
+                permissions.reject_on("add")?;
                 reject_node_globals_flag("add", node_globals)?;
                 #[cfg(not(all(feature = "remote", feature = "npm")))]
                 {
@@ -1103,6 +1388,7 @@ fn parse_args_with_local_root(
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::InstallHelp);
                 }
+                permissions.reject_on("install")?;
                 reject_node_globals_flag("install", node_globals)?;
                 if add_install_cli::install_has_positional(&rest[1..]) {
                     return Err(add_install_cli::install_positionals());
@@ -1142,6 +1428,7 @@ fn parse_args_with_local_root(
         node_compat,
         node_globals,
         env,
+        permissions,
     )
 }
 
@@ -1179,6 +1466,7 @@ fn finish_positional(
     node_compat: bool,
     node_globals: NodeGlobals,
     env: Vec<(String, String)>,
+    permissions: CliPermissions,
 ) -> Result<Command, String> {
     reject_node_globals_conflict(node_globals, node_compat)?;
     let too_many = || format!("expected one input file, got {}", rest.len());
@@ -1191,6 +1479,7 @@ fn finish_positional(
             node_compat,
             node_globals,
             env,
+            permissions,
         ));
     };
     if text.starts_with('-') {
@@ -1208,9 +1497,11 @@ fn finish_positional(
             node_compat,
             node_globals,
             env,
+            permissions,
         ));
     }
     if !matches!(config, ConfigChoice::Disabled) && tasks_cli::task_defined(text, &config)? {
+        permissions.reject_on("tasks")?;
         tasks_cli::reject_task_runtime_flags(allow_remote, npm, node_compat, node_globals)?;
         let args = tasks_cli::forward_task_args(&rest[1..])?;
         return Ok(Command::TasksRun {
@@ -1229,9 +1520,11 @@ fn finish_positional(
         node_compat,
         node_globals,
         env,
+        permissions,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_command(
     (input, script_args): (&OsString, &[OsString]),
     allow_remote: AllowRemote,
@@ -1240,6 +1533,7 @@ fn file_command(
     node_compat: bool,
     node_globals: NodeGlobals,
     env: Vec<(String, String)>,
+    permissions: CliPermissions,
 ) -> Command {
     Command::Run {
         local_cjs_root: None,
@@ -1251,6 +1545,7 @@ fn file_command(
         node_compat,
         node_globals,
         env,
+        permissions,
     }
 }
 
@@ -1274,6 +1569,7 @@ fn is_regular_file(token: &OsStr) -> bool {
 }
 
 /// Parses `vjs-lite test <file-or-glob>...`.
+#[allow(clippy::too_many_arguments)]
 fn parse_test_args(
     args: &[OsString],
     mut allow_remote: AllowRemote,
@@ -1282,6 +1578,7 @@ fn parse_test_args(
     mut node_compat: bool,
     mut node_globals: NodeGlobals,
     env: Vec<(String, String)>,
+    mut permissions: CliPermissions,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::Help);
@@ -1302,6 +1599,17 @@ fn parse_test_args(
         }
         if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
+        if !after_double_dash && arg.to_str().is_some_and(is_permission_flag) {
+            let flag = arg.to_str().unwrap_or_default();
+            record_permission_flag(flag, &mut permissions)?;
+            if flag.starts_with("--allow-native") {
+                return Err(
+                    "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+                );
+            }
+            index += 1;
+            continue;
         }
         let Some(value) = arg.to_str() else {
             return Err("test file or glob names must be valid UTF-8".to_string());
@@ -1468,6 +1776,7 @@ fn parse_test_args(
         node_compat,
         node_globals,
         env,
+        permissions,
     })
 }
 
@@ -1600,12 +1909,15 @@ pub(crate) fn require_manifest_file_name(path: &Path) -> Result<(), String> {
     }
 }
 
-fn load_config(choice: &ConfigChoice) -> Result<Option<LoadedConfig>, String> {
+fn load_config(
+    choice: &ConfigChoice,
+    skip_permissions: bool,
+) -> Result<Option<LoadedConfig>, String> {
     match choice {
         ConfigChoice::Disabled => Ok(Some(LoadedConfig::disabled())),
         ConfigChoice::Explicit(path) => {
             require_manifest_file_name(path)?;
-            LoadedConfig::load(path)
+            LoadedConfig::load_with_options(path, skip_permissions)
                 .map(Some)
                 .map_err(|err| format!("cannot load manifest: {err}"))
         }
@@ -1618,6 +1930,7 @@ fn config_for_entry(
     discovery: &mut EntryDiscovery,
     entry: Option<&Path>,
     eval: bool,
+    skip_permissions: bool,
 ) -> Result<EntryConfig, String> {
     let result = if let Some(path) = entry {
         let path =
@@ -1627,13 +1940,13 @@ fn config_for_entry(
         };
         let location = if eval { directory } else { &path };
         match loaded {
-            Some(config) => config.for_entry(Some(location)),
-            None => discovery.for_entry(directory, location),
+            Some(config) => config.for_entry_with_options(Some(location), skip_permissions),
+            None => discovery.for_entry_with_options(directory, location, skip_permissions),
         }
     } else {
         loaded.map_or_else(
             || Ok(EntryConfig::default()),
-            |config| config.for_entry(None),
+            |config| config.for_entry_with_options(None, skip_permissions),
         )
     };
     result.map_err(|err| format!("cannot load manifest configuration: {err}"))
@@ -1702,6 +2015,7 @@ fn script_argv(input: &Input, script_args: Vec<OsString>) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     prog_name: &str,
     (input, script_args): (Input, Vec<OsString>),
@@ -1710,6 +2024,7 @@ fn run(
     npm: NpmFlags,
     compat: CompatInputs,
     local_cjs_root: Option<PathBuf>,
+    permissions: CliPermissions,
 ) -> ExitCode {
     if matches!(&input, Input::Path(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node")))
     {
@@ -1718,7 +2033,10 @@ fn run(
             "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons",
         );
     }
-    let loaded = match load_config(config) {
+    let skip_manifest_permissions = permissions.only_explicit
+        || matches!(config, ConfigChoice::Disabled)
+        || matches!(input, Input::Url(_));
+    let loaded = match load_config(config, skip_manifest_permissions) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("{prog_name}: {message}");
@@ -1731,19 +2049,35 @@ fn run(
         Input::Url(_) => None,
         Input::Eval(_) => eval_path.as_deref(),
     };
-    let (entry, effective) = match config_for_entry(
+    let (entry, effective, manifest_permissions) = match config_for_entry(
         loaded.as_ref(),
         &mut EntryDiscovery::default(),
         entry,
         eval_path.is_some(),
+        skip_manifest_permissions,
     )
-    .and_then(|entry| Ok((entry.resolver, compat.resolve(entry.compat)?)))
-    {
+    .and_then(|entry| {
+        Ok((
+            entry.resolver,
+            compat.resolve(entry.compat)?,
+            entry.permissions,
+        ))
+    }) {
         Ok(settings) => settings,
         Err(message) => return startup_failure(prog_name, &message),
     };
 
-    let mut options = RuntimeOptions::new().with_script_argv(script_argv(&input, script_args));
+    let permissions_engine = match resolve_cli_permissions(
+        &permissions,
+        manifest_permissions,
+        matches!(input, Input::Url(_)),
+    ) {
+        Ok(engine) => engine,
+        Err(message) => return startup_failure(prog_name, &message),
+    };
+    let mut options = RuntimeOptions::new()
+        .with_script_argv(script_argv(&input, script_args))
+        .with_permissions_arc(permissions_engine);
     if let Some(root) = local_cjs_root {
         if !effective.node_compat
             || !cfg!(all(feature = "node-compat", not(target_arch = "wasm32")))
@@ -1860,6 +2194,7 @@ impl TestTotals {
 }
 
 /// Expands the arguments, then runs each file in a fresh QuickJS runtime.
+#[allow(clippy::too_many_arguments)]
 fn run_tests(
     prog_name: &str,
     patterns: &[String],
@@ -1868,8 +2203,11 @@ fn run_tests(
     config: &ConfigChoice,
     npm: NpmFlags,
     compat: CompatInputs,
+    permissions: CliPermissions,
 ) -> ExitCode {
-    let loaded = match load_config(config) {
+    let skip_manifest_permissions =
+        permissions.only_explicit || matches!(config, ConfigChoice::Disabled);
+    let loaded = match load_config(config, skip_manifest_permissions) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("{prog_name}: {message}");
@@ -1885,8 +2223,20 @@ fn run_tests(
     let mut settings = Vec::with_capacity(files.len());
     let mut discovery = EntryDiscovery::default();
     for file in &files {
-        let resolved = config_for_entry(loaded.as_ref(), &mut discovery, Some(file), false)
-            .and_then(|entry| Ok((entry.resolver, compat.resolve(entry.compat)?)));
+        let resolved = config_for_entry(
+            loaded.as_ref(),
+            &mut discovery,
+            Some(file),
+            false,
+            skip_manifest_permissions,
+        )
+        .and_then(|entry| {
+            Ok((
+                entry.resolver,
+                compat.resolve(entry.compat)?,
+                entry.permissions,
+            ))
+        });
         match resolved {
             Ok(resolved) => settings.push(resolved),
             Err(message) => return startup_failure(prog_name, &message),
@@ -1895,11 +2245,18 @@ fn run_tests(
 
     let mut totals = TestTotals::default();
     let mut failed_files = 0usize;
-    for (file, (resolver, effective)) in files.iter().zip(settings) {
+    for (file, (resolver, effective, manifest_permissions)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
+        let permissions_engine =
+            match resolve_cli_permissions(&permissions, manifest_permissions, false) {
+                Ok(engine) => engine,
+                Err(message) => return startup_failure(prog_name, &message),
+            };
         let runtime_options = match filter {
-            Some(selected) => RuntimeOptions::new().with_test_filter(selected.to_owned()),
-            None => RuntimeOptions::new(),
+            Some(selected) => RuntimeOptions::new()
+                .with_test_filter(selected.to_owned())
+                .with_permissions_arc(permissions_engine),
+            None => RuntimeOptions::new().with_permissions_arc(permissions_engine),
         };
         let mut runtime = match create_runtime(
             allow_remote,
@@ -2124,7 +2481,11 @@ Subcommands:
   repl [options] — interactive shell (also with no arguments on a terminal)
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+{remote_options}  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)
+  --allow-<domain>     grant a permission domain (e.g. --allow-env=read@glob:APP_*)
+  --deny-<domain>      deny a permission domain (e.g. --deny-fs=write@path:./secret)
+  --allow-all/--deny-all  grant/deny every permission domain
+  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
@@ -2150,8 +2511,8 @@ Docs: https://vaeljs.com/cli/commands/
 #[cfg(test)]
 mod tests {
     use super::{
-        AllowRemote, Command, ConfigChoice, DEFAULT_PROG_NAME, Input, NodeGlobals, NpmFlags,
-        parse_args, program_name_from_arg0,
+        AllowRemote, CliPermissions, Command, ConfigChoice, DEFAULT_PROG_NAME, Input, NodeGlobals,
+        NpmFlags, parse_args, program_name_from_arg0,
     };
     #[cfg(feature = "remote")]
     use super::{classify_input, parse_boolean_env};
@@ -2168,6 +2529,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "a.test.js", "b/*.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["a.test.js".to_string(), "b/*.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2186,6 +2548,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--", "-weird.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["-weird.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2215,6 +2578,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--config", "custom.jsonc", "main.js"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
@@ -2229,6 +2593,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--no-config", "a.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2242,6 +2607,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--no-node-compat", "main.js"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
@@ -2256,6 +2622,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["test", "--no-node-compat", "a.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2282,6 +2649,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--allow-remote", "https://example.test/mod.ts"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Url("https://example.test/mod.ts".to_string()),
                 script_args: Vec::new(),
@@ -2296,6 +2664,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--allow-remote", "test", "a.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Enabled,
@@ -2343,6 +2712,7 @@ mod tests {
                 "main.js"
             ])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
@@ -2369,6 +2739,7 @@ mod tests {
                 "a.test.js"
             ])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2545,6 +2916,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["-e", "console.log(1)"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Eval("console.log(1)".to_string()),
                 script_args: Vec::new(),
@@ -2559,6 +2931,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--eval=const n: number = 1", "--no-config"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Eval("const n: number = 1".to_string()),
                 script_args: Vec::new(),
@@ -2573,6 +2946,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--no-node-compat", "-e", "1"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Eval("1".to_string()),
                 script_args: Vec::new(),
@@ -2614,6 +2988,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["MY_VAR=test", "./script.vjs"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from("./script.vjs")),
                 script_args: Vec::new(),
@@ -2628,6 +3003,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["A=1", "B=2", "test", "./a.test.js"])),
             Ok(Command::Test {
+                permissions: CliPermissions::default(),
                 filter: None,
                 patterns: vec!["./a.test.js".to_string()],
                 allow_remote: AllowRemote::Unspecified,
@@ -2641,6 +3017,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["FOO=1", "FOO=", "main.js"])),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
@@ -2711,6 +3088,7 @@ mod tests {
         assert_eq!(
             parse_args(vec![path.clone()]),
             Ok(Command::Run {
+                permissions: CliPermissions::default(),
                 local_cjs_root: None,
                 input: Input::Path(PathBuf::from(path)),
                 script_args: Vec::new(),

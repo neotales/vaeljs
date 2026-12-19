@@ -2065,6 +2065,10 @@ pub(crate) struct WorkerPolicy {
     /// SEA bundle inherited from the parent runtime (NSEA-04), shared by
     /// refcount across the whole worker tree.
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    /// Parent runtime permission engine (the identical `Arc`): a child can
+    /// never widen rights beyond its parent, and a parent `revokeSync`
+    /// narrows this worker immediately.
+    permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 }
 
 impl WorkerPolicy {
@@ -2095,7 +2099,18 @@ impl WorkerPolicy {
             force_tty: None,
             exec_argv: Vec::new(),
             sea_assets: None,
+            permissions: Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
         }
+    }
+
+    /// Sets the inherited parent permission engine (shared by refcount).
+    #[must_use]
+    pub(crate) fn with_permissions_arc(
+        mut self,
+        permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    ) -> Self {
+        self.permissions = permissions;
+        self
     }
 
     /// Sets the SEA bundle workers inherit from this runtime (NSEA-04).
@@ -2168,6 +2183,7 @@ impl WorkerPolicy {
             force_tty: self.force_tty,
             exec_argv: self.exec_argv.clone(),
             sea_assets: self.sea_assets.clone(),
+            permissions: self.permissions.child_overlay(),
         }
     }
 }
@@ -4181,6 +4197,7 @@ fn run_worker_thread(record: &Arc<WorkerRecord>, role: Arc<WorkerRuntimeRole>, e
         .with_worker_entry_policy(policy.entry_policy)
         .with_blocked_builtins(policy.blocked_builtins.clone())
         .with_worker_role(Arc::clone(&role))
+        .with_permissions_arc(Arc::clone(&policy.permissions))
         .with_worker_termination(Arc::clone(&record.terminate))
         .with_output_sinks(policy.stdout.clone(), policy.stderr.clone())
         .with_allow_ffi(policy.ffi_allowed)

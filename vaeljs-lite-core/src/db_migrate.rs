@@ -34,6 +34,14 @@ use super::{
 const MAX_BINDINGS: usize = 256;
 const MAX_MANAGED_OBJECTS: usize = 1_024;
 
+/// Migration directory/baseline host-file loading is not
+/// permission-mediated: in checked mode (including missing permission
+/// state) it fails closed with `VAEL_PERMISSION_DENIED`. Already-loaded
+/// (in-memory) migration sources remain available.
+fn migrate_host_file_denied(ctx: &Ctx<'_>) -> bool {
+    !crate::perm_state::snapshot(ctx).fast_path
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MigrateOpError {
     code: &'static str,
@@ -64,6 +72,16 @@ impl MigrateOpError {
         }
     }
 
+    const fn permission_denied() -> Self {
+        Self {
+            code: "VAEL_PERMISSION_DENIED",
+            message: "Permission denied: vael:db/migrate host-file sources are not mediated in checked mode",
+            database_kind: None,
+            reason: None,
+            constraint_kind: None,
+        }
+    }
+
     const fn invalid_migration(message: &'static str) -> Self {
         Self {
             code: "MIGRATION_INVALID",
@@ -87,6 +105,7 @@ impl From<DbOpError> for MigrateOpError {
                 DbErrorCode::Database => "DATABASE",
                 DbErrorCode::Closed => "CLOSED",
                 DbErrorCode::InvalidParam => "INVALID_PARAM",
+                DbErrorCode::PermissionDenied => "VAEL_PERMISSION_DENIED",
             },
             message: err.message,
             database_kind: err.database_kind,
@@ -1371,6 +1390,9 @@ fn op_load<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
+    if migrate_host_file_denied(&ctx) {
+        return immediate_err(&ctx, MigrateOpError::permission_denied());
+    }
     spawn_migrate_op(&ctx, async move {
         let joined = tokio::task::spawn_blocking(move || load_migrations_dir(&dir, &opts)).await;
         match joined {
@@ -1403,6 +1425,9 @@ fn op_prepare<'js>(
         Ok(s) => s,
         Err(e) => return immediate_err(&ctx, e),
     };
+    if migrate_host_file_denied(&ctx) && matches!(source, DecodedSource::Dir(_)) {
+        return immediate_err(&ctx, MigrateOpError::permission_denied());
+    }
     let dialect_name = match read_js_string(
         &ctx,
         &dialect_val,
@@ -1511,6 +1536,9 @@ fn op_baseline<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
+    if migrate_host_file_denied(&ctx) {
+        return immediate_err(&ctx, MigrateOpError::permission_denied());
+    }
     spawn_migrate_op(&ctx, async move {
         let joined = tokio::task::spawn_blocking(move || {
             let def = load_single_baseline_file(&path)?;
@@ -1925,6 +1953,12 @@ fn op_flatten<'js>(
         Ok(o) => o,
         Err(e) => return immediate_err(&ctx, e),
     };
+    if migrate_host_file_denied(&ctx)
+        && (matches!(opts.baseline, DecodedBaseline::File(_))
+            || matches!(opts.legacy, DecodedSource::Dir(_)))
+    {
+        return immediate_err(&ctx, MigrateOpError::permission_denied());
+    }
     spawn_migrate_op(&ctx, async move {
         let driver = resolved.driver();
         if !matches!(driver, Driver::Sqlite | Driver::Postgres) {

@@ -4011,6 +4011,11 @@
     const coreEventLoopHasMoreWork = vaelCore.eventLoopHasMoreWork;
     const coreActiveWorkIds = vaelOps.op_vael_test_active_work_ids;
     const opVaelLoadFactory = vaelOps.op_vael_load_factory;
+    const opVaelPermissionsCall = vaelOps.op_vael_permissions_call;
+    const opVaelPermissionsLock = vaelOps.op_vael_permissions_lock;
+    const opVaelPermissionsSeal = vaelOps.op_vael_permissions_seal;
+    const opVaelPermissionsIsLocked = vaelOps.op_vael_permissions_is_locked;
+    const opVaelPermissionsIsSealed = vaelOps.op_vael_permissions_is_sealed;
 
     const vaelObjectFacade = freeze({
         __proto__: null,
@@ -5144,8 +5149,104 @@
         configurable: true,
     });
 
+    // Frozen `Vael.permissions` facade. Descriptor validation and every
+    // engine decision happen in the Rust host ops; this layer only turns
+    // their JSON envelopes into deeply frozen snapshots and coded throws,
+    // using bootstrap-captured intrinsics. Guest runtimes start locked, so
+    // `on`/`once` always refuse with `VAEL_PERMISSIONS_LOCKED`.
+    function makePermissionError(kind, code, message) {
+        const error = kind === "TypeError" ? new makeTypeError(message) : new makeError(message);
+        defineProperty(error, "code", {
+            value: code,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+        return error;
+    }
+    function permissionCall(action, descriptor) {
+        const envelope = vaelJsonFacade.parse(opVaelPermissionsCall(descriptor, action));
+        if (!envelope.ok) {
+            throw makePermissionError(envelope.kind, envelope.code, envelope.message);
+        }
+        // Rebuild the snapshot with null prototypes (JSON.parse results
+        // carry Object.prototype), matching the Lite surface exactly.
+        const rawStatus = envelope.status;
+        const rawDescriptor = rawStatus.descriptor;
+        const descriptorOut = objectCreate(null);
+        descriptorOut.domain = rawDescriptor.domain;
+        if (rawDescriptor.verb !== undefined) descriptorOut.verb = rawDescriptor.verb;
+        if (rawDescriptor.target !== undefined) descriptorOut.target = rawDescriptor.target;
+        const status = objectCreate(null);
+        status.descriptor = descriptorOut;
+        status.state = rawStatus.state;
+        status.locked = rawStatus.locked;
+        status.sealed = rawStatus.sealed;
+        status.revision = rawStatus.revision;
+        freeze(descriptorOut);
+        return freeze(status);
+    }
+    function permissionsQuerySync(descriptor) {
+        return permissionCall(0, descriptor);
+    }
+    function permissionsRevokeSync(descriptor) {
+        return permissionCall(1, descriptor);
+    }
+    function permissionsQuery(descriptor) {
+        return new makePromise((resolve, reject) => {
+            try {
+                resolve(permissionsQuerySync(descriptor));
+            } catch (error) {
+                reject(error);
+            }
+        });
+    }
+    function permissionsRevoke(descriptor) {
+        // Revocation applies synchronously before the promise settles.
+        let status;
+        try {
+            status = permissionsRevokeSync(descriptor);
+        } catch (error) {
+            return new makePromise((_resolve, reject) => {
+                reject(error);
+            });
+        }
+        return new makePromise((resolve) => {
+            resolve(status);
+        });
+    }
+    function permissionsLockedThrow() {
+        throw makePermissionError(
+            "Error",
+            "VAEL_PERMISSIONS_LOCKED",
+            "permission listeners are locked",
+        );
+    }
+    const vaelPermissions = freeze({
+        __proto__: null,
+        query: permissionsQuery,
+        querySync: permissionsQuerySync,
+        status: permissionsQuerySync,
+        revoke: permissionsRevoke,
+        revokeSync: permissionsRevokeSync,
+        on: permissionsLockedThrow,
+        once: permissionsLockedThrow,
+        lock() {
+            opVaelPermissionsLock();
+        },
+        seal() {
+            opVaelPermissionsSeal();
+        },
+        isLocked() {
+            return opVaelPermissionsIsLocked() === "true";
+        },
+        isSealed() {
+            return opVaelPermissionsIsSealed() === "true";
+        },
+    });
+
     Object.defineProperty(globalThis, "Vael", {
-        value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList }),
+        value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList, permissions: vaelPermissions }),
         writable: false,
         enumerable: false,
         configurable: false,

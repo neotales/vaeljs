@@ -403,6 +403,43 @@ fn validate_windows_component(component: &str) -> Result<(), PermissionError> {
     Ok(())
 }
 
+/// Strips a Windows verbatim (`\\?\`) prefix from a host path string:
+/// `\\?\UNC\server\share\rest` becomes `\\server\share\rest` and a plain
+/// `\\?\C:\rest` becomes `C:\rest`. The `/`-separated spellings (`//?/`)
+/// are normalized the same way. Any other input is returned unchanged.
+///
+/// This is applied only to trusted host `base` paths (see
+/// [`validate_base`]): Windows `std::fs::canonicalize` yields verbatim
+/// spellings, while guest-supplied selectors keep rejecting them in
+/// [`CanonicalPath::parse_absolute`]. Pure lexical transform, platform
+/// independent so it can be unit-tested everywhere.
+///
+/// The non-UNC verbatim prefixes are stripped only when the remainder is
+/// drive-absolute (`[A-Za-z]:\` or `[A-Za-z]:/`), so spellings such as
+/// `//?//etc`, `\\?\/etc`, `//?//`, or `\\?\/` are left untouched instead
+/// of being turned into Unix `/etc` or `/` paths; [`validate_base`] then
+/// rejects them as invalid bases.
+fn strip_windows_verbatim_prefix_str(text: &str) -> String {
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return format!("{unc}{rest}");
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            let bytes = rest.as_bytes();
+            let is_drive_absolute = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/');
+            if is_drive_absolute {
+                return rest.to_owned();
+            }
+        }
+    }
+    text.to_owned()
+}
+
 pub(crate) fn validate_base(base: &Path) -> Result<CanonicalPath, PermissionError> {
     let Some(raw) = base.to_str() else {
         return Err(PermissionError::InvalidBase);
@@ -410,7 +447,13 @@ pub(crate) fn validate_base(base: &Path) -> Result<CanonicalPath, PermissionErro
     if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
         return Err(PermissionError::InvalidBase);
     }
-    CanonicalPath::parse_absolute(raw).map_err(|_| PermissionError::InvalidBase)
+    // Canonicalized host bases on Windows carry a `\\?\` verbatim prefix
+    // (`\\?\C:\...`, or `\\?\UNC\server\share\...` for network roots).
+    // Strip it here -- the single funnel every permission base passes
+    // through -- so ordinary drive bases validate, while UNC bases still
+    // fail in `parse_absolute` (UNC selectors stay unsupported).
+    let stripped = strip_windows_verbatim_prefix_str(raw);
+    CanonicalPath::parse_absolute(&stripped).map_err(|_| PermissionError::InvalidBase)
 }
 
 /// A lexically normalized absolute virtual filesystem path.
@@ -2304,6 +2347,51 @@ mod tests {
             Err(PermissionError::InvalidEvent)
         );
         assert!(candidate_from_event(&event, Platform::Unix).is_ok());
+    }
+
+    #[test]
+    fn validate_base_strips_windows_verbatim_prefix() {
+        // `canonicalize` on Windows yields verbatim spellings; a drive
+        // base must validate after stripping, on every host platform.
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Users\dev\work"),
+            r"C:\Users\dev\work"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str("//?/C:/Users/dev/work"),
+            "C:/Users/dev/work"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str("//?/UNC/server/share/file"),
+            "//server/share/file"
+        );
+        assert_eq!(
+            validate_base(Path::new(r"\\?\C:\Users\dev\work"))
+                .expect("verbatim drive base")
+                .as_str(),
+            "C:/Users/dev/work"
+        );
+        assert_eq!(
+            validate_base(Path::new("//?/C:/Users/dev/work"))
+                .expect("slash verbatim drive base")
+                .as_str(),
+            "C:/Users/dev/work"
+        );
+        // Stripping alone does not make a UNC base acceptable: UNC
+        // selectors stay unsupported, so the base still fails closed.
+        assert_eq!(
+            validate_base(Path::new(r"\\?\UNC\server\share\dir")),
+            Err(PermissionError::InvalidBase)
+        );
+        // Guest-supplied verbatim selectors are still rejected.
+        assert_eq!(
+            CanonicalPath::parse_absolute(r"\\?\C:\Users\dev\work"),
+            Err(PermissionError::InvalidTarget)
+        );
     }
 
     #[test]

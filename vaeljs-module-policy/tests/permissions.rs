@@ -683,6 +683,50 @@ fn windows_paths_are_strict_and_component_based() {
 }
 
 #[test]
+fn verbatim_canonical_base_is_stripped_before_validation() {
+    // Windows `canonicalize` bases arrive as `\\?\C:\...`; every public
+    // entry point taking a base must accept them after stripping, on any
+    // host platform (this test runs on Linux too).
+    for base in [
+        Path::new(r"\\?\C:\work\proj"),
+        Path::new("//?/C:/work/proj"),
+    ] {
+        let parsed = parse_cli_permission_flag("--allow-fs=read@tree:./src", base)
+            .unwrap_or_else(|e| panic!("{base:?}: {e}"));
+        assert_eq!(
+            parsed.selector().unwrap().to_string(),
+            "tree:C:/work/proj/src"
+        );
+    }
+    // A verbatim UNC base strips to `\\server\share\...`, which stays
+    // unsupported as a permission base.
+    assert_eq!(
+        parse_cli_permission_flag(
+            "--allow-fs=read@tree:./src",
+            Path::new(r"\\?\UNC\server\share\proj"),
+        )
+        .unwrap_err(),
+        PermissionError::InvalidBase
+    );
+    // A verbatim guest selector is still rejected (stripping is only for
+    // trusted host bases).
+    assert!(
+        parse_cli_permission_flag(r"--allow-fs=read@path:\\?\C:\data", Path::new(r"C:\work"))
+            .is_err()
+    );
+    // Non-UNC verbatim spellings are stripped only for drive-absolute
+    // remainders: these must not become Unix `/etc` or `/` bases.
+    for bad_base in ["//?//etc", r"\\?\/etc", "//?//", r"\\?\/"] {
+        assert_eq!(
+            parse_cli_permission_flag("--allow-fs=read@tree:./src", Path::new(bad_base))
+                .unwrap_err(),
+            PermissionError::InvalidBase,
+            "base should be rejected: {bad_base:?}"
+        );
+    }
+}
+
+#[test]
 fn vfs_and_npm_namespaces_never_cross_match() {
     let base = host_base("/work");
     let policy = policy_from_flags(
@@ -2226,7 +2270,10 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
         fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
 
-    // Environment allow adds rights alongside the active manifest layer.
+    // An explicit launcher allow (`VAELJS_ALLOW_NET`) intersects with the
+    // active manifest allows: the manifest can never widen the launcher
+    // ceiling (fs/env are not granted), and the launcher grant outside the
+    // manifest ceiling (net) is likewise narrowed away.
     let env_config = parse_env_permissions(
         [("VAELJS_ALLOW_NET", "connect@host:api.example.org:443")],
         base,
@@ -2240,7 +2287,7 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
         None,
     ))
     .unwrap();
-    assert!(allowed(
+    assert!(!allowed(
         &resolved.policy,
         net_ev(
             NetVerb::Connect,
@@ -2250,7 +2297,7 @@ fn active_manifest_env_and_cli_combine_with_strict_deny_overrides() {
             None
         )
     ));
-    assert!(allowed(
+    assert!(!allowed(
         &resolved.policy,
         fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
@@ -2860,16 +2907,35 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
         assert!(!allowed(&resolved.policy, env_ev(EnvVerb::Read, "ANY")));
     }
 
-    // ActiveLocal grants from manifest allows alongside CLI grants, while
-    // CLI/env/manifest denies still override.
+    // ActiveLocal with an explicit CLI allow intersects with the manifest
+    // ceiling: the manifest cannot widen the CLI grant (read is not
+    // granted), and the CLI grant cannot widen the manifest ceiling
+    // (write is not granted). Denies still override in every mode.
     let active_allow = ManifestPermissionLayer::new(
         Some(layer_from_flags(base, &["--allow-fs=read@tree:./inputs"])),
         PermissionLayer::closed(),
     );
     let resolved = compose_cli_permissions(LauncherPermissionInputs {
         manifest_mode: ManifestPermissionMode::ActiveLocal,
-        manifest_layers: vec![active_allow],
+        manifest_layers: vec![active_allow.clone()],
         cli_layer: layer_from_flags(base, &["--allow-fs=write"]),
+        ..LauncherPermissionInputs::default()
+    })
+    .unwrap();
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/other.txt"))
+    ));
+
+    // The intersection that both layers grant survives.
+    let resolved = compose_cli_permissions(LauncherPermissionInputs {
+        manifest_mode: ManifestPermissionMode::ActiveLocal,
+        manifest_layers: vec![active_allow],
+        cli_layer: layer_from_flags(base, &["--allow-fs=read,write"]),
         ..LauncherPermissionInputs::default()
     })
     .unwrap();
@@ -2877,9 +2943,13 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
         &resolved.policy,
         fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
-    assert!(allowed(
+    assert!(!allowed(
         &resolved.policy,
-        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/other.txt"))
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/outside/a.txt"))
     ));
 
     let resolved = compose_cli_permissions(LauncherPermissionInputs {
@@ -2924,6 +2994,200 @@ fn manifest_modes_preserve_omitted_vs_empty_allow_and_deny_overrides() {
         &resolved.policy,
         fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
     ));
+}
+
+#[test]
+fn active_local_workspace_member_cannot_widen_root_and_explicit_allow_intersects() {
+    let base = host_base("/work");
+    // Workspace root grants fs:read tree + env:read; the member manifest
+    // tries to additionally grant fs:write and drop the env grant. The
+    // layers intersect, so write and env stay denied even with no
+    // explicit launcher allow at all.
+    let root = ManifestPermissionLayer::new(
+        Some(layer_from_flags(
+            base,
+            &[
+                "--allow-fs=read@tree:./inputs",
+                "--allow-env=read@key:APP_MODE",
+            ],
+        )),
+        PermissionLayer::closed(),
+    );
+    let member = ManifestPermissionLayer::new(
+        Some(layer_from_flags(
+            base,
+            &["--allow-fs=read,write@tree:./inputs"],
+        )),
+        PermissionLayer::closed(),
+    );
+    let resolved = compose_cli_permissions(LauncherPermissionInputs {
+        manifest_mode: ManifestPermissionMode::ActiveLocal,
+        manifest_layers: vec![root, member],
+        ..LauncherPermissionInputs::default()
+    })
+    .unwrap();
+    assert!(allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        env_ev(EnvVerb::Read, "APP_MODE")
+    ));
+
+    // Explicit `--allow-env=read` cannot be widened by a manifest granting
+    // fs: the fs grant never appears, and the intersection (env only where
+    // the manifest also grants it) is empty here.
+    let manifest = ManifestPermissionLayer::new(
+        Some(layer_from_flags(
+            base,
+            &["--allow-fs=read,write@tree:./inputs"],
+        )),
+        PermissionLayer::closed(),
+    );
+    let resolved = compose_cli_permissions(LauncherPermissionInputs {
+        manifest_mode: ManifestPermissionMode::ActiveLocal,
+        manifest_layers: vec![manifest],
+        cli_layer: layer_from_flags(base, &["--allow-env=read"]),
+        ..LauncherPermissionInputs::default()
+    })
+    .unwrap();
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Write, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+
+    // A pure deny-only launcher layer is not an allow ceiling: active
+    // manifest allows still grant underneath it, minus the deny.
+    let manifest = ManifestPermissionLayer::new(
+        Some(layer_from_flags(
+            base,
+            &[
+                "--allow-fs=read@tree:./inputs",
+                "--allow-env=read@key:APP_MODE",
+            ],
+        )),
+        PermissionLayer::closed(),
+    );
+    let resolved = compose_cli_permissions(LauncherPermissionInputs {
+        manifest_mode: ManifestPermissionMode::ActiveLocal,
+        manifest_layers: vec![manifest],
+        cli_layer: layer_from_flags(
+            base,
+            &[&format!(
+                "--deny-fs=read@path:{}",
+                host("/work/inputs/secret.txt")
+            )],
+        ),
+        ..LauncherPermissionInputs::default()
+    })
+    .unwrap();
+    assert!(allowed(
+        &resolved.policy,
+        fs_ev(FsVerb::Read, Namespace::Host, &host("/work/inputs/a.txt"))
+    ));
+    assert!(!allowed(
+        &resolved.policy,
+        fs_ev(
+            FsVerb::Read,
+            Namespace::Host,
+            &host("/work/inputs/secret.txt")
+        )
+    ));
+    assert!(allowed(&resolved.policy, env_ev(EnvVerb::Read, "APP_MODE")));
+}
+
+#[test]
+fn child_worker_overlay_parent_revocation_blocks_child_without_reverse_effect() {
+    let base = host_base("/work");
+    let policy = policy_from_flags(
+        base,
+        &[
+            "--allow-env=read@key:APP_X",
+            "--allow-env=read@key:APP_Y",
+            "--allow-env=read@key:APP_Z",
+            "--allow-fs=read@tree:./in",
+        ],
+    );
+    let parent = Arc::new(
+        PermissionEngine::builder(policy)
+            .with_revocation(true)
+            .build(),
+    );
+    let child = parent.child_overlay();
+    let sibling = parent.child_overlay();
+
+    // Both overlays start from the parent's grants.
+    assert!(child.evaluate(&env_ev(EnvVerb::Read, "APP_X")).is_ok());
+    assert!(sibling.evaluate(&env_ev(EnvVerb::Read, "APP_X")).is_ok());
+    assert!(!child.is_unrestricted_fast_path());
+
+    // (b) A child revocation never denies the parent or siblings.
+    child
+        .revoke_scope(
+            PermissionDomain::Env,
+            Some(Verb::Env(EnvVerb::Read)),
+            Some("key:APP_X"),
+            base,
+        )
+        .unwrap();
+    assert!(child.evaluate(&env_ev(EnvVerb::Read, "APP_X")).is_err());
+    assert!(parent.evaluate(&env_ev(EnvVerb::Read, "APP_X")).is_ok());
+    assert!(sibling.evaluate(&env_ev(EnvVerb::Read, "APP_X")).is_ok());
+
+    // (a) A parent revocation immediately denies the child (and advances
+    // the composite revision), including through query.
+    let child_revision_before = child.revision();
+    parent
+        .revoke_scope(
+            PermissionDomain::Env,
+            Some(Verb::Env(EnvVerb::Read)),
+            Some("key:APP_Y"),
+            base,
+        )
+        .unwrap();
+    assert!(child.revision() > child_revision_before);
+    assert!(child.evaluate(&env_ev(EnvVerb::Read, "APP_Y")).is_err());
+    assert_eq!(
+        child
+            .query(
+                PermissionDomain::Env,
+                Some(Verb::Env(EnvVerb::Read)),
+                Some("key:APP_Y"),
+                base,
+            )
+            .unwrap(),
+        PermissionState::Denied
+    );
+
+    // (c) Sealing the child never prevents a later parent revocation.
+    child.seal();
+    assert!(child.is_sealed());
+    assert!(!parent.is_sealed());
+    parent
+        .revoke_scope(
+            PermissionDomain::Env,
+            Some(Verb::Env(EnvVerb::Read)),
+            Some("key:APP_Z"),
+            base,
+        )
+        .unwrap();
+    assert!(child.evaluate(&env_ev(EnvVerb::Read, "APP_Z")).is_err());
+    assert!(parent.evaluate(&env_ev(EnvVerb::Read, "APP_Z")).is_err());
+
+    // An overlay of the sealed allow-all fast path stays on the fast path.
+    let fast_parent = Arc::new(PermissionEngine::allow_all());
+    let fast_child = fast_parent.child_overlay();
+    assert!(fast_child.is_unrestricted_fast_path());
+    assert!(fast_child.evaluate(&env_ev(EnvVerb::Read, "ANY")).is_ok());
 }
 
 #[test]

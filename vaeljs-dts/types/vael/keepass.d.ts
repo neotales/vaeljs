@@ -102,7 +102,8 @@ declare module "vael:keepass" {
     | "VAEL_KEEPASS_CYCLE"
     | "VAEL_KEEPASS_UNSAFE_PATH"
     | "VAEL_KEEPASS_RANDOM"
-    | "VAEL_KEEPASS_INTERNAL";
+    | "VAEL_KEEPASS_INTERNAL"
+    | "VAEL_PERMISSION_DENIED";
 
   /**
    * Argon2 parameter that exceeded the handle's read budget.

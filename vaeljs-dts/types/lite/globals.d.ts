@@ -291,6 +291,308 @@ interface VaelBuiltInModuleMap {
   "vael:win32/shortcut": typeof import("vael:win32/shortcut");
 }
 
+
+/**
+ * Runtime permission verbs by domain (`Vael.permissions` descriptors).
+ *
+ * @since 0.0.0-alpha.25
+ */
+interface VaelPermissionVerbs {
+  fs: "read" | "list" | "write" | "remove" | "metadata" | "link" | "watch";
+  env: "read" | "list" | "write" | "remove";
+  net: "dns" | "connect" | "listen" | "accept" | "send" | "receive" | "ipc";
+  run: "spawn" | "shell" | "kill" | "worker";
+  ffi: "open" | "symbol" | "call" | "callback" | "memory";
+  native: "load";
+  sys: "read" | "write" | "control" | "stdin" | "stdout" | "stderr" | "vm" | "host";
+}
+
+/** Primitive permission domain. @since 0.0.0-alpha.25 */
+type VaelPermissionDomain = keyof VaelPermissionVerbs;
+
+/**
+ * A permission query/revocation descriptor. `target` uses the typed
+ * selector grammar (for example `key:APP_MODE`, `tree:./in`).
+ *
+ * @since 0.0.0-alpha.25
+ */
+type VaelPermissionDescriptor = {
+  [D in VaelPermissionDomain]: Readonly<{
+    domain: D;
+    verb?: VaelPermissionVerbs[D];
+    target?: string;
+  }>;
+}[VaelPermissionDomain];
+
+/** Tri-state result of a permission query. @since 0.0.0-alpha.25 */
+type VaelPermissionState = "granted" | "denied" | "conditional";
+
+/**
+ * A new deeply frozen permission status snapshot (never a live view).
+ *
+ * @since 0.0.0-alpha.25
+ */
+interface VaelPermissionStatus {
+  readonly descriptor: VaelPermissionDescriptor;
+  readonly state: VaelPermissionState;
+  readonly locked: boolean;
+  readonly sealed: boolean;
+  readonly revision: string;
+}
+
+/** Synchronous or asynchronous operation classification. @since 0.0.0-alpha.25 */
+type VaelPermissionMode = "sync" | "async";
+
+/** Stage of an operation when an authorization check occurs. @since 0.0.0-alpha.25 */
+type VaelPermissionPhase = "request" | "resolved" | "use";
+
+/** Fields common to every permission event. @since 0.0.0-alpha.25 */
+type VaelPermissionBase = Readonly<{
+  id: string;
+  step: number;
+  runtimeId: string;
+  origin: string;
+  operation: string;
+  mode: VaelPermissionMode;
+  phase: VaelPermissionPhase;
+  target: string;
+}>;
+
+/** Domain-specific permission event details. @since 0.0.0-alpha.25 */
+interface VaelPermissionDetails {
+  fs: {
+    namespace: "host" | "virtual" | "npm";
+    path: string;
+    role: "single" | "source" | "destination" | "staging" | "entry";
+    follow: boolean;
+    viaHandle: boolean;
+  };
+  env: {
+    key: string;
+    store: "process" | "overlay" | "worker" | "virtual";
+    purpose: "direct" | "enumerate" | "expand" | "inherit" | "provider";
+  };
+  net: {
+    transport: "tcp" | "tls" | "udp" | "quic" | "unix" | "pipe" | "dns";
+    host: string | null;
+    port: number | null;
+    ip: string | null;
+    peerPort: number | null;
+    ipcPath: string | null;
+    scheme: string | null;
+    method: string | null;
+    rrtype: string | null;
+    hop: number;
+    attempt: number;
+  };
+  run: {
+    executable: string | null;
+    argc: number;
+    cwd: string | null;
+    shell: boolean;
+    inheritedEnv: boolean;
+    pid: number | null;
+    signal: string | null;
+    entry: "file" | "file-url" | "data" | "eval" | "remote" | "npm" | null;
+  };
+  ffi: {
+    image: "library" | "self" | "raw";
+    path: string | null;
+    symbol: string | null;
+  };
+  native: { path: string; abi: "napi" };
+  sys: {
+    resource: string;
+    action: string;
+    module: string | null;
+    exportName: string | null;
+  };
+}
+
+/** One concrete permission event. @since 0.0.0-alpha.25 */
+type VaelPermissionEvent = {
+  [D in VaelPermissionDomain]: {
+    [V in VaelPermissionVerbs[D]]: VaelPermissionBase &
+      Readonly<{ event: `${D}:${V}`; domain: D; verb: V }> &
+      Readonly<VaelPermissionDetails[D]>;
+  }[VaelPermissionVerbs[D]];
+}[VaelPermissionDomain];
+
+/** Permission event name, or `"*"` for every event. @since 0.0.0-alpha.25 */
+type VaelPermissionName = VaelPermissionEvent["event"] | "*";
+
+/** Event info narrowed to one permission event name. @since 0.0.0-alpha.25 */
+type VaelPermissionInfo<N extends VaelPermissionName> =
+  N extends "*" ? VaelPermissionEvent : Extract<VaelPermissionEvent, { event: N }>;
+
+/** A policy authorizer's vote for one permission event. @since 0.0.0-alpha.25 */
+type VaelPermissionDecision =
+  | boolean
+  | Readonly<{ allow: true }>
+  | Readonly<{ allow: false; reason?: string }>;
+
+/** A completed permission audit record. @since 0.0.0-alpha.25 */
+type VaelPermissionAudit<N extends VaelPermissionName> = VaelPermissionInfo<N> &
+  Readonly<{
+    outcome: "allow" | "deny";
+    by: "capability" | "rules" | "revocation" | "rust" | "js" | "fault" | "pass";
+  }>;
+
+/** Handle for a `Vael.permissions` listener subscription. @since 0.0.0-alpha.25 */
+interface VaelPermissionSubscription {
+  readonly active: boolean;
+  /**
+   * Removes this listener. Only valid before the runtime is locked.
+   *
+   * @example
+   * ```ts
+   * const sub = Vael.permissions.on("env:read", () => true);
+   * sub.dispose();
+   * ```
+   */
+  dispose(): void;
+}
+
+/** Subscribes a permission authorizer or audit observer. @since 0.0.0-alpha.25 */
+interface VaelPermissionSubscribe {
+  /**
+   * Registers a synchronous authorizer for a permission event.
+   *
+   * @example
+   * ```ts
+   * Vael.permissions.on("fs:write", (info) => info.path.endsWith(".json"));
+   * ```
+   */
+  <N extends VaelPermissionName>(
+    event: N,
+    fn: (info: VaelPermissionInfo<N>) => VaelPermissionDecision,
+    options?: Readonly<{ mode?: "authorize"; async?: false }>
+  ): VaelPermissionSubscription;
+  /**
+   * Registers an asynchronous authorizer for a permission event.
+   *
+   * @example
+   * ```ts
+   * Vael.permissions.on("net:connect", async () => true, { async: true });
+   * ```
+   */
+  <N extends VaelPermissionName>(
+    event: N,
+    fn: (info: VaelPermissionInfo<N>) =>
+      VaelPermissionDecision | Promise<VaelPermissionDecision>,
+    options: Readonly<{ mode?: "authorize"; async: true }>
+  ): VaelPermissionSubscription;
+  /**
+   * Registers a best-effort audit observer for a permission event.
+   *
+   * @example
+   * ```ts
+   * Vael.permissions.on("*", (info) => console.log(info.event, info.outcome), { mode: "audit" });
+   * ```
+   */
+  <N extends VaelPermissionName>(
+    event: N,
+    fn: (info: VaelPermissionAudit<N>) => void,
+    options: Readonly<{ mode: "audit"; async?: false }>
+  ): VaelPermissionSubscription;
+}
+
+/**
+ * The runtime permission facade on the frozen `Vael` global.
+ *
+ * Query/status are side-effect free; revoke narrows this runtime subtree
+ * (an `env:read` revocation also revokes `env:list`); guest runtimes start
+ * locked, so `on`/`once` throw `VAEL_PERMISSIONS_LOCKED`, and after
+ * `seal()` revocation throws `VAEL_PERMISSIONS_SEALED`.
+ *
+ * @since 0.0.0-alpha.25
+ */
+interface VaelPermissions {
+  /**
+   * Query a permission asynchronously (settles via the microtask queue).
+   *
+   * @example
+   * ```ts
+   * const status = await Vael.permissions.query({ domain: "env", verb: "read", target: "key:APP_X" });
+   * ```
+   */
+  query(descriptor: VaelPermissionDescriptor): Promise<VaelPermissionStatus>;
+  /**
+   * Query a permission synchronously without side effects or I/O.
+   *
+   * @example
+   * ```ts
+   * const status = Vael.permissions.querySync({ domain: "env", verb: "read", target: "key:APP_X" });
+   * ```
+   */
+  querySync(descriptor: VaelPermissionDescriptor): VaelPermissionStatus;
+  /**
+   * Alias for `querySync`.
+   *
+   * @example
+   * ```ts
+   * const status = Vael.permissions.status({ domain: "fs", verb: "read", target: "tree:./in" });
+   * ```
+   */
+  status(descriptor: VaelPermissionDescriptor): VaelPermissionStatus;
+  /**
+   * Revoke a permission; applied synchronously before the promise settles.
+   *
+   * @example
+   * ```ts
+   * const status = await Vael.permissions.revoke({ domain: "env", verb: "read", target: "key:APP_X" });
+   * ```
+   */
+  revoke(descriptor: VaelPermissionDescriptor): Promise<VaelPermissionStatus>;
+  /**
+   * Revoke a permission synchronously, narrowing this runtime subtree.
+   *
+   * @example
+   * ```ts
+   * const status = Vael.permissions.revokeSync({ domain: "env", verb: "read", target: "key:APP_X" });
+   * ```
+   */
+  revokeSync(descriptor: VaelPermissionDescriptor): VaelPermissionStatus;
+  readonly on: VaelPermissionSubscribe;
+  readonly once: VaelPermissionSubscribe;
+  /**
+   * Permanently freeze listener membership (idempotent).
+   *
+   * @example
+   * ```ts
+   * Vael.permissions.lock();
+   * ```
+   */
+  lock(): void;
+  /**
+   * Permanently freeze listener membership and local revocation (idempotent).
+   *
+   * @example
+   * ```ts
+   * Vael.permissions.seal();
+   * ```
+   */
+  seal(): void;
+  /**
+   * Whether listener membership is locked.
+   *
+   * @example
+   * ```ts
+   * const locked = Vael.permissions.isLocked();
+   * ```
+   */
+  isLocked(): boolean;
+  /**
+   * Whether local revocation is sealed.
+   *
+   * @example
+   * ```ts
+   * const sealed = Vael.permissions.isSealed();
+   * ```
+   */
+  isSealed(): boolean;
+}
+
 /**
  * Frozen introspection global installed on `globalThis.Vael` in the `vjs-lite`
  * (`vaeljs-lite`, QuickJS) runtime.
@@ -304,6 +606,14 @@ interface VaelGlobal {
    * @since 0.0.0-alpha.0
    */
   readonly engine: "vael-lite";
+
+  /**
+   * Frozen runtime permission facade: query, revoke, lock, and seal the
+   * engine that gates `env`/`fs` effects in Rust.
+   *
+   * @since 0.0.0-alpha.25
+   */
+  readonly permissions: VaelPermissions;
 
   /**
    * Return the cached built-in module object for a canonical `vael:*` or `node:*` specifier

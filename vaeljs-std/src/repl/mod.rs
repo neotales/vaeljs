@@ -236,6 +236,16 @@ pub fn shell_help(prog_name: &str, capabilities: HelpCapabilities) -> String {
         options
             .push_str("  --allow-native       authorize trusted local .node code (local-only)\n");
     }
+    options.push_str(
+        "  --only-explicit      use only CLI permission flags (ignore VAELJS_* env and vael.jsonc permissions)\n",
+    );
+    options.push_str(
+        "  --allow-<domain>     grant a permission domain (e.g. --allow-env=read@glob:APP_*)\n",
+    );
+    options.push_str(
+        "  --deny-<domain>      deny a permission domain (e.g. --deny-fs=write@path:./secret)\n",
+    );
+    options.push_str("  --allow-all/--deny-all  grant/deny every permission domain\n");
     options.push_str("  --no-node-compat     disable built-in node:* compatibility modules\n");
     options
         .push_str("  --node-globals       install Node.js globals on globalThis (default: off)\n");

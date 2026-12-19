@@ -350,6 +350,14 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, memory_only: bool
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String, options: Object<'js>| -> Result<Object<'js>> {
+                    if path != ":memory:" && !crate::perm_state::snapshot(&ctx).fast_path {
+                        return Err(crate::node_compat::throw_with_code(
+                            &ctx,
+                            None,
+                            Some("ERR_ACCESS_DENIED"),
+                            "Permission denied: fs:read",
+                        ));
+                    }
                     let open = parse_open_options(&ctx, &options, memory_only)?;
                     let engine = Connection::open(&path, &open)
                         .map_err(|error| throw_engine_error(&ctx, &error))?;
@@ -526,6 +534,14 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, memory_only: bool
                       progress_id: i32,
                       dispatch: Function<'js>|
                       -> Result<u32> {
+                    if path != ":memory:" && !crate::perm_state::snapshot(&ctx).fast_path {
+                        return Err(crate::node_compat::throw_with_code(
+                            &ctx,
+                            None,
+                            Some("ERR_ACCESS_DENIED"),
+                            "Permission denied: fs:write",
+                        ));
+                    }
                     let shared = shared_handle(&ctx, &table, id)?;
                     let slot = shared.try_borrow_mut().map_err(|_| busy_error(&ctx))?;
                     let handle = slot.as_ref().ok_or_else(|| not_open_error(&ctx))?;

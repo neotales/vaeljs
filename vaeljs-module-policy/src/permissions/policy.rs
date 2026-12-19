@@ -191,6 +191,20 @@ impl PermissionSet {
         self.allow_all
     }
 
+    /// Returns whether any positive allow grant (universal or atomic) is
+    /// present in this set.
+    #[must_use]
+    pub fn has_allow(&self) -> bool {
+        self.allow_all || !self.allow.is_empty()
+    }
+
+    /// Returns whether this set carries a positive atomic allow rule for
+    /// `domain` (a universal grant alone does not count).
+    #[must_use]
+    pub fn has_positive_domain(&self, domain: super::types::PermissionDomain) -> bool {
+        self.allow.iter().any(|rule| rule.verb.domain() == domain)
+    }
+
     /// Returns whether an absolute deny-all veto is present.
     #[must_use]
     pub const fn has_deny_all(&self) -> bool {
@@ -396,6 +410,20 @@ impl PermissionLayer {
     #[must_use]
     pub const fn has_allow_all(&self) -> bool {
         self.set.has_allow_all()
+    }
+
+    /// Returns whether any positive allow grant (universal or atomic) is
+    /// present in this layer.
+    #[must_use]
+    pub fn has_allow(&self) -> bool {
+        self.set.has_allow()
+    }
+
+    /// Returns whether this layer carries a positive atomic allow rule for
+    /// `domain` (a universal grant alone does not count).
+    #[must_use]
+    pub fn has_positive_domain(&self, domain: super::types::PermissionDomain) -> bool {
+        self.set.has_positive_domain(domain)
     }
 
     /// Returns whether an absolute veto is present.
@@ -1246,6 +1274,9 @@ struct EngineState {
 struct EngineInner {
     policy: PermissionPolicy,
     state: Mutex<EngineState>,
+    /// Parent engine for worker-child narrowing overlays created by
+    /// [`PermissionEngine::child_overlay`]. `None` for root engines.
+    parent: Option<Arc<PermissionEngine>>,
 }
 
 impl EngineInner {
@@ -1257,6 +1288,10 @@ impl EngineInner {
             && state.revocations.is_empty()
             && state.hooks.is_empty()
             && state.observers.is_empty()
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|parent| parent.is_unrestricted_fast_path())
     }
 }
 
@@ -1388,6 +1423,7 @@ impl PermissionEngineBuilder {
                     observers,
                     revision: 0,
                 }),
+                parent: None,
             }),
         }
     }
@@ -1461,6 +1497,12 @@ impl PermissionEngine {
         Self::new(PermissionPolicy::deny_all())
     }
 
+    /// Creates the sealed unrestricted `allow_all` engine (the default).
+    #[must_use]
+    pub fn default_engine() -> Self {
+        Self::allow_all()
+    }
+
     /// Alias for [`Self::new`], validating selector flavors against the policy
     /// platform and failing closed on mismatch.
     #[must_use]
@@ -1476,6 +1518,37 @@ impl PermissionEngine {
     /// does not match the policy platform.
     pub fn try_from_policy(policy: PermissionPolicy) -> Result<Self, PermissionError> {
         Self::try_new(policy)
+    }
+
+    /// Creates a narrowing child overlay engine for a worker isolate.
+    ///
+    /// The child shares the parent's immutable policy but owns independent
+    /// revocation, lock, and seal state: evaluation and queries consult the
+    /// ancestor chain recursively, so an ancestor deny or revocation always
+    /// blocks the child, while `revoke_scope` and `seal` on the child mutate
+    /// only the child (never the parent or siblings). `revision()`
+    /// incorporates ancestor revisions so a parent revocation immediately
+    /// invalidates child caches. An overlay of the sealed `allow_all` fast
+    /// path itself qualifies for the fast path.
+    #[must_use]
+    pub fn child_overlay(self: &Arc<Self>) -> Arc<Self> {
+        let parent_fast_path = self.is_unrestricted_fast_path();
+        let revocation_enabled = !parent_fast_path;
+        Arc::new(Self {
+            inner: Arc::new(EngineInner {
+                policy: self.inner.policy.clone(),
+                state: Mutex::new(EngineState {
+                    locked: true,
+                    sealed: !revocation_enabled,
+                    revocation_enabled,
+                    revocations: Vec::new(),
+                    hooks: Vec::new(),
+                    observers: Vec::new(),
+                    revision: 0,
+                }),
+                parent: Some(Arc::clone(self)),
+            }),
+        })
     }
 
     /// Attempts to opt a not-yet-locked engine into checked revocation.
@@ -1582,9 +1655,17 @@ impl PermissionEngine {
     }
 
     /// Returns the monotonic revision counter.
+    ///
+    /// For a child overlay this is the saturating sum of the child's own
+    /// revision and every ancestor revision, so an ancestor `revoke`
+    /// immediately advances the child's revision.
     #[must_use]
     pub fn revision(&self) -> u64 {
-        lock_unpoisoned(&self.inner.state).revision
+        let own = lock_unpoisoned(&self.inner.state).revision;
+        self.inner
+            .parent
+            .as_ref()
+            .map_or(own, |parent| own.saturating_add(parent.revision()))
     }
 
     /// Returns the revision as a decimal string (JS-safe representation).
@@ -1796,6 +1877,19 @@ impl PermissionEngine {
             return Err(PermissionError::InvalidEvent);
         }
 
+        // Ancestor chain (worker narrowing overlay): an ancestor deny or
+        // revocation always blocks the child, regardless of the child's own
+        // lock/seal state.
+        if let Some(parent) = &self.inner.parent {
+            match parent.decide(event) {
+                Ok(PermissionDecision::Allow) => {}
+                Ok(PermissionDecision::Deny { reason }) => {
+                    return Ok((false, DecisionBy::Rust, reason));
+                }
+                Err(_) => return Ok((false, DecisionBy::Rules, None)),
+            }
+        }
+
         let mut denied_stage = None;
         for layer in self.inner.policy.layers() {
             if layer.denies(verb, &candidate, platform) {
@@ -1951,6 +2045,21 @@ impl PermissionEngine {
         if state == PermissionState::Granted && !engine_state.hooks.is_empty() {
             state = PermissionState::Conditional;
         }
+        drop(engine_state);
+        // Ancestor chain: an ancestor deny blocks the child, and an
+        // ancestor conditional downgrades a child grant.
+        if let Some(parent) = &self.inner.parent {
+            let parent_state = parent.query(domain, verb, selector, base)?;
+            state = if state == PermissionState::Denied || parent_state == PermissionState::Denied {
+                PermissionState::Denied
+            } else if state == PermissionState::Conditional
+                || parent_state == PermissionState::Conditional
+            {
+                PermissionState::Conditional
+            } else {
+                PermissionState::Granted
+            };
+        }
         Ok(state)
     }
 
@@ -1970,6 +2079,13 @@ impl PermissionEngine {
             descriptor.target.as_deref(),
             base,
         )
+    }
+}
+
+impl Default for PermissionEngine {
+    /// The default engine is the sealed unrestricted `allow_all` fast path.
+    fn default() -> Self {
+        Self::allow_all()
     }
 }
 

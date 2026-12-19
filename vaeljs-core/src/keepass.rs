@@ -63,6 +63,21 @@ fn internal<E>(_error: E) -> BindingError {
     BindingError::Internal
 }
 
+/// Host-file vault backends (`openFile`, `save`/`saveAs`, key-file
+/// paths) are not permission-mediated: in checked mode — including
+/// when no permission state was installed — they fail closed with
+/// `VAEL_PERMISSION_DENIED`. In-memory byte operations remain allowed.
+fn keepass_host_file_denied(state: &OpState) -> bool {
+    !matches!(
+        state.try_borrow::<crate::perm_state::PermissionRuntimeState>(),
+        Some(perm) if perm.is_unrestricted_fast_path()
+    )
+}
+
+fn permission_denied_error() -> BindingError {
+    BindingError::Keepass(KeePassError::permission_denied())
+}
+
 fn encode_error(error: &BindingError) -> String {
     match error {
         BindingError::Type(message) => json::type_error(message),
@@ -782,6 +797,7 @@ fn parse_credentials<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     allow_key_path: bool,
+    host_file_denied: bool,
 ) -> Result<CredentialInput, BindingError> {
     let mut input = CredentialInput::default();
     let mut key_path: Option<String> = None;
@@ -807,6 +823,9 @@ fn parse_credentials<'s>(
                         "credentials.keyFile must be a Uint8Array",
                         MAX_KEY_FILE_BYTES,
                     )?));
+                }
+                "keyFilePath" if host_file_denied => {
+                    return Err(permission_denied_error());
                 }
                 "keyFilePath" if allow_key_path => {
                     key_path = Some(string_value(
@@ -846,11 +865,17 @@ fn parse_optional_credentials<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     allow_key_path: bool,
+    host_file_denied: bool,
 ) -> Result<Option<CredentialInput>, BindingError> {
     if value.is_undefined() {
         Ok(None)
     } else {
-        Ok(Some(parse_credentials(scope, value, allow_key_path)?))
+        Ok(Some(parse_credentials(
+            scope,
+            value,
+            allow_key_path,
+            host_file_denied,
+        )?))
     }
 }
 
@@ -1604,6 +1629,7 @@ fn method_result(
     handle: u64,
     method: &str,
     args: v8::Local<'_, v8::Value>,
+    host_file_denied: bool,
 ) -> Result<String, BindingError> {
     let array = args_length(args)?;
     let length = array.length();
@@ -1624,6 +1650,11 @@ fn method_result(
             if length != 0 {
                 return Err(type_error("openPending takes no arguments"));
             }
+            if host_file_denied
+                && with_entry_ref(handles, handle, |entry| Ok(entry.pending_is_file()))?
+            {
+                return Err(permission_denied_error());
+            }
             let freed = with_entry(handles, handle, open_pending_sync)?;
             if freed > 0 {
                 handles
@@ -1637,10 +1668,14 @@ fn method_result(
             if !(0..=2).contains(&length) {
                 return Err(type_error("saveBoundSync takes zero to two arguments"));
             }
+            if host_file_denied {
+                return Err(permission_denied_error());
+            }
             let explicit = parse_optional_credentials(
                 scope,
                 arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
                 true,
+                host_file_denied,
             )?;
             let options = parse_save_options(
                 scope,
@@ -1656,6 +1691,9 @@ fn method_result(
             if !(1..=3).contains(&length) {
                 return Err(type_error("saveAsSync takes one to three arguments"));
             }
+            if host_file_denied {
+                return Err(permission_denied_error());
+            }
             let path = string_value(
                 scope,
                 arg(scope, array, 0).unwrap(),
@@ -1665,6 +1703,7 @@ fn method_result(
                 scope,
                 arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
                 true,
+                host_file_denied,
             )?;
             let options = parse_save_options(
                 scope,
@@ -2246,6 +2285,7 @@ fn module_call(
     handles: &Arc<Mutex<KeepassState>>,
     method: &str,
     args: v8::Local<'_, v8::Value>,
+    host_file_denied: bool,
 ) -> Result<String, BindingError> {
     let array = args_length(args)?;
     let length = array.length();
@@ -2332,7 +2372,15 @@ fn module_call(
                             "invalid KDBX path",
                         )));
                     }
-                    let input = parse_credentials(scope, arg(scope, array, 2).unwrap(), true)?;
+                    if host_file_denied {
+                        return Err(permission_denied_error());
+                    }
+                    let input = parse_credentials(
+                        scope,
+                        arg(scope, array, 2).unwrap(),
+                        true,
+                        host_file_denied,
+                    )?;
                     // Eager credential validation; the built value is dropped
                     // (and zeroized) here — the retained CredentialInput is
                     // rebuilt at open/save time.
@@ -2353,7 +2401,12 @@ fn module_call(
                         "bytes must be a Uint8Array",
                         vault_limit,
                     )?;
-                    let input = parse_credentials(scope, arg(scope, array, 2).unwrap(), false)?;
+                    let input = parse_credentials(
+                        scope,
+                        arg(scope, array, 2).unwrap(),
+                        false,
+                        host_file_denied,
+                    )?;
                     drop(build_credentials(&input)?);
                     HandleEntry::pending(
                         PendingSource::Bytes(zeroize::Zeroizing::new(bytes)),
@@ -2385,7 +2438,12 @@ fn module_call(
                 "bytes must be a Uint8Array",
                 vault_limit,
             )?;
-            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), false)?;
+            let input = parse_credentials(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                false,
+                host_file_denied,
+            )?;
             let mut credentials = build_credentials(&input)?;
             let vault = Vault::open(&bytes, &mut credentials, limits)?;
             let id = {
@@ -2403,7 +2461,11 @@ fn module_call(
                 arg(scope, array, 0).unwrap(),
                 "path must be a string",
             )?;
-            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), true)?;
+            if host_file_denied {
+                return Err(permission_denied_error());
+            }
+            let input =
+                parse_credentials(scope, arg(scope, array, 1).unwrap(), true, host_file_denied)?;
             let limits = parse_limits(
                 scope,
                 arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
@@ -2531,10 +2593,11 @@ fn op_vael_keepass_call<'s, 'i>(
         let handles = state_handle(&state)?;
         let method = string_value(scope, method, "method must be a string")?;
         let handle = handle_arg(scope, handle)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
         if handle == 0 {
-            module_call(scope, &handles, &method, args)
+            module_call(scope, &handles, &method, args, host_file_denied)
         } else {
-            method_result(scope, &handles, handle, &method, args)
+            method_result(scope, &handles, handle, &method, args, host_file_denied)
         }
     })();
     let text = zeroize::Zeroizing::new(match result {
@@ -2555,7 +2618,8 @@ fn op_vael_keepass_to_bytes_sync<'s, 'i>(
     let result = (|| {
         let handles = state_handle(&state)?;
         let handle = handle_arg(scope, handle)?;
-        let explicit = parse_optional_credentials(scope, credentials, false)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, false, host_file_denied)?;
         let options = parse_save_options(scope, options)?;
         let _save_permit = acquire_save_permit(&handles, handle)?;
         with_entry(&handles, handle, |entry| {
@@ -2933,7 +2997,8 @@ fn op_vael_keepass_open<'s, 'i>(
         let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
         let vault_limit = usize::try_from(limits.read.max_input_bytes).unwrap_or(usize::MAX);
         let bytes = bytes_value_limited(scope, bytes, "bytes must be a Uint8Array", vault_limit)?;
-        let input = parse_credentials(scope, credentials, false)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let input = parse_credentials(scope, credentials, false, host_file_denied)?;
         let pending = bytes
             .len()
             .saturating_add(credential_reserved_bytes(&input));
@@ -2977,8 +3042,12 @@ fn op_vael_keepass_open_file<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let reservation = OpenSlotReservation::try_reserve(Arc::clone(&handles))?;
+        if keepass_host_file_denied(&state.borrow()) {
+            return Err(permission_denied_error());
+        }
         let path = string_value(scope, path, "path must be a string")?;
-        let input = parse_credentials(scope, credentials, true)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let input = parse_credentials(scope, credentials, true, host_file_denied)?;
         let limits = parse_limits(scope, limits)?;
         let job = PendingJobGuard::try_reserve(
             Arc::clone(&handles),
@@ -3041,6 +3110,9 @@ fn op_vael_keepass_open_handle<'s, 'i>(
         };
         let (source, limits, input) =
             with_entry_ref(&handles, handle, |entry| Ok(entry.pending_open_inputs()?))?;
+        if keepass_host_file_denied(&state.borrow()) && matches!(source, PendingSource::File(_)) {
+            return Err(permission_denied_error());
+        }
         let closed_worker = Arc::clone(&closed_flag);
         Ok((handles, handle, open_guard, closed_flag, job, move || {
             let mut credentials = build_credentials(&input)?;
@@ -3109,7 +3181,8 @@ fn op_vael_keepass_to_bytes<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        let explicit = parse_optional_credentials(scope, credentials, false)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, false, host_file_denied)?;
         let options = parse_save_options(scope, options)?;
         let (effective, snapshot, permit, job, closed_flag) =
             async_snapshot(&handles, handle, &explicit)?;
@@ -3185,8 +3258,12 @@ fn op_vael_keepass_save_as<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
+        if keepass_host_file_denied(&state.borrow()) {
+            return Err(permission_denied_error());
+        }
         let path = string_value(scope, path, "path must be a string")?;
-        let explicit = parse_optional_credentials(scope, credentials, true)?;
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, true, host_file_denied)?;
         let options = parse_save_options(scope, options)?;
         let (effective, snapshot, permit, job, closed_flag) =
             async_snapshot(&handles, handle, &explicit)?;
@@ -3267,7 +3344,11 @@ fn op_vael_keepass_save_bound<'s, 'i>(
     let setup = (|| {
         let handles = handles?;
         let handle = handle_arg(scope, handle)?;
-        let explicit = parse_optional_credentials(scope, credentials, true)?;
+        if keepass_host_file_denied(&state.borrow()) {
+            return Err(permission_denied_error());
+        }
+        let host_file_denied = keepass_host_file_denied(&state.borrow());
+        let explicit = parse_optional_credentials(scope, credentials, true, host_file_denied)?;
         let options = parse_save_options(scope, options)?;
         // Pending first, then the bound-path error, then credentials (inside
         // async_snapshot): an unbound open database reports its bound path.

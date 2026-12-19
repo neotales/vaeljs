@@ -205,18 +205,45 @@ fn parse_drop_reason(text: &str) -> Option<DropReason> {
 }
 
 fn snapshot_env(state: &OpState) -> HashMap<String, String> {
+    // Permission gate: OTLP env lookups go through `env:read` in checked
+    // mode; denied keys are omitted (fail closed), as is everything when
+    // no permission state is installed.
+    let perm = state
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .map(|p| {
+            (
+                std::sync::Arc::clone(&p.engine),
+                p.is_unrestricted_fast_path(),
+            )
+        });
+    let allowed = |key: &str| match &perm {
+        Some((_, true)) => true,
+        Some((engine, false)) => crate::perm_state::check_env(
+            engine,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            key,
+            "vael:otel",
+            "snapshotEnv",
+        )
+        .is_ok(),
+        None => false,
+    };
     let mut out = HashMap::new();
     if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
         let store = store.clone();
         for key in ENV_KEYS {
-            if let Some(value) = store.vael_get(key) {
+            if allowed(key)
+                && let Some(value) = store.vael_get(key)
+            {
                 out.insert((*key).to_owned(), value);
             }
         }
         return out;
     }
     for key in ENV_KEYS {
-        if let Some(value) = vaeljs_std::env::process::get(key) {
+        if allowed(key)
+            && let Some(value) = vaeljs_std::env::process::get(key)
+        {
             out.insert((*key).to_owned(), value);
         }
     }

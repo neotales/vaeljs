@@ -52,6 +52,7 @@
 //! ```
 
 pub mod acl;
+mod checked;
 mod error;
 mod fd;
 mod metadata;
@@ -63,8 +64,9 @@ mod types;
 mod walk;
 mod watch;
 pub use parity::{
-    copy_file_with_options, read_text_file_cancellable, symlink_with_options,
-    write_text_file_cancellable,
+    copy_file_with_options, read_file_checked_nofollow_cancellable,
+    read_file_checked_nofollow_cancellable_with_fifo_guard, read_text_file_cancellable,
+    symlink_with_options, write_file_checked_nofollow_cancellable, write_text_file_cancellable,
 };
 
 pub use metadata::{FsFileInfo, fstat_rich, lstat_rich, stat_rich};
@@ -84,6 +86,22 @@ pub use resource::{
 pub use vaeljs_builtins::fs::{JS_EXPORTS, TYPE_EXPORTS};
 pub use walk::{NativeWalk, NativeWalkOptions, WalkEntry, WalkError};
 
+pub use checked::{
+    CheckedAuthorize, CheckedFsVerb, CheckedOpenOptions, chmod_checked_nofollow,
+    chown_checked_nofollow, copy_entry_checked_nofollow, copy_entry_checked_nofollow_authorized,
+    copy_file_checked_nofollow, empty_dir_checked_nofollow, empty_dir_checked_nofollow_authorized,
+    ensure_dir_checked_nofollow, ensure_file_checked_nofollow, ensure_link_checked_nofollow,
+    ensure_symlink_checked_nofollow, link_checked_nofollow, mkdir_checked_nofollow,
+    mkdtemp_checked_nofollow, mkdtemp_prefix_checked_nofollow, mkstemp_prefix_checked_nofollow,
+    mktemp_checked_nofollow, move_checked_nofollow, move_checked_nofollow_authorized,
+    open_checked_nofollow, open_dir_checked_nofollow, open_parent_dir_nofollow,
+    read_dir_checked_nofollow, read_dir_recursive_checked_nofollow, readlink_checked_nofollow,
+    remove_checked_nofollow, remove_checked_nofollow_authorized, rename_checked_nofollow,
+    stat_checked_nofollow, stat_checked_nofollow_rich, strip_windows_verbatim_prefix,
+    strip_windows_verbatim_prefix_str, symlink_checked_nofollow, truncate_checked_nofollow,
+    unlink_checked_nofollow, utimes_checked_nofollow, walk_checked_nofollow,
+    write_file_atomic_checked_nofollow,
+};
 pub use error::{FsError, FsErrorCode};
 pub use fd::{
     FIRST_VIRTUAL_FD, FdTable, MAX_OPEN_FDS, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT,
@@ -94,9 +112,10 @@ pub use fd::{
 pub use ops::{
     F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, MAX_READDIR_DEPTH, MAX_READDIR_ENTRIES, R_OK, W_OK, X_OK,
     access, chmod, copy_file, cp, exists, lchmod, lchown, lstat, lutimes, mkdir, read_dir,
-    read_dir_recursive, read_dir_recursive_with_limits, read_file, read_regular_file,
-    read_text_file, readlink, realpath, remove, rename, stat, statfs, symlink, truncate, utimes,
-    write_file, write_file_atomic, write_file_with_creation_mode, write_text_file,
+    read_dir_recursive, read_dir_recursive_with_limits, read_file, read_file_checked_nofollow,
+    read_regular_file, read_text_file, readlink, realpath, remove, rename, stat, statfs, symlink,
+    truncate, utimes, write_file, write_file_atomic, write_file_checked_nofollow,
+    write_file_with_creation_mode, write_text_file,
 };
 pub use types::{
     AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, FsStatFs, MkdirOptions,

@@ -34,7 +34,18 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 enum ArchiveBindingError {
     Type(&'static str),
     Range(&'static str),
+    PermissionDenied { verb: &'static str },
     Archive(ArchiveError),
+}
+
+/// Host-file archive backends are not yet permission-mediated: in checked
+/// mode they fail closed. Byte-oriented ops over already-read buffers
+/// remain available. Missing permission state also fails closed.
+fn check_archive_host_file(state: &OpState, verb: &'static str) -> Result<(), ArchiveBindingError> {
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => Ok(()),
+        _ => Err(ArchiveBindingError::PermissionDenied { verb }),
+    }
 }
 
 impl From<ArchiveError> for ArchiveBindingError {
@@ -175,6 +186,16 @@ fn set_failure<'s>(
         ArchiveBindingError::Range(msg) => {
             set_string(scope, object, "name", "RangeError");
             set_string(scope, object, "message", msg);
+        }
+        ArchiveBindingError::PermissionDenied { verb } => {
+            set_string(scope, object, "name", "Error");
+            set_string(scope, object, "code", "VAEL_PERMISSION_DENIED");
+            set_string(
+                scope,
+                object,
+                "message",
+                &format!("Permission denied: {verb}"),
+            );
         }
         ArchiveBindingError::Archive(arch_err) => {
             set_string(scope, object, "name", "ArchiveError");
@@ -1328,11 +1349,13 @@ impl<'a> ToV8<'a> for ArchiveAsyncOutcome {
 #[op2]
 fn op_vael_archive_detect_format<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     input: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let detected = if input.is_string() {
             let path = copy_strict_string(scope, input, "input must be a string or Uint8Array")?;
+            check_archive_host_file(state, "fs:read")?;
             detect_format_from_path(std::path::Path::new(&path))
         } else {
             let bytes = read_uint8_array(
@@ -1401,11 +1424,13 @@ fn op_vael_archive_unpack_bytes_sync<'s, 'i>(
 #[op2]
 fn op_vael_archive_list_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = copy_strict_string(scope, path, "path must be a string")?;
+        check_archive_host_file(state, "fs:read")?;
         let opts = parse_unpack_options(scope, options)?;
         let entries = list_file(std::path::Path::new(&path), opts.format, &opts.limits)?;
         entry_info_list_to_v8(scope, entries)
@@ -1419,6 +1444,12 @@ async fn op_vael_archive_list(
     #[scoped] path: ArchivePathArg,
     #[scoped] options: UnpackOptsArg,
 ) -> ArchiveAsyncOutcome {
+    {
+        let borrowed = state.borrow();
+        if let Err(err) = check_archive_host_file(&borrowed, "fs:read") {
+            return ArchiveAsyncOutcome::List(Err(err));
+        }
+    }
     let path = match path.0 {
         Ok(p) => p,
         Err(err) => return ArchiveAsyncOutcome::List(Err(err)),
@@ -1445,6 +1476,7 @@ async fn op_vael_archive_list(
 #[op2]
 fn op_vael_archive_read_entry_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     entry_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -1452,6 +1484,7 @@ fn op_vael_archive_read_entry_sync<'s, 'i>(
     let result = (|| {
         let path = copy_strict_string(scope, path, "path must be a string")?;
         let entry_path = copy_strict_string(scope, entry_path, "entryPath must be a string")?;
+        check_archive_host_file(state, "fs:read")?;
         let opts = parse_unpack_options(scope, options)?;
         let bytes = read_entry_file(
             std::path::Path::new(&path),
@@ -1471,6 +1504,12 @@ async fn op_vael_archive_read_entry(
     #[scoped] entry_path: ArchivePathArg,
     #[scoped] options: UnpackOptsArg,
 ) -> ArchiveAsyncOutcome {
+    {
+        let borrowed = state.borrow();
+        if let Err(err) = check_archive_host_file(&borrowed, "fs:read") {
+            return ArchiveAsyncOutcome::Bytes(Err(err));
+        }
+    }
     let path = match path.0 {
         Ok(p) => p,
         Err(err) => return ArchiveAsyncOutcome::Bytes(Err(err)),
@@ -1511,6 +1550,7 @@ async fn op_vael_archive_read_entry(
 #[op2]
 fn op_vael_archive_extract_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     archive_path: v8::Local<'s, v8::Value>,
     dest_dir: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -1518,6 +1558,7 @@ fn op_vael_archive_extract_sync<'s, 'i>(
     let result = (|| {
         let archive_path = copy_strict_string(scope, archive_path, "archivePath must be a string")?;
         let dest_dir = copy_strict_string(scope, dest_dir, "destDir must be a string")?;
+        check_archive_host_file(state, "fs:write")?;
         let opts = parse_extract_options(scope, options)?;
         let res = extract_file(
             std::path::Path::new(&archive_path),
@@ -1536,6 +1577,12 @@ async fn op_vael_archive_extract(
     #[scoped] dest_dir: ArchivePathArg,
     #[scoped] options: ExtractOptsArg,
 ) -> ArchiveAsyncOutcome {
+    {
+        let borrowed = state.borrow();
+        if let Err(err) = check_archive_host_file(&borrowed, "fs:write") {
+            return ArchiveAsyncOutcome::Extract(Err(err));
+        }
+    }
     let archive_path = match archive_path.0 {
         Ok(p) => p,
         Err(ArchiveBindingError::Type(_)) => {
@@ -1595,6 +1642,7 @@ fn validate_create_opts_for_dest(
 #[op2]
 fn op_vael_archive_create_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     dest_path: v8::Local<'s, v8::Value>,
     sources: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -1602,6 +1650,7 @@ fn op_vael_archive_create_sync<'s, 'i>(
     let result = (|| {
         let dest_path = copy_strict_string(scope, dest_path, "destPath must be a string")?;
         let sources = parse_create_sources(scope, sources)?;
+        check_archive_host_file(state, "fs:write")?;
         let opts = parse_create_options(scope, options)?;
         validate_create_opts_for_dest(&dest_path, &opts)?;
         let res = create_file(std::path::Path::new(&dest_path), &sources, &opts)?;
@@ -1617,6 +1666,12 @@ async fn op_vael_archive_create(
     #[scoped] sources: CreateSourcesArg,
     #[scoped] options: CreateOptsArg,
 ) -> ArchiveAsyncOutcome {
+    {
+        let borrowed = state.borrow();
+        if let Err(err) = check_archive_host_file(&borrowed, "fs:write") {
+            return ArchiveAsyncOutcome::Create(Err(err));
+        }
+    }
     let dest_path = match dest_path.0 {
         Ok(p) => p,
         Err(ArchiveBindingError::Type(_)) => {

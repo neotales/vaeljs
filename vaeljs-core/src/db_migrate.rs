@@ -41,6 +41,19 @@ use crate::db::{
 const MAX_BINDINGS: usize = 256;
 const MAX_MANAGED_OBJECTS: usize = 1_024;
 
+/// Migration directory/baseline host-file loading is not
+/// permission-mediated: in checked mode (including missing permission
+/// state) it fails closed with `VAEL_PERMISSION_DENIED`. Already-loaded
+/// (in-memory) migration sources remain available.
+fn migrate_host_file_denied(state: &Rc<RefCell<OpState>>) -> bool {
+    !matches!(
+        state
+            .borrow()
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>(),
+        Some(perm) if perm.is_unrestricted_fast_path()
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MigrateOpError {
     code: &'static str,
@@ -71,6 +84,16 @@ impl MigrateOpError {
         }
     }
 
+    const fn permission_denied() -> Self {
+        Self {
+            code: "VAEL_PERMISSION_DENIED",
+            message: "Permission denied: vael:db/migrate host-file sources are not mediated in checked mode",
+            database_kind: None,
+            reason: None,
+            constraint_kind: None,
+        }
+    }
+
     const fn invalid_migration(message: &'static str) -> Self {
         Self {
             code: "MIGRATION_INVALID",
@@ -94,6 +117,7 @@ impl From<DbOpError> for MigrateOpError {
                 DbErrorCode::Database => "DATABASE",
                 DbErrorCode::Closed => "CLOSED",
                 DbErrorCode::InvalidParam => "INVALID_PARAM",
+                DbErrorCode::PermissionDenied => "VAEL_PERMISSION_DENIED",
             },
             message: err.message,
             database_kind: err.database_kind,
@@ -1610,9 +1634,13 @@ impl<'a> ToV8<'a> for MigrateOpOutcome {
 
 #[op2]
 async fn op_vael_db_migrate_load(
+    state: Rc<RefCell<OpState>>,
     #[scoped] dir: MigrateDirInput,
     #[scoped] opts: MigrateLoadOptsInput,
 ) -> MigrateOpOutcome {
+    if migrate_host_file_denied(&state) {
+        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
+    }
     if let Err(err) = ensure_tokio_runtime() {
         return MigrateOpOutcome::Err(err.into());
     }
@@ -1642,6 +1670,7 @@ async fn op_vael_db_migrate_load(
 /// custom `Database` handle in JS.
 #[op2]
 async fn op_vael_db_migrate_prepare(
+    state: Rc<RefCell<OpState>>,
     #[scoped] source: MigrateSourceInput,
     #[scoped] dialect: MigrateDialectInput,
     #[scoped] opts: MigratePrepareOptsInput,
@@ -1653,6 +1682,9 @@ async fn op_vael_db_migrate_prepare(
         Ok(s) => s,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    if migrate_host_file_denied(&state) && matches!(source, DecodedSource::Dir(_)) {
+        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
+    }
     let dialect_name = match dialect.0 {
         Ok(d) => d,
         Err(e) => return MigrateOpOutcome::Err(e),
@@ -1729,12 +1761,16 @@ async fn op_vael_db_migrate_prepare(
 /// exact Rust loader semantics (symlink/size/filename checks).
 #[op2]
 async fn op_vael_db_migrate_baseline(
+    state: Rc<RefCell<OpState>>,
     #[scoped] path: MigrateDirInput,
     #[scoped] dialect: MigrateDialectInput,
     #[scoped] opts: MigratePrepareOptsInput,
 ) -> MigrateOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return MigrateOpOutcome::Err(err.into());
+    }
+    if migrate_host_file_denied(&state) {
+        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
     }
     let path = match path.0 {
         Ok(p) => p,
@@ -2152,6 +2188,12 @@ async fn op_vael_db_migrate_flatten(
             Ok(()) => MigrateOpOutcome::Unit,
             Err(e) => MigrateOpOutcome::Err(e.into()),
         };
+    }
+    if migrate_host_file_denied(&state)
+        && (matches!(opts.baseline, DecodedBaseline::File(_))
+            || matches!(opts.legacy, DecodedSource::Dir(_)))
+    {
+        return MigrateOpOutcome::Err(MigrateOpError::permission_denied());
     }
     let (prep_legacy, prep_baseline) = match prepare_flatten_inputs_nonblocking(
         opts.baseline,

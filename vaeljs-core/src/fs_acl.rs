@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use deno_core::op2;
 use deno_core::v8;
+use deno_core::{OpState, op2};
 use vaeljs_std::fs::acl::{
     AclEntry, AclError, AclInfo, AclScheme, MAX_XATTR_SIZE, ModeInfo, SetAclOptions, capabilities,
     get_acl, get_mode, get_xattr, list_xattrs, remove_xattr, set_acl, set_mode, set_xattr,
@@ -23,7 +23,38 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 enum AclBindingError {
     Type(&'static str),
     Range(&'static str),
+    PermissionDenied { verb: &'static str },
     Acl(AclError),
+}
+
+fn check_acl_perm(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    follow_symlinks: bool,
+    operation: &str,
+) -> Result<String, AclBindingError> {
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        return Err(AclBindingError::PermissionDenied {
+            verb: vaeljs_module_policy::permissions::Verb::Fs(verb).name(),
+        });
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(path.to_owned());
+    }
+    let resolved = crate::perm_state::check_fs_host_checked(
+        &perm.engine,
+        &perm.startup_cwd,
+        verb,
+        path,
+        !follow_symlinks,
+        "vael:fs/acl",
+        operation,
+    )
+    .map_err(|denied| AclBindingError::PermissionDenied {
+        verb: denied.verb.name(),
+    })?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 impl From<AclError> for AclBindingError {
@@ -106,6 +137,16 @@ fn set_failure<'s>(
         AclBindingError::Range(msg) => {
             set_string(scope, object, "name", "RangeError");
             set_string(scope, object, "message", msg);
+        }
+        AclBindingError::PermissionDenied { verb } => {
+            set_string(scope, object, "name", "Error");
+            set_string(scope, object, "code", "VAEL_PERMISSION_DENIED");
+            set_string(
+                scope,
+                object,
+                "message",
+                &format!("Permission denied: {verb}"),
+            );
         }
         AclBindingError::Acl(err) => {
             set_string(scope, object, "name", "AclError");
@@ -711,12 +752,20 @@ fn op_vael_fs_acl_capabilities<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_get_mode<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            follow,
+            "getMode",
+        )?;
         let info = get_mode(Path::new(&path), follow)?;
         mode_info_to_v8(scope, info)
     })();
@@ -726,6 +775,7 @@ fn op_vael_fs_acl_get_mode<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_set_mode<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     mode: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -739,6 +789,13 @@ fn op_vael_fs_acl_set_mode<'s, 'i>(
             "mode must be a non-negative 32-bit integer",
         )?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            follow,
+            "setMode",
+        )?;
         set_mode(Path::new(&path), mode, follow)?;
         Ok(())
     })();
@@ -748,12 +805,20 @@ fn op_vael_fs_acl_set_mode<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_get_acl<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            follow,
+            "getAcl",
+        )?;
         let info = get_acl(Path::new(&path), follow)?;
         acl_info_to_v8(scope, info)
     })();
@@ -763,6 +828,7 @@ fn op_vael_fs_acl_get_acl<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_set_acl<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     entries: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -771,6 +837,13 @@ fn op_vael_fs_acl_set_acl<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let entries = parse_acl_entries(scope, entries)?;
         let opts = parse_set_acl_options(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            opts.follow_symlinks,
+            "setAcl",
+        )?;
         set_acl(Path::new(&path), &entries, opts)?;
         Ok(())
     })();
@@ -780,12 +853,20 @@ fn op_vael_fs_acl_set_acl<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_list_xattrs<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            follow,
+            "listXattrs",
+        )?;
         let names = list_xattrs(Path::new(&path), follow)?;
         let mut items = Vec::with_capacity(names.len());
         for name in names {
@@ -802,6 +883,7 @@ fn op_vael_fs_acl_list_xattrs<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_get_xattr<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     name: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -810,6 +892,13 @@ fn op_vael_fs_acl_get_xattr<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let name = read_name(scope, name, "name must be a string")?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            follow,
+            "getXattr",
+        )?;
         match get_xattr(Path::new(&path), &name, follow)? {
             Some(bytes) => bytes_to_v8(scope, bytes),
             None => Ok(v8::null(scope).into()),
@@ -821,6 +910,7 @@ fn op_vael_fs_acl_get_xattr<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_set_xattr<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     name: v8::Local<'s, v8::Value>,
     value: v8::Local<'s, v8::Value>,
@@ -848,6 +938,13 @@ fn op_vael_fs_acl_set_xattr<'s, 'i>(
             read_uint8_array(scope, value, "value must be a Uint8Array or string")?
         };
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            follow,
+            "setXattr",
+        )?;
         set_xattr(Path::new(&path), &name, &bytes, follow)?;
         Ok(())
     })();
@@ -857,6 +954,7 @@ fn op_vael_fs_acl_set_xattr<'s, 'i>(
 #[op2]
 fn op_vael_fs_acl_remove_xattr<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     path: v8::Local<'s, v8::Value>,
     name: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
@@ -865,6 +963,13 @@ fn op_vael_fs_acl_remove_xattr<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let name = read_name(scope, name, "name must be a string")?;
         let follow = follow_symlinks_option(scope, options)?;
+        let path = check_acl_perm(
+            state,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            follow,
+            "removeXattr",
+        )?;
         remove_xattr(Path::new(&path), &name, follow)?;
         Ok(())
     })();

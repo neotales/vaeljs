@@ -252,17 +252,39 @@ fn with_state<'js, R>(ctx: &Ctx<'js>, f: impl FnOnce(&super::vael::VaelState) ->
 }
 
 fn snapshot_env(state: &super::vael::VaelState) -> HashMap<String, String> {
+    // Permission gate: OTLP env lookups go through `env:read` in checked
+    // mode; denied keys are omitted (fail closed).
+    let snap = crate::perm_state::PermSnapshot {
+        engine: std::sync::Arc::clone(&state.permissions),
+        cwd: state.permission_cwd.clone(),
+        fast_path: state.permission_fast_path,
+    };
+    let allowed = |key: &str| {
+        snap.fast_path
+            || crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                key,
+                "vael:otel",
+                "snapshotEnv",
+            )
+            .is_ok()
+    };
     let mut out = HashMap::new();
     if state.is_worker {
         let store = state.env_store.borrow();
         for key in ENV_KEYS {
-            if let Some(value) = store.get_vael(key) {
+            if allowed(key)
+                && let Some(value) = store.get_vael(key)
+            {
                 out.insert((*key).to_owned(), value);
             }
         }
     } else {
         for key in ENV_KEYS {
-            if let Some(value) = vaeljs_std::env::process::get(key) {
+            if allowed(key)
+                && let Some(value) = vaeljs_std::env::process::get(key)
+            {
                 out.insert((*key).to_owned(), value);
             }
         }

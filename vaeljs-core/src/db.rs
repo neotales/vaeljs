@@ -90,6 +90,7 @@ pub(crate) enum DbErrorCode {
     Database,
     Closed,
     InvalidParam,
+    PermissionDenied,
 }
 
 impl DbErrorCode {
@@ -103,6 +104,7 @@ impl DbErrorCode {
             Self::Database => "DATABASE",
             Self::Closed => "CLOSED",
             Self::InvalidParam => "INVALID_PARAM",
+            Self::PermissionDenied => "VAEL_PERMISSION_DENIED",
         }
     }
 }
@@ -2385,6 +2387,44 @@ pub(crate) fn ensure_tokio_runtime() -> Result<(), DbOpError> {
     Ok(())
 }
 
+/// Whether a normalized DB config JSON opens a local file database
+/// (anything other than `:memory:` or a remote URL database).
+fn db_json_is_local_file_database(json: &str) -> bool {
+    // Fail closed: anything malformed or ambiguous is treated as a
+    // local file database (and therefore denied in checked mode).
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return true;
+    };
+    let Some(db) = value.get("database").and_then(|v| v.as_str()) else {
+        return true;
+    };
+    if db == ":memory:" {
+        return false;
+    }
+    let driver = value.get("driver").and_then(|v| v.as_str()).unwrap_or("");
+    if driver.eq_ignore_ascii_case("sqlite") {
+        // `sqlite::memory:` (and the bare `:memory:` handled above) is
+        // the only in-memory SQLite spelling.
+        return !db.eq_ignore_ascii_case("sqlite::memory:");
+    }
+    let lower = db.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("sqlite:") {
+        return rest != ":memory:" && !rest.starts_with("http");
+    }
+    if lower.starts_with("file:") {
+        return true;
+    }
+    if db.contains("://") {
+        return false;
+    }
+    !(driver.eq_ignore_ascii_case("postgres")
+        || driver.eq_ignore_ascii_case("mysql")
+        || driver.eq_ignore_ascii_case("mariadb"))
+}
+
+const DB_PERMISSION_DENIED_MESSAGE: &str =
+    "Permission denied: vael:db file-backed opens are not mediated in checked mode";
+
 #[op2]
 async fn op_vael_db_open(
     state: Rc<RefCell<OpState>>,
@@ -2397,6 +2437,18 @@ async fn op_vael_db_open(
         Ok(normalized) => normalized,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    {
+        let borrowed = state.borrow();
+        let fast = borrowed
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            .is_some_and(|perm| perm.is_unrestricted_fast_path());
+        if !fast && db_json_is_local_file_database(&json) {
+            return DbOpOutcome::Err(DbOpError::new(
+                DbErrorCode::PermissionDenied,
+                DB_PERMISSION_DENIED_MESSAGE,
+            ));
+        }
+    }
     match Db::open_json(&json).await {
         Ok(db) => {
             let dialect = provider_dialect_str(db.provider_dialect());
@@ -2439,6 +2491,18 @@ async fn op_vael_db_open_sqlite(
             return DbOpOutcome::Err(err);
         }
     };
+    {
+        let borrowed = state.borrow();
+        let fast = borrowed
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            .is_some_and(|perm| perm.is_unrestricted_fast_path());
+        if !fast && *database != ":memory:" {
+            return DbOpOutcome::Err(DbOpError::new(
+                DbErrorCode::PermissionDenied,
+                DB_PERMISSION_DENIED_MESSAGE,
+            ));
+        }
+    }
     let json = Zeroizing::new(
         if *database == ":memory:" {
             serde_json::json!({

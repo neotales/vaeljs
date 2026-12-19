@@ -1366,6 +1366,100 @@ pub fn write_file_with_creation_mode(
     Ok(())
 }
 
+/// Checked-mode [`read_file`]: identical limits and regular-file gate,
+/// but the bytes are read from a handle-relative no-follow open (see
+/// [`super::checked::open_checked_nofollow`]) so a symlink swapped in
+/// after the caller's path check cannot redirect the read.
+pub fn read_file_checked_nofollow(
+    path: impl AsRef<Path>,
+    options: ReadOptions,
+) -> Result<Vec<u8>, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    let file = super::checked::open_checked_nofollow(
+        path,
+        &super::checked::CheckedOpenOptions {
+            read: true,
+            nonblock: true,
+            ..super::checked::CheckedOpenOptions::default()
+        },
+    )?;
+    let meta = file.metadata().map_err(map_io_error)?;
+    if meta.is_dir() {
+        return Err(FsError::IsADirectory {
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
+    }
+    clear_nonblock(&file)?;
+    if let Some(max_bytes) = options.max_bytes {
+        if meta.len() > max_bytes {
+            return Err(FsError::TooLarge {
+                limit: max_bytes,
+                actual: Some(meta.len()),
+            });
+        }
+        let mut buf = Vec::new();
+        (&file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(map_io_error)?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+            return Err(FsError::TooLarge {
+                limit: max_bytes,
+                actual: None,
+            });
+        }
+        Ok(buf)
+    } else {
+        let mut buf = Vec::new();
+        (&file).read_to_end(&mut buf).map_err(map_io_error)?;
+        Ok(buf)
+    }
+}
+
+/// Checked-mode [`write_file_with_creation_mode`]: identical option
+/// semantics, but the write goes to a handle-relative no-follow open
+/// (see [`super::checked::open_checked_nofollow`]). Truncation happens
+/// only after the opened handle is proven a regular file.
+pub fn write_file_checked_nofollow(
+    path: impl AsRef<Path>,
+    bytes: impl AsRef<[u8]>,
+    options: WriteOptions,
+    mode: u32,
+) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    if options.open_flags & !crate::fs::fd::forwardable_open_flags_mask() != 0 {
+        return Err(FsError::InvalidArgument {
+            reason: "unrecognized file open flag bits",
+        });
+    }
+    let mut file = super::checked::open_checked_nofollow(
+        path,
+        &super::checked::CheckedOpenOptions {
+            write: true,
+            append: options.append,
+            create: options.create,
+            create_new: options.create_new,
+            nonblock: cfg!(unix),
+            mode: Some(mode),
+            extra_flags: options.open_flags,
+            ..super::checked::CheckedOpenOptions::default()
+        },
+    )?;
+    require_regular_then_prepare(
+        &file,
+        options.truncate && !options.append && !options.create_new,
+    )?;
+    file.write_all(bytes.as_ref()).map_err(map_io_error)?;
+    Ok(())
+}
+
 /// Writes UTF-8 `text` to `path` according to `options`.
 ///
 /// Delegates to [`write_file`] with `text.as_ref().as_bytes()`.

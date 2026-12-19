@@ -459,6 +459,29 @@ fn op_vael_s3_stream_close(state: Rc<RefCell<OpState>>, #[smi] handle: u32) {
 #[op2]
 #[string]
 fn op_vael_s3_env_get(state: Rc<RefCell<OpState>>, #[string] name: String) -> Option<String> {
+    // Permission gate: `vael:s3` environment lookups (credentials) go
+    // through `env:read` in checked mode; missing state fails closed.
+    {
+        let borrowed = state.borrow();
+        match borrowed.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+            Some(perm) if perm.is_unrestricted_fast_path() => {}
+            Some(perm) => {
+                let engine = std::sync::Arc::clone(&perm.engine);
+                if crate::perm_state::check_env(
+                    &engine,
+                    vaeljs_module_policy::permissions::EnvVerb::Read,
+                    &name,
+                    "vael:s3",
+                    "envGet",
+                )
+                .is_err()
+                {
+                    return None;
+                }
+            }
+            None => return None,
+        }
+    }
     // Exclusive: only the runtime's configured env store is consulted.
     // When no store is installed the configured environment is empty;
     // the host process environment is never read for vael:s3.

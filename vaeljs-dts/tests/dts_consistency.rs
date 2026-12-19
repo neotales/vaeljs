@@ -754,10 +754,14 @@ fn strip_node_timers_module_exports(source: &str) -> String {
 
 fn strip_node_process_registry_entry(source: &str) -> String {
     // The registry's typed ESM module entry is not an ambient process global.
-    source.replace(
-        r#""node:process": typeof import("node:process").default | undefined;"#,
-        "",
-    )
+    // The env-store literal `"process"` in the permission event details
+    // likewise names a store kind, not the ambient global.
+    source
+        .replace(
+            r#""node:process": typeof import("node:process").default | undefined;"#,
+            "",
+        )
+        .replace("\"process\"", "\"\"")
 }
 
 fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) {
@@ -796,6 +800,13 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
         .replace(", window?: number", "");
 
     if label.ends_with("::vael/linux/keyring.d.ts") {
+        sanitized = sanitized.replace("\"process\"", "\"\"");
+    }
+
+    // Exempt the env-store literal `"process"` in the `VaelPermissions`
+    // event details (`store: "process" | "overlay" | ...`): it names a
+    // permission store kind, not the forbidden ambient global.
+    if label.ends_with("::globals.d.ts") || label == "vjs" || label == "vjs-lite" {
         sanitized = sanitized.replace("\"process\"", "\"\"");
     }
 

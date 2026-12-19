@@ -1301,12 +1301,30 @@ impl Resource for StaticRootResource {
     }
 }
 
+/// Static-file roots/resolution read host files outside the mediated
+/// `vael:fs`/`node:fs` surfaces: in checked mode (including missing
+/// permission state) they fail closed with `VAEL_PERMISSION_DENIED`.
+fn http_static_host_file_denied(state: &OpState) -> bool {
+    !matches!(
+        state.try_borrow::<crate::perm_state::PermissionRuntimeState>(),
+        Some(perm) if perm.is_unrestricted_fast_path()
+    )
+}
+
 #[op2]
 fn op_vael_http_static_open<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &mut OpState,
     #[string] root_dir: String,
 ) -> v8::Local<'s, v8::Value> {
+    if http_static_host_file_denied(state) {
+        return failure(
+            scope,
+            "Error",
+            Some("VAEL_PERMISSION_DENIED"),
+            "Permission denied: vael:http static files are not mediated in checked mode",
+        );
+    }
     if root_dir.is_empty() || root_dir.as_bytes().contains(&0) {
         return failure(
             scope,
@@ -1913,6 +1931,14 @@ async fn op_vael_http_static_resolve(
     #[string] headers_packed: String,
     #[smi] request_rid: i32,
 ) -> StaticResolveOutcome {
+    {
+        let borrowed = state.borrow();
+        if http_static_host_file_denied(&borrowed) {
+            return StaticResolveOutcome {
+                result: static_miss(403, Some("VAEL_PERMISSION_DENIED"), "Permission Denied"),
+            };
+        }
+    }
     let has_index = (flags & 1) != 0;
     let allow_dotfiles = (flags & 2) != 0;
     let is_head = (flags & 4) != 0;

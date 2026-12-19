@@ -29,6 +29,8 @@ pub enum FsErrorCode {
     AlreadyExists,
     /// Operating system denied permission for the operation.
     PermissionDenied,
+    /// The runtime permission policy denied the operation before any I/O.
+    PolicyDenied,
     /// Target is a directory where a non-directory was required.
     IsADirectory,
     /// A path component is not a directory where a directory was required.
@@ -76,6 +78,7 @@ impl FsErrorCode {
             Self::NotFound => "VAEL_FS_NOT_FOUND",
             Self::AlreadyExists => "VAEL_FS_ALREADY_EXISTS",
             Self::PermissionDenied => "VAEL_FS_PERMISSION_DENIED",
+            Self::PolicyDenied => "VAEL_PERMISSION_DENIED",
             Self::IsADirectory => "VAEL_FS_IS_A_DIRECTORY",
             Self::NotADirectory => "VAEL_FS_NOT_A_DIRECTORY",
             Self::DirectoryNotEmpty => "VAEL_FS_DIRECTORY_NOT_EMPTY",
@@ -147,6 +150,12 @@ pub enum FsError {
         /// Underlying OS error.
         #[source]
         source: io::Error,
+    },
+    /// The runtime permission policy denied the operation before any I/O.
+    #[error("Permission denied: {verb}")]
+    PolicyDenied {
+        /// Canonical denied verb, for example `fs:write`.
+        verb: &'static str,
     },
     /// Target is a directory where a file or non-directory was expected.
     #[error("target path is a directory")]
@@ -284,6 +293,7 @@ impl FsError {
             Self::NotFound { .. } => FsErrorCode::NotFound,
             Self::AlreadyExists { .. } => FsErrorCode::AlreadyExists,
             Self::PermissionDenied { .. } => FsErrorCode::PermissionDenied,
+            Self::PolicyDenied { .. } => FsErrorCode::PolicyDenied,
             Self::IsADirectory { .. } => FsErrorCode::IsADirectory,
             Self::NotADirectory { .. } => FsErrorCode::NotADirectory,
             Self::DirectoryNotEmpty { .. } => FsErrorCode::DirectoryNotEmpty,

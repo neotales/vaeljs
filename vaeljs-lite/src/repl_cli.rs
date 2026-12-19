@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use vaeljs_lite_core::{ReplSession, RuntimeOptions};
 
 use super::{
-    AllowRemote, Command, CompatInputs, ConfigChoice, EntryDiscovery, NodeGlobals, NpmFlags,
-    consume_runtime_option,
+    AllowRemote, CliPermissions, Command, CompatInputs, ConfigChoice, EntryDiscovery, NodeGlobals,
+    NpmFlags, consume_runtime_option,
 };
 
 /// Returns the detailed `repl --help` page for this build's capabilities.
@@ -26,6 +26,7 @@ pub(crate) fn parse_repl_args(
     mut npm: NpmFlags,
     mut node_compat: bool,
     env: Vec<(String, String)>,
+    mut permissions: CliPermissions,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::ReplHelp);
@@ -54,6 +55,7 @@ pub(crate) fn parse_repl_args(
             &mut config,
             &mut npm,
             &mut node_compat,
+            &mut permissions,
         )? {
             index += consumed;
             continue;
@@ -116,6 +118,7 @@ pub(crate) fn parse_repl_args(
         node_globals,
         env,
         shell,
+        permissions,
     })
 }
 
@@ -127,6 +130,7 @@ pub(crate) fn run(
     npm: NpmFlags,
     compat: CompatInputs,
     shell: vaeljs_std::repl::ShellFlags,
+    permissions: CliPermissions,
 ) -> ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -140,7 +144,9 @@ pub(crate) fn run(
             return ExitCode::from(super::EXIT_STARTUP_FAILURE);
         }
     };
-    let loaded = match super::load_config(config) {
+    let skip_manifest_permissions =
+        permissions.only_explicit || matches!(config, ConfigChoice::Disabled);
+    let loaded = match super::load_config(config, skip_manifest_permissions) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!(
@@ -151,17 +157,28 @@ pub(crate) fn run(
         }
     };
     let repl_entry = cwd.join("[repl].vts");
-    let (resolver, effective) = match super::config_for_entry(
+    let (resolver, effective, manifest_permissions) = match super::config_for_entry(
         loaded.as_ref(),
         &mut EntryDiscovery::default(),
         Some(&repl_entry),
         true,
+        skip_manifest_permissions,
     )
-    .and_then(|entry| Ok((entry.resolver, compat.resolve(entry.compat)?)))
-    {
+    .and_then(|entry| {
+        Ok((
+            entry.resolver,
+            compat.resolve(entry.compat)?,
+            entry.permissions,
+        ))
+    }) {
         Ok(settings) => settings,
         Err(message) => return super::startup_failure(prog_name, &message),
     };
+    let permissions_engine =
+        match super::resolve_cli_permissions(&permissions, manifest_permissions, false) {
+            Ok(engine) => engine,
+            Err(message) => return super::startup_failure(prog_name, &message),
+        };
     let discover_project_config = !matches!(config, ConfigChoice::Disabled);
     let exe = std::env::current_exe().map_or_else(
         |_| super::DEFAULT_PROG_NAME.to_owned(),
@@ -184,7 +201,9 @@ pub(crate) fn run(
                 "process working directory changed; cannot recreate REPL realm".to_string(),
             );
         }
-        let runtime_options = RuntimeOptions::new().with_script_argv(argv.clone());
+        let runtime_options = RuntimeOptions::new()
+            .with_script_argv(argv.clone())
+            .with_permissions_arc(std::sync::Arc::clone(&permissions_engine));
         let runtime = super::create_runtime(
             allow_remote,
             resolver.clone(),

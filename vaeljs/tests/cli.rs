@@ -124,6 +124,28 @@ fn vaeljs_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vjs"));
     command.env_remove("VAELJS_ALLOW_REMOTE");
     command.env_remove("VAELJS_NODE_GLOBALS");
+    for name in [
+        "VAELJS_ALLOW_ALL",
+        "VAELJS_DENY_ALL",
+        "VAELJS_ALLOW_FS",
+        "VAELJS_ALLOW_ENV",
+        "VAELJS_ALLOW_NET",
+        "VAELJS_ALLOW_RUN",
+        "VAELJS_ALLOW_FFI",
+        "VAELJS_ALLOW_NATIVE",
+        "VAELJS_ALLOW_SYS",
+        "VAELJS_DENY_FS",
+        "VAELJS_DENY_ENV",
+        "VAELJS_DENY_NET",
+        "VAELJS_DENY_RUN",
+        "VAELJS_DENY_FFI",
+        "VAELJS_DENY_NATIVE",
+        "VAELJS_DENY_SYS",
+        "VAELJS_PERMISSIONS",
+        "VAELJS_POLICY",
+    ] {
+        command.env_remove(name);
+    }
     command
 }
 
@@ -1811,7 +1833,7 @@ fn help_describes_the_exit_codes_the_cli_uses() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
-    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    assert!(text.lines().count() < 46, "{}", text.lines().count());
 }
 
 #[test]
@@ -1941,7 +1963,9 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}{allow_native_line}  --no-node-compat     disable built-in node:* compatibility modules
+{remote_options}{allow_native_line}  --only-explicit/--allow-<domain>/--deny-<domain>  permission flags (e.g. --allow-env=read@glob:APP_*)
+  --allow-all/--deny-all  grant/deny every permission domain
+  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
@@ -7686,7 +7710,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run_args(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    assert!(text.lines().count() < 46, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
@@ -8463,5 +8487,381 @@ fn no_peer_flag_is_a_runtime_and_install_option_and_rejected_elsewhere() {
         stderr(&add).contains("at least one package specifier"),
         "{}",
         stderr(&add)
+    );
+}
+
+const PERMISSION_PROBE_SCRIPT: &str = r#"
+import { get } from "vael:os/env";
+import { readFileSync, writeFileSync } from "node:fs";
+function attempt(label, fn) {
+  try { console.log(label + ":" + fn()); }
+  catch (e) { console.log(label + ":ERR:" + e.code); }
+}
+attempt("appx", () => get("APP_X"));
+attempt("private", () => get("APP_PRIVATE"));
+// Non-vacuous grant proof: exact `path:` queries report granted/denied
+// per tree (a `tree:` scope query is only "conditional" by design), so
+// the Windows fail-closed infile/writeout denials asserted by the Rust
+// tests cannot pass merely because a grant is missing.
+attempt("fs_in_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:in/a.txt" }).state);
+attempt("fs_out_write", () => Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:out/new.txt" }).state);
+attempt("fs_secret_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:secret/b.txt" }).state);
+attempt("fs_in_tree_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:in" }).state);
+attempt("fs_secret_tree_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:secret" }).state);
+attempt("infile", () => readFileSync("in/a.txt", "utf8").trim());
+attempt("secretfile", () => readFileSync("secret/b.txt", "utf8").trim());
+attempt("writeout", () => { writeFileSync("out/new.txt", "data"); return "ok"; });
+attempt("writesecret", () => { writeFileSync("secret/new.txt", "data"); return "ok"; });
+"#;
+
+fn permission_project() -> Project {
+    let project = Project::new();
+    project.write("in/a.txt", "hello\n");
+    project.write("secret/b.txt", "top\n");
+    fs::create_dir_all(project.path("out")).expect("create out dir");
+    project.write("main.js", PERMISSION_PROBE_SCRIPT);
+    project
+}
+
+fn run_in_project(project: &Project, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = vaeljs_command();
+    command.current_dir(project.dir.path());
+    command.args(args);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().expect("spawn vaeljs")
+}
+
+#[test]
+fn permission_flags_scope_env_and_fs_from_cwd() {
+    let project = permission_project();
+    let output = run_in_project(
+        &project,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--deny-env=read@key:APP_PRIVATE",
+            "--allow-fs=read,list@tree:./in",
+            "--allow-fs=write@tree:./out",
+            "main.js",
+        ],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "appx:xval"), "{out}");
+    assert!(
+        contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    // Non-vacuous grant proof on ALL platforms (including Windows):
+    // querySync reports the granted trees as granted and secret as
+    // denied, so the Windows fail-closed assertions below cannot pass
+    // merely because a grant is missing.
+    assert!(contains_line(&out, "fs_in_read:granted"), "{out}");
+    assert!(contains_line(&out, "fs_out_write:granted"), "{out}");
+    assert!(contains_line(&out, "fs_secret_read:denied"), "{out}");
+    assert!(contains_line(&out, "fs_in_tree_read:conditional"), "{out}");
+    assert!(contains_line(&out, "fs_secret_tree_read:denied"), "{out}");
+    // Windows checked filesystem operations fail closed even inside
+    // granted trees (Phase 6 handle-relative opens pending).
+    if cfg!(windows) {
+        assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
+        assert!(
+            contains_line(&out, "writeout:ERR:ERR_ACCESS_DENIED"),
+            "{out}"
+        );
+    } else {
+        assert!(contains_line(&out, "infile:hello"), "{out}");
+        assert!(contains_line(&out, "writeout:ok"), "{out}");
+    }
+    assert!(
+        contains_line(&out, "secretfile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(
+        contains_line(&out, "writesecret:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(!project.path("secret/new.txt").exists());
+}
+
+#[test]
+fn only_explicit_ignores_env_and_manifest_permissions() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    let output = run_in_project(
+        &project,
+        &["--only-explicit", "main.js"],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            ("VAELJS_ALLOW_ALL", "1"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn cli_deny_overrides_manifest_allow() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    let output = run_in_project(
+        &project,
+        &["--deny-env=read@key:APP_X", "main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    // Manifest grant still applies to the non-denied key.
+    assert!(contains_line(&out, "private:secretval"), "{out}");
+}
+
+#[test]
+fn manifest_permissions_apply_without_cli_flags() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\", \"write\"], \"target\": \"tree:./in\" }, { \"domain\": \"fs\", \"verbs\": [\"write\"], \"target\": \"tree:./out\" } ] } }\n",
+    );
+    let output = run_in_project(
+        &project,
+        &["main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "appx:xval"), "{out}");
+    // Non-vacuous grant proof on ALL platforms (including Windows):
+    // the manifest-granted trees query as granted, secret as denied,
+    // alongside the Windows fail-closed infile assertion below.
+    assert!(contains_line(&out, "fs_in_read:granted"), "{out}");
+    assert!(contains_line(&out, "fs_out_write:granted"), "{out}");
+    assert!(contains_line(&out, "fs_secret_read:denied"), "{out}");
+    assert!(contains_line(&out, "fs_in_tree_read:conditional"), "{out}");
+    assert!(contains_line(&out, "fs_secret_tree_read:denied"), "{out}");
+    // Windows checked mode fails closed even in the granted tree.
+    if cfg!(windows) {
+        assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
+    } else {
+        assert!(contains_line(&out, "infile:hello"), "{out}");
+    }
+    assert!(
+        contains_line(&out, "secretfile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn malformed_permission_flag_exits_2() {
+    let project = permission_project();
+    let output = run_in_project(&project, &["--allow-env=bogus", "main.js"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("invalid permission flag"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn permission_flags_rejected_on_add() {
+    let project = permission_project();
+    let output = run_in_project(&project, &["--allow-env=read", "add", "foo"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("does not accept runtime permission flags"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn permission_env_var_scopes_run() {
+    let project = permission_project();
+    let output = run_in_project(
+        &project,
+        &["main.js"],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            (
+                "VAELJS_PERMISSIONS",
+                "--allow-env=read@glob:APP_* --deny-env=read@key:APP_PRIVATE",
+            ),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "appx:xval"), "{out}");
+    assert!(
+        contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    // No fs grant was composed, so filesystem reads deny-by-default here.
+    assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
+}
+
+#[test]
+fn default_unrestricted_invocation_unaffected() {
+    let project = permission_project();
+    let output = run_in_project(
+        &project,
+        &["main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "appx:xval"), "{out}");
+    assert!(contains_line(&out, "private:secretval"), "{out}");
+    assert!(contains_line(&out, "secretfile:top"), "{out}");
+    assert!(contains_line(&out, "writesecret:ok"), "{out}");
+}
+
+#[test]
+fn explicit_allow_intersects_manifest_and_never_widens_it() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    // An explicit launcher allow must not be widened by the manifest fs
+    // grant: the intersection grants neither fs nor env here.
+    let output = run_in_project(
+        &project,
+        &["--allow-env=read@glob:APP_*", "main.js"],
+        &[("APP_X", "xval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn workspace_member_cannot_widen_root_permissions() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/wsroot\", \"workspaces\": [\"packages/*\"], \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    project.write(
+        "packages/a/vael.jsonc",
+        "{ \"name\": \"@scope/a\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    project.write("packages/a/in/a.txt", "hello\n");
+    project.write("packages/a/secret/b.txt", "top\n");
+    fs::create_dir_all(project.path("packages/a/out")).expect("create member out dir");
+    project.write("packages/a/main.js", PERMISSION_PROBE_SCRIPT);
+    let output = run_in_project(
+        &project,
+        &["packages/a/main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    // The root env grant survives the intersection...
+    assert!(contains_line(&out, "appx:xval"), "{out}");
+    // ...but the member fs grant cannot widen the root ceiling.
+    assert!(contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"), "{out}");
+}
+
+#[test]
+fn only_explicit_ignores_malformed_manifest_permissions() {
+    let project = permission_project();
+    project.write(
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"bogusverb\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    let output = run_in_project(
+        &project,
+        &["--only-explicit", "main.js"],
+        &[("APP_X", "xval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    // Without `--only-explicit` the same malformed block fails startup.
+    let output = run_in_project(&project, &["main.js"], &[("APP_X", "xval")]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[test]
+fn policy_scripts_fail_closed_at_startup() {
+    let project = permission_project();
+    for args in [
+        &["--policy=policy.js", "main.js"][..],
+        &["--policy", "main.js"][..],
+    ] {
+        let output = run_in_project(&project, args, &[]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("not yet supported"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    let output = run_in_project(&project, &["main.js"], &[("VAELJS_POLICY", "policy.js")]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not yet supported"),
+        "{}",
+        stderr(&output)
+    );
+    // `--only-explicit` ignores `VAELJS_POLICY` entirely.
+    let output = run_in_project(
+        &project,
+        &["--only-explicit", "--allow-env=read@glob:APP_*", "main.js"],
+        &[("VAELJS_POLICY", "policy.js"), ("APP_X", "xval")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        contains_line(&stdout(&output), "appx:xval"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_permission_env_fails_closed() {
+    use std::os::unix::ffi::OsStringExt;
+    let project = permission_project();
+    let mut command = vaeljs_command();
+    command.current_dir(project.dir.path());
+    command.env_remove("VAELJS_ALLOW_ALL");
+    command.env_remove("VAELJS_PERMISSIONS");
+    command.arg("main.js");
+    command.env(
+        std::ffi::OsString::from_vec(b"VAELJS_DENY_FS".to_vec()),
+        std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+    );
+    let output = command.output().expect("spawn vaeljs");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("VAELJS_DENY_FS"),
+        "{}",
+        stderr(&output)
     );
 }

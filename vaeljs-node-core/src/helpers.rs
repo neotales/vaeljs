@@ -1433,7 +1433,13 @@ pub fn mkstemp(prefix: &str, fd_table: &FdTable) -> Result<(u32, PathBuf), NodeC
             Ok(file) => {
                 // Registration failure (e.g. EMFILE) must not orphan the
                 // freshly created file on disk.
-                let fd = match fd_table.register_file(file, true, true, false) {
+                let fd = match fd_table.register_file_with_path(
+                    file,
+                    true,
+                    true,
+                    false,
+                    Some(path.clone()),
+                ) {
                     Ok(fd) => fd,
                     Err(err) => {
                         let _ = std::fs::remove_file(&path);
@@ -1454,6 +1460,51 @@ pub fn mkstemp(prefix: &str, fd_table: &FdTable) -> Result<(u32, PathBuf), NodeC
             "failed to allocate a unique temporary file",
         ),
     })
+}
+
+/// Checked-mode `mkdtemp`: creates the directory inside the pinned
+/// no-follow parent of `prefix` (`mkdirat` retry loop), so a swapped
+/// ancestor symlink cannot redirect creation outside the authorized
+/// tree.
+pub fn mkdtemp_checked(prefix: &str) -> Result<PathBuf, NodeCoreError> {
+    if prefix.is_empty() {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkdtemp prefix must not be empty",
+        });
+    }
+    if prefix.as_bytes().contains(&0) {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkdtemp prefix must not contain a NUL byte",
+        });
+    }
+    vaeljs_std::fs::mkdtemp_prefix_checked_nofollow(std::path::Path::new(prefix))
+        .map_err(NodeCoreError::Fs)
+}
+
+/// Checked-mode `mkstemp`: creates the file with
+/// `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW` inside the pinned
+/// no-follow parent of `prefix`, then registers it in `fd_table`.
+pub fn mkstemp_checked(prefix: &str, fd_table: &FdTable) -> Result<(u32, PathBuf), NodeCoreError> {
+    if prefix.is_empty() {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkstemp prefix must not be empty",
+        });
+    }
+    if prefix.as_bytes().contains(&0) {
+        return Err(NodeCoreError::InvalidPath {
+            reason: "mkstemp prefix must not contain a NUL byte",
+        });
+    }
+    let (file, path) =
+        vaeljs_std::fs::mkstemp_prefix_checked_nofollow(std::path::Path::new(prefix))
+            .map_err(NodeCoreError::Fs)?;
+    match fd_table.register_file_with_path(file, true, true, false, Some(path.clone())) {
+        Ok(fd) => Ok((fd, path)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            Err(NodeCoreError::Fs(err))
+        }
+    }
 }
 
 /// Generates a lowercase RFC 9562 version 4 UUID from the OS CSPRNG.
@@ -1500,6 +1551,7 @@ pub const fn fs_error_code_str(err: &FsError) -> &'static str {
         FsErrorCode::NotFound => "ENOENT",
         FsErrorCode::AlreadyExists => "EEXIST",
         FsErrorCode::PermissionDenied => "EACCES",
+        FsErrorCode::PolicyDenied => "ERR_ACCESS_DENIED",
         FsErrorCode::IsADirectory => "EISDIR",
         FsErrorCode::NotADirectory => "ENOTDIR",
         FsErrorCode::DirectoryNotEmpty => "ENOTEMPTY",

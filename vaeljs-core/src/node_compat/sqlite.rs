@@ -698,6 +698,19 @@ pub(super) fn op_node_sqlite_open(
     #[serde] options: Options,
     _dispatch: v8::Local<v8::Function>,
 ) -> Result<Database, NodeOpError> {
+    // File-backed opens fail closed in checked mode (`:memory:` allowed).
+    if path != ":memory:" {
+        let fast = state
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            .is_some_and(|perm| perm.is_unrestricted_fast_path());
+        if !fast {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:read",
+            ));
+        }
+    }
     let state = state.borrow::<SqliteState>();
     if state.opened.get() >= vaeljs_sqlite::MAX_OPEN_DBS {
         // Unclosed `DatabaseSync` objects may still be awaiting collection.
@@ -1009,12 +1022,25 @@ struct BackupOptions {
 #[op2(reentrant)]
 pub(super) fn op_node_sqlite_backup(
     scope: &mut v8::PinScope<'_, '_>,
+    state: &OpState,
     #[cppgc] database: &Database,
     #[string] path: &str,
     #[serde] options: BackupOptions,
     #[smi] progress_id: i32,
     dispatch: v8::Local<v8::Function>,
 ) -> Result<u32, NodeOpError> {
+    if path != ":memory:" {
+        let fast = state
+            .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+            .is_some_and(|perm| perm.is_unrestricted_fast_path());
+        if !fast {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:write",
+            ));
+        }
+    }
     // R2 (Sec L2): a mutable borrow, matching QuickJS and `op_node_sqlite`,
     // so a reentrant `backup()`/`setAuthorizer()` from inside a progress
     // callback is refused instead of aliasing the live backup.

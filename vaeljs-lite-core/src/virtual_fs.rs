@@ -831,6 +831,117 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
         .transpose()
         .map_err(|e| throw(&ctx, e))?
         .unwrap_or_default();
+    // Runtime permission gate (virtual namespace) before any VFS I/O.
+    {
+        use vaeljs_module_policy::permissions::FsVerb;
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            let checks: Vec<(FsVerb, &str)> = match op.as_str() {
+                "readFile" | "readTextFile" | "stat" | "lstat" | "isDir" | "isFile"
+                | "realpath" | "readlink" => vec![(FsVerb::Read, path.as_str())],
+                "directoryOpen" | "walkOpen" => vec![(FsVerb::List, path.as_str())],
+                "writeFile" | "writeTextFile" | "writeFileAtomic" | "mkdir" | "ensureDir"
+                | "ensureFile" | "mktemp" | "mkdtemp" => vec![(FsVerb::Write, path.as_str())],
+                "open" | "create" => {
+                    let mut v = Vec::new();
+                    if flag(&options, "read", true)? {
+                        v.push((FsVerb::Read, path.as_str()));
+                    }
+                    if flag(&options, "write", false)?
+                        || flag(&options, "append", false)?
+                        || flag(&options, "truncate", false)?
+                        || flag(&options, "create", false)?
+                    {
+                        v.push((FsVerb::Write, path.as_str()));
+                    }
+                    v
+                }
+                "chmod" | "chown" | "utimes" => vec![(FsVerb::Metadata, path.as_str())],
+                "truncate" => vec![
+                    (FsVerb::Write, path.as_str()),
+                    (FsVerb::Metadata, path.as_str()),
+                ],
+                "rm" | "emptyDir" => vec![(FsVerb::Remove, path.as_str())],
+                "rename" | "move" => vec![
+                    (FsVerb::Read, path.as_str()),
+                    (FsVerb::Remove, path.as_str()),
+                    (FsVerb::Write, to.as_str()),
+                    (FsVerb::Remove, to.as_str()),
+                ],
+                "copyFile" => {
+                    let mut v = vec![(FsVerb::Read, path.as_str()), (FsVerb::Write, to.as_str())];
+                    if flag(&options, "overwrite", false)? {
+                        v.push((FsVerb::Remove, to.as_str()));
+                    }
+                    v
+                }
+                "cp" => vec![(FsVerb::Read, path.as_str()), (FsVerb::Write, to.as_str())],
+                "link" | "ensureLink" => vec![
+                    (FsVerb::Read, path.as_str()),
+                    (FsVerb::Link, path.as_str()),
+                    (FsVerb::Link, to.as_str()),
+                ],
+                "symlink" | "ensureSymlink" => vec![(FsVerb::Link, to.as_str())],
+                "cwd" | "uid" | "gid" | "umask" | "directoryRead" | "directoryClose"
+                | "walkRead" | "walkSkip" | "walkClose" => Vec::new(),
+                _ => return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED"))),
+            };
+            for (verb, target) in checks {
+                if crate::perm_state::check_fs_virtual_snapshot(&snap, verb, target, "vael:fs", &op)
+                    .is_err()
+                {
+                    return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED")));
+                }
+            }
+            // Recursive descendant authorization before any mutation:
+            // every descendant of a `cp` source, `rm -r`, `emptyDir`,
+            // `rename`, or `move` target must pass its verb, and `cp` /
+            // `rename` / `move` counterparts must pass Write, mirroring
+            // the host-filesystem prewalk.
+            let recursive = (op == "rm" && flag(&options, "recursive", false)?)
+                || op == "emptyDir"
+                || op == "cp"
+                || op == "rename"
+                || op == "move";
+            if recursive && fs.dirs.contains(&path) {
+                let prefix = format!("{}/", path.trim_end_matches('/'));
+                let mut descendants: Vec<String> = fs
+                    .files
+                    .keys()
+                    .chain(fs.dirs.iter())
+                    .filter(|key| key.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                descendants.sort();
+                for descendant in &descendants {
+                    let rel = descendant.strip_prefix(&prefix).unwrap_or(descendant);
+                    let checks_for_descendant: &[(FsVerb, String)] = if op == "cp" {
+                        &[
+                            (FsVerb::Read, descendant.clone()),
+                            (FsVerb::Write, format!("{}/{rel}", to.trim_end_matches('/'))),
+                        ]
+                    } else if op == "rename" || op == "move" {
+                        &[
+                            (FsVerb::Read, descendant.clone()),
+                            (FsVerb::Remove, descendant.clone()),
+                            (FsVerb::Write, format!("{}/{rel}", to.trim_end_matches('/'))),
+                        ]
+                    } else {
+                        &[(FsVerb::Remove, descendant.clone())]
+                    };
+                    for (verb, target) in checks_for_descendant {
+                        if crate::perm_state::check_fs_virtual_snapshot(
+                            &snap, *verb, target, "vael:fs", &op,
+                        )
+                        .is_err()
+                        {
+                            return Err(throw(&ctx, error("VAEL_PERMISSION_DENIED")));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let now = request.get::<_, Option<f64>>("now")?.unwrap_or(0.0);
     // These local operations hold the VFS borrow throughout; checking
     // capacity here reserves their transient slots until dispatch returns.

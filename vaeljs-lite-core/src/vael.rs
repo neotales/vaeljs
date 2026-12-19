@@ -262,6 +262,17 @@ pub(super) struct VaelState {
     /// Whether this runtime is a `node:worker_threads` worker.
     #[allow(dead_code)]
     pub(super) is_worker: bool,
+    /// Tree-shared runtime permission engine (`Vael.permissions` facade and
+    /// the Rust `env`/`fs` gates). The identical `Arc` is propagated to
+    /// worker children.
+    #[allow(dead_code)]
+    pub(super) permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    /// Startup cwd anchored at runtime creation for relative fs selectors.
+    #[allow(dead_code)]
+    pub(super) permission_cwd: std::path::PathBuf,
+    /// Cached sealed-`allow_all` fast-path flag taken at runtime creation.
+    #[allow(dead_code)]
+    pub(super) permission_fast_path: bool,
     /// The frozen public `vael:error` object, when selected.
     #[cfg(feature = "vael-error")]
     pub(super) error: RefCell<Option<Persistent<Object<'static>>>>,
@@ -661,7 +672,13 @@ pub(super) fn install<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     worker_env: Option<&std::collections::HashMap<String, String>>,
     shared_env_store: Option<&Rc<RefCell<SharedEnvStore>>>,
+    permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 ) -> Result<()> {
+    // Guest runtimes start locked: listener registration from guest code
+    // is refused with VAEL_PERMISSIONS_LOCKED.
+    permissions.lock();
+    let permission_fast_path = permissions.is_unrestricted_fast_path();
+    let permission_cwd = crate::perm_state::startup_cwd_canonical();
     let is_worker = worker_env.is_some();
     #[cfg(feature = "virtual-fs")]
     let in_virtual_fs = virtual_fs.is_some();
@@ -1371,6 +1388,13 @@ pub(super) fn install<'js>(
     #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
     let db_state = crate::db::DbState::new(ctx)?;
 
+    #[cfg(feature = "vael-fs")]
+    let fs_state = {
+        let state = std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some()));
+        state.set_permissions(std::sync::Arc::clone(&permissions), permission_cwd.clone());
+        state
+    };
+
     ctx.store_userdata(VaelState {
         #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
         stdio,
@@ -1532,6 +1556,9 @@ pub(super) fn install<'js>(
         ))]
         env_store,
         is_worker,
+        permissions,
+        permission_cwd,
+        permission_fast_path,
         #[cfg(feature = "vael-error")]
         error: RefCell::new(None),
         #[cfg(feature = "vael-crypto")]
@@ -1586,7 +1613,7 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-fs")]
         fs: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
-        fs_state: std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some())),
+        fs_state,
         #[cfg(any(
             feature = "vael-fs",
             feature = "virtual-fs",
@@ -1763,6 +1790,7 @@ pub(super) fn install<'js>(
         "getBuiltInModulesList",
         Function::new(ctx.clone(), get_builtin_list)?,
     )?;
+    vael.prop("permissions", crate::permissions_api::install(ctx)?.clone())?;
     freeze(ctx, &vael)?;
     ctx.globals().prop("Vael", vael)?;
     Ok(())
@@ -2317,6 +2345,7 @@ impl SharedEnvStore {
     /// worker `process.env` admission bounds. Host environments can legitimately
     /// exceed the JS-visible limits, and startup must not silently truncate
     /// them (especially in builds without `vael-env`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn insert_host(&mut self, key: &str, value: &str) {
         #[cfg(feature = "vael-env")]
         {
@@ -2692,6 +2721,23 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     };
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Ok(Value::new_undefined(ctx));
+    }
+    // Permission gate: `vael:ansi`/`vael:fmt` env lookups go through
+    // `env:read` in checked mode; denial reads as absent (fail closed).
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path
+            && crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                &name,
+                "vael:ansi",
+                "getEnv",
+            )
+            .is_err()
+        {
+            return Ok(Value::new_undefined(ctx));
+        }
     }
     let (found, in_virtual_fs) = ctx
         .userdata::<VaelState>()

@@ -226,6 +226,75 @@ impl FileResourceTable {
         reservation.armed = false;
         Ok(reservation.id)
     }
+    /// Checked-mode [`Self::open`]: validates identically, but the file
+    /// comes from the handle-relative no-follow opener (see
+    /// [`super::checked::open_checked_nofollow`]) so no symlink at any
+    /// component can redirect the open after the caller's path check.
+    /// Truncation still happens only after the opened handle passes the
+    /// regular-file gate.
+    pub fn open_checked_nofollow(
+        &self,
+        path: impl AsRef<Path>,
+        options: OpenHandleOptions,
+    ) -> Result<FileHandleId, FsError> {
+        let path = path.as_ref();
+        ops::validate_path(path)?;
+        validate_mode(options.mode)?;
+        if (!options.read && !options.write && !options.append)
+            || (options.truncate && !options.write)
+            || ((options.create || options.create_new) && !options.write && !options.append)
+            || (options.write && options.append && options.truncate)
+            || (options.create_new && options.append)
+        {
+            return Err(invalid("contradictory file open flags"));
+        }
+        let mut reservation = self.reserve()?;
+        let checked = super::checked::CheckedOpenOptions {
+            read: options.read,
+            write: options.write,
+            append: options.append,
+            create: options.create,
+            create_new: options.create_new,
+            nonblock: cfg!(unix),
+            mode: options.mode,
+            ..super::checked::CheckedOpenOptions::default()
+        };
+        let _gate = if options.create || options.create_new {
+            Some(super::creation_gate())
+        } else {
+            None
+        };
+        let file = super::checked::open_checked_nofollow(path, &checked)?;
+        drop(_gate);
+        #[cfg(unix)]
+        ops::require_regular_then_prepare(&file, options.truncate)?;
+        #[cfg(not(unix))]
+        {
+            if options.truncate && !file.metadata().map_err(map_io_error)?.is_dir() {
+                file.set_len(0).map_err(map_io_error)?;
+            }
+            if file.metadata().map_err(map_io_error)?.is_dir() {
+                return Err(map_io_error(std::io::ErrorKind::IsADirectory.into()));
+            }
+        }
+        {
+            let mut state = self.inner.state();
+            let shutdown = state.shutdown;
+            let slot = &mut state.slots[reservation.id.slot];
+            if shutdown || slot.closing {
+                return Err(FsError::BadResource);
+            }
+            slot.resource = Some(Resource {
+                file,
+                read: options.read,
+                write: options.write || options.append,
+                locked: false,
+            });
+            slot.busy = false;
+        }
+        reservation.armed = false;
+        Ok(reservation.id)
+    }
     /// Creates/truncates writable file, matching createSync.
     pub fn create(&self, path: impl AsRef<Path>) -> Result<FileHandleId, FsError> {
         self.open(

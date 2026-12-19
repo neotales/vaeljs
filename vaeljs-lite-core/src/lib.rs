@@ -192,6 +192,8 @@ mod npm_loader;
 mod nss_limit;
 #[cfg(feature = "vael-os")]
 mod os;
+mod perm_state;
+mod permissions_api;
 #[cfg(any(
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -264,6 +266,13 @@ pub mod worker_threads;
 pub mod host {
     pub use vaeljs_module_policy::host::*;
 }
+/// Engine-neutral runtime permission policy re-exported from
+/// `vaeljs-module-policy`. The same module (with nominal type identity) is
+/// available from `vaeljs-core` as well.
+pub use vaeljs_module_policy::permissions;
+pub use vaeljs_module_policy::permissions::{
+    PermissionEngine, PermissionEngineBuilder, PermissionPolicy, PermissionRule,
+};
 
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;

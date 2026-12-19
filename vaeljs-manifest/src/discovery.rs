@@ -52,6 +52,21 @@ pub fn discover_manifest(
     start: impl AsRef<Path>,
     stop_dir: Option<&Path>,
 ) -> Result<Option<DiscoveredManifest>, Error> {
+    discover_manifest_with_options(start, stop_dir, false)
+}
+
+/// Searches upward from `start` for a project manifest, optionally
+/// skipping `permissions` validation in candidate manifests (see
+/// [`Manifest::parse_with_options`]).
+///
+/// # Errors
+///
+/// Returns the same errors as [`discover_manifest`].
+pub fn discover_manifest_with_options(
+    start: impl AsRef<Path>,
+    stop_dir: Option<&Path>,
+    skip_permissions: bool,
+) -> Result<Option<DiscoveredManifest>, Error> {
     let start_dir = canonical_directory(start.as_ref())?;
     let canonical_stop = stop_dir.map(canonical_directory).transpose()?;
 
@@ -76,7 +91,7 @@ pub fn discover_manifest(
         }
 
         if let Some(candidate) = manifest_in_dir(&dir)? {
-            let manifest = Manifest::from_path(&candidate)?;
+            let manifest = Manifest::from_path_with_options(&candidate, skip_permissions)?;
             let path = std::fs::canonicalize(&candidate).map_err(|source| Error::Io { source })?;
             let manifest_dir = path.parent().map(Path::to_path_buf).unwrap_or(dir);
             return Ok(Some(DiscoveredManifest {

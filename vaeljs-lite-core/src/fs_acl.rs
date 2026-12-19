@@ -60,6 +60,43 @@ fn ok_unit<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     ok_result(ctx, Value::new_undefined(ctx.clone()))
 }
 
+fn err_permission<'js>(ctx: &Ctx<'js>, verb: &str) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    define_prop(&obj, "ok", false)?;
+    define_prop(&obj, "code", "VAEL_PERMISSION_DENIED")?;
+    define_prop(&obj, "message", format!("Permission denied: {verb}"))?;
+    Ok(obj)
+}
+
+/// Checked-mode ACL path gate: resolves/anchors the path in Rust and
+/// policy-checks it (`Read` for getters, `Metadata` for setters).
+/// Returns `Ok(Ok(resolved))`, `Ok(Err(verb))` on denial, or propagates
+/// a QuickJS error.
+fn acl_checked_path<'js>(
+    ctx: &Ctx<'js>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    follow_symlinks: bool,
+    operation: &str,
+) -> Result<std::result::Result<String, &'static str>> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(Ok(path.to_owned()));
+    }
+    match crate::perm_state::check_fs_host_snapshot_checked(
+        &snap,
+        verb,
+        path,
+        !follow_symlinks,
+        "vael:fs/acl",
+        operation,
+    ) {
+        Ok(resolved) => Ok(Ok(resolved.to_string_lossy().into_owned())),
+        Err(denied) => Ok(Err(denied.verb.name())),
+    }
+}
+
 fn err_result<'js>(ctx: &Ctx<'js>, err: &AclError) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     set_null_proto(ctx, &obj)?;
@@ -471,6 +508,16 @@ fn host_get_mode_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obje
     };
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(1))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        follow_symlinks,
+        "getMode",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::get_mode(path, follow_symlinks) {
         Ok(info) => {
             let js_info = mode_info_to_js(&ctx, info)?;
@@ -494,6 +541,16 @@ fn host_set_mode_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obje
     let mode = read_u32_exact(&ctx, &args.0[1], "mode")?;
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(2))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        follow_symlinks,
+        "setMode",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::set_mode(path, mode, follow_symlinks) {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_result(&ctx, &err),
@@ -513,6 +570,16 @@ fn host_get_acl_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     };
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(1))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        follow_symlinks,
+        "getAcl",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::get_acl(path, follow_symlinks) {
         Ok(info) => {
             let js_info = acl_info_to_js(&ctx, info)?;
@@ -568,6 +635,17 @@ fn host_set_acl_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
         Err(err) => return err_result(&ctx, &err),
     };
 
+    let follow = opts.follow_symlinks;
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        follow,
+        "setAcl",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::set_acl(path, &entries, opts) {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_result(&ctx, &err),
@@ -587,6 +665,16 @@ fn host_list_xattrs_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<O
     };
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(1))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        follow_symlinks,
+        "listXattrs",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::list_xattrs(path, follow_symlinks) {
         Ok(names) => {
             let out = Array::new(ctx.clone())?;
@@ -622,6 +710,16 @@ fn host_get_xattr_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     };
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(2))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        follow_symlinks,
+        "getXattr",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::get_xattr(path, &name, follow_symlinks) {
         Ok(Some(bytes)) => {
             let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
@@ -700,6 +798,16 @@ fn host_set_xattr_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         );
     };
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        follow_symlinks,
+        "setXattr",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::set_xattr(path, &name, &bytes, follow_symlinks) {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_result(&ctx, &err),
@@ -723,6 +831,16 @@ fn host_remove_xattr_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
     };
     let follow_symlinks = parse_follow_symlinks_options(&ctx, args.0.get(2))?;
 
+    let path = match acl_checked_path(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        follow_symlinks,
+        "removeXattr",
+    )? {
+        Ok(p) => p,
+        Err(verb) => return err_permission(&ctx, verb),
+    };
     match acl::remove_xattr(path, &name, follow_symlinks) {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_result(&ctx, &err),

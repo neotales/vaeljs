@@ -59,12 +59,32 @@ fn write(dir: &tempfile::TempDir, name: &str, source: &str) {
 }
 
 fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
-        .env_remove("VAELJS_ALLOW_REMOTE")
-        .env_remove("VAELJS_NODE_GLOBALS")
-        .args(args)
-        .output()
-        .expect("run vaeljs-lite")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+    command.env_remove("VAELJS_ALLOW_REMOTE");
+    command.env_remove("VAELJS_NODE_GLOBALS");
+    for name in [
+        "VAELJS_ALLOW_ALL",
+        "VAELJS_DENY_ALL",
+        "VAELJS_ALLOW_FS",
+        "VAELJS_ALLOW_ENV",
+        "VAELJS_ALLOW_NET",
+        "VAELJS_ALLOW_RUN",
+        "VAELJS_ALLOW_FFI",
+        "VAELJS_ALLOW_NATIVE",
+        "VAELJS_ALLOW_SYS",
+        "VAELJS_DENY_FS",
+        "VAELJS_DENY_ENV",
+        "VAELJS_DENY_NET",
+        "VAELJS_DENY_RUN",
+        "VAELJS_DENY_FFI",
+        "VAELJS_DENY_NATIVE",
+        "VAELJS_DENY_SYS",
+        "VAELJS_PERMISSIONS",
+        "VAELJS_POLICY",
+    ] {
+        command.env_remove(name);
+    }
+    command.args(args).output().expect("run vaeljs-lite")
 }
 
 fn stdout(output: &std::process::Output) -> String {
@@ -2560,7 +2580,7 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     let help = run(&[std::ffi::OsStr::new("--help")]);
     assert!(help.status.success());
     let text = stdout(&help);
-    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    assert!(text.lines().count() < 46, "{}", text.lines().count());
     for expected in [
         "-e, --eval <code>",
         "KEY=VALUE",
@@ -3880,5 +3900,399 @@ fn no_peer_flag_is_a_runtime_and_install_option_and_rejected_elsewhere() {
         stderr(&add).contains("at least one package specifier"),
         "{}",
         stderr(&add)
+    );
+}
+
+const PERMISSION_PROBE_SCRIPT: &str = r#"
+import { get } from "vael:os/env";
+import { readFileSync, writeFileSync } from "node:fs";
+function attempt(label, fn) {
+  try { console.log(label + ":" + fn()); }
+  catch (e) { console.log(label + ":ERR:" + e.code); }
+}
+attempt("appx", () => get("APP_X"));
+attempt("private", () => get("APP_PRIVATE"));
+// Non-vacuous grant proof: exact `path:` queries report granted/denied
+// per tree (a `tree:` scope query is only "conditional" by design), so
+// the Windows fail-closed infile/writeout denials asserted by the Rust
+// tests cannot pass merely because a grant is missing.
+attempt("fs_in_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:in/a.txt" }).state);
+attempt("fs_out_write", () => Vael.permissions.querySync({ domain: "fs", verb: "write", target: "path:out/new.txt" }).state);
+attempt("fs_secret_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "path:secret/b.txt" }).state);
+attempt("fs_in_tree_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:in" }).state);
+attempt("fs_secret_tree_read", () => Vael.permissions.querySync({ domain: "fs", verb: "read", target: "tree:secret" }).state);
+attempt("infile", () => readFileSync("in/a.txt", "utf8").trim());
+attempt("secretfile", () => readFileSync("secret/b.txt", "utf8").trim());
+attempt("writeout", () => { writeFileSync("out/new.txt", "data"); return "ok"; });
+attempt("writesecret", () => { writeFileSync("secret/new.txt", "data"); return "ok"; });
+"#;
+
+fn perm_run_in(
+    dir: &tempfile::TempDir,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+    command.env_remove("VAELJS_ALLOW_REMOTE");
+    command.env_remove("VAELJS_NODE_GLOBALS");
+    for name in [
+        "VAELJS_ALLOW_ALL",
+        "VAELJS_DENY_ALL",
+        "VAELJS_PERMISSIONS",
+        "VAELJS_POLICY",
+    ] {
+        command.env_remove(name);
+    }
+    command.current_dir(dir.path());
+    command.args(args);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command.output().expect("run vaeljs-lite")
+}
+
+fn perm_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(&dir, "in/a.txt", "hello\n");
+    write(&dir, "secret/b.txt", "top\n");
+    fs::create_dir_all(dir.path().join("out")).expect("create out dir");
+    write(&dir, "main.js", PERMISSION_PROBE_SCRIPT);
+    dir
+}
+
+fn perm_contains_line(out: &str, expected: &str) -> bool {
+    out.lines().any(|line| line == expected)
+}
+
+#[test]
+fn permission_flags_scope_env_and_fs_from_cwd() {
+    let dir = perm_project();
+    let output = perm_run_in(
+        &dir,
+        &[
+            "--allow-env=read@glob:APP_*",
+            "--deny-env=read@key:APP_PRIVATE",
+            "--allow-fs=read,list@tree:./in",
+            "--allow-fs=write@tree:./out",
+            "main.js",
+        ],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(perm_contains_line(&out, "appx:xval"), "{out}");
+    assert!(
+        perm_contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    // Non-vacuous grant proof on ALL platforms (including Windows):
+    // querySync reports the granted trees as granted and secret as
+    // denied, so the Windows fail-closed assertions below cannot pass
+    // merely because a grant is missing.
+    assert!(perm_contains_line(&out, "fs_in_read:granted"), "{out}");
+    assert!(perm_contains_line(&out, "fs_out_write:granted"), "{out}");
+    assert!(perm_contains_line(&out, "fs_secret_read:denied"), "{out}");
+    assert!(
+        perm_contains_line(&out, "fs_in_tree_read:conditional"),
+        "{out}"
+    );
+    assert!(
+        perm_contains_line(&out, "fs_secret_tree_read:denied"),
+        "{out}"
+    );
+    // Windows checked filesystem operations fail closed even inside
+    // granted trees (Phase 6 handle-relative opens pending).
+    if cfg!(windows) {
+        assert!(
+            perm_contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"),
+            "{out}"
+        );
+        assert!(
+            perm_contains_line(&out, "writeout:ERR:ERR_ACCESS_DENIED"),
+            "{out}"
+        );
+    } else {
+        assert!(perm_contains_line(&out, "infile:hello"), "{out}");
+        assert!(perm_contains_line(&out, "writeout:ok"), "{out}");
+    }
+    assert!(
+        perm_contains_line(&out, "secretfile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(
+        perm_contains_line(&out, "writesecret:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(!dir.path().join("secret/new.txt").exists());
+}
+
+#[test]
+fn only_explicit_ignores_env_and_manifest_permissions() {
+    let dir = perm_project();
+    write(
+        &dir,
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    let output = perm_run_in(
+        &dir,
+        &["--only-explicit", "main.js"],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            ("VAELJS_ALLOW_ALL", "1"),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        perm_contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn cli_deny_overrides_manifest_allow() {
+    let dir = perm_project();
+    write(
+        &dir,
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    let output = perm_run_in(
+        &dir,
+        &["--deny-env=read@key:APP_X", "main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        perm_contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn malformed_permission_flag_exits_2() {
+    let dir = perm_project();
+    let output = perm_run_in(&dir, &["--allow-env=bogus", "main.js"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("invalid permission flag"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn permission_flags_rejected_on_add() {
+    let dir = perm_project();
+    let output = perm_run_in(&dir, &["--allow-env=read", "add", "foo"], &[]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("does not accept runtime permission flags"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn permission_env_var_scopes_run() {
+    let dir = perm_project();
+    let output = perm_run_in(
+        &dir,
+        &["main.js"],
+        &[
+            ("APP_X", "xval"),
+            ("APP_PRIVATE", "secretval"),
+            (
+                "VAELJS_PERMISSIONS",
+                "--allow-env=read@glob:APP_* --deny-env=read@key:APP_PRIVATE",
+            ),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(perm_contains_line(&out, "appx:xval"), "{out}");
+    assert!(
+        perm_contains_line(&out, "private:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    assert!(
+        perm_contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn default_unrestricted_invocation_unaffected() {
+    let dir = perm_project();
+    let output = perm_run_in(
+        &dir,
+        &["main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(perm_contains_line(&out, "appx:xval"), "{out}");
+    assert!(perm_contains_line(&out, "private:secretval"), "{out}");
+    assert!(perm_contains_line(&out, "secretfile:top"), "{out}");
+    assert!(perm_contains_line(&out, "writesecret:ok"), "{out}");
+}
+
+#[test]
+fn explicit_allow_intersects_manifest_and_never_widens_it() {
+    let dir = perm_project();
+    write(
+        &dir,
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    let output = perm_run_in(
+        &dir,
+        &["--allow-env=read@glob:APP_*", "main.js"],
+        &[("APP_X", "xval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        perm_contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+    assert!(
+        perm_contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn workspace_member_cannot_widen_root_permissions() {
+    let dir = perm_project();
+    write(
+        &dir,
+        "vael.jsonc",
+        "{ \"name\": \"@scope/wsroot\", \"workspaces\": [\"packages/*\"], \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" } ] } }\n",
+    );
+    write(
+        &dir,
+        "packages/a/vael.jsonc",
+        "{ \"name\": \"@scope/a\", \"permissions\": { \"allow\": [ { \"domain\": \"env\", \"verbs\": [\"read\"], \"target\": \"glob:APP_*\" }, { \"domain\": \"fs\", \"verbs\": [\"read\", \"list\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    write(&dir, "packages/a/in/a.txt", "hello\n");
+    write(&dir, "packages/a/secret/b.txt", "top\n");
+    fs::create_dir_all(dir.path().join("packages/a/out")).expect("create member out dir");
+    write(&dir, "packages/a/main.js", PERMISSION_PROBE_SCRIPT);
+    let output = perm_run_in(
+        &dir,
+        &["packages/a/main.js"],
+        &[("APP_X", "xval"), ("APP_PRIVATE", "secretval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(perm_contains_line(&out, "appx:xval"), "{out}");
+    assert!(
+        perm_contains_line(&out, "infile:ERR:ERR_ACCESS_DENIED"),
+        "{out}"
+    );
+}
+
+#[test]
+fn only_explicit_ignores_malformed_manifest_permissions() {
+    let dir = perm_project();
+    write(
+        &dir,
+        "vael.jsonc",
+        "{ \"name\": \"@scope/permtest\", \"permissions\": { \"allow\": [ { \"domain\": \"fs\", \"verbs\": [\"bogusverb\"], \"target\": \"tree:./in\" } ] } }\n",
+    );
+    let output = perm_run_in(&dir, &["--only-explicit", "main.js"], &[("APP_X", "xval")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(
+        perm_contains_line(&out, "appx:ERR:VAEL_PERMISSION_DENIED"),
+        "{out}"
+    );
+    let output = perm_run_in(&dir, &["main.js"], &[("APP_X", "xval")]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[test]
+fn policy_scripts_fail_closed_at_startup() {
+    let dir = perm_project();
+    for args in [
+        &["--policy=policy.js", "main.js"][..],
+        &["--policy", "main.js"][..],
+    ] {
+        let output = perm_run_in(&dir, args, &[]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("not yet supported"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    let output = perm_run_in(&dir, &["main.js"], &[("VAELJS_POLICY", "policy.js")]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not yet supported"),
+        "{}",
+        stderr(&output)
+    );
+    let output = perm_run_in(
+        &dir,
+        &["--only-explicit", "--allow-env=read@glob:APP_*", "main.js"],
+        &[("VAELJS_POLICY", "policy.js"), ("APP_X", "xval")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        perm_contains_line(&stdout(&output), "appx:xval"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn positive_native_env_rules_fail_closed() {
+    let dir = perm_project();
+    for envs in [
+        &[("VAELJS_ALLOW_NATIVE", "1")][..],
+        &[("VAELJS_PERMISSIONS", "--allow-native=load")][..],
+    ] {
+        let output = perm_run_in(&dir, &["main.js"], envs);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("ERR_NATIVE_UNSUPPORTED_ENGINE"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    // `--only-explicit` ignores the environment entirely.
+    let output = perm_run_in(
+        &dir,
+        &["--only-explicit", "main.js"],
+        &[("VAELJS_ALLOW_NATIVE", "1")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_permission_env_fails_closed() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = perm_project();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+    command.env_remove("VAELJS_ALLOW_REMOTE");
+    command.env_remove("VAELJS_NODE_GLOBALS");
+    command.current_dir(dir.path());
+    command.arg("main.js");
+    command.env(
+        std::ffi::OsString::from_vec(b"VAELJS_DENY_FS".to_vec()),
+        std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+    );
+    let output = command.output().expect("run vaeljs-lite");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("VAELJS_DENY_FS"),
+        "{}",
+        stderr(&output)
     );
 }

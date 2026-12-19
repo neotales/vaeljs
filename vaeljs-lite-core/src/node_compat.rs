@@ -60,17 +60,21 @@ use vaeljs_node_core::crypto::scrypt::{
 };
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, FsNativeWatch,
-    FsStatFs, ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chown,
-    copy_file, cp, exists, lchmod, lchown, link, lstat, lutimes, mkdir_with_mode,
-    open_flag_constants, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink,
-    realpath, remove, rename, stat, statfs, symlink, truncate, utimes,
-    write_file_with_creation_mode,
+    FsStatFs, ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod,
+    chmod_checked_nofollow, chown, chown_checked_nofollow, copy_file, copy_file_checked_nofollow,
+    cp, exists, lchmod, lchown, link, link_checked_nofollow, lstat, lutimes,
+    mkdir_checked_nofollow, mkdir_with_mode, open_flag_constants, parse_open_flags, read_dir,
+    read_dir_checked_nofollow, read_dir_recursive, read_dir_recursive_checked_nofollow, read_file,
+    read_file_checked_nofollow, readlink, realpath, remove, remove_checked_nofollow, rename,
+    rename_checked_nofollow, stat, stat_checked_nofollow, statfs, symlink,
+    symlink_checked_nofollow, truncate, truncate_checked_nofollow, unlink_checked_nofollow, utimes,
+    utimes_checked_nofollow, write_file_checked_nofollow, write_file_with_creation_mode,
 };
 #[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
 use vaeljs_node_core::helpers::{
-    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkstemp, node_error_code_str,
-    random_uuid, timing_safe_equal,
+    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkdtemp_checked, mkstemp,
+    mkstemp_checked, node_error_code_str, random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpu_infos as os_cpu_infos, cpus_count, dev_null,
@@ -1667,6 +1671,13 @@ pub(super) struct NodeCompatState {
     /// Worker-owned `process.env` fallback snapshot when `worker_env` is seeded
     /// explicitly without `VaelState`; kept for `install_process_env`.
     pub(super) process_env: RefCell<Option<HashMap<String, String>>>,
+    /// Tree-shared runtime permission engine, mirrored from `VaelState` at
+    /// install time so env/fs gates work even without `VaelState`.
+    pub(super) permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    /// Startup cwd anchored at runtime creation.
+    pub(super) permission_cwd: std::path::PathBuf,
+    /// Cached sealed-`allow_all` fast-path flag.
+    pub(super) permission_fast_path: bool,
     /// True when this runtime runs inside a `node:worker_threads` worker.
     pub(super) is_worker: bool,
     /// Shared `util.setTraceSigInt` subscription state (R4): the same
@@ -2663,10 +2674,610 @@ fn host_process_chdir(ctx: Ctx<'_>, dir: String) -> Result<()> {
             "process.chdir() is not supported in workers",
         ));
     }
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        crate::perm_state::check_sys_snapshot(
+            &snap,
+            vaeljs_module_policy::permissions::SysVerb::Control,
+            "cwd",
+            "chdir",
+            "node:process",
+            "process.chdir",
+        )
+        .map_err(|denied| {
+            throw_with_code(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                &format!("Permission denied: {}", denied.verb.name()),
+            )
+        })?;
+    }
     chdir(dir).map_err(|e| throw_core_error(&ctx, e))
 }
 
+/// Runtime permission gate for `node:process` env access (Node spelling
+/// `ERR_ACCESS_DENIED`).
+fn check_node_env(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::EnvVerb,
+    key: &str,
+) -> Result<()> {
+    let Some(snap) = crate::perm_state::snapshot_from_node_state(ctx) else {
+        return Err(throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!(
+                "Permission denied: {}",
+                vaeljs_module_policy::permissions::Verb::Env(verb).name()
+            ),
+        ));
+    };
+    if snap.fast_path {
+        return Ok(());
+    }
+    crate::perm_state::check_env_snapshot(&snap, verb, key, "node:process", "process.env").map_err(
+        |denied| {
+            throw_with_code(
+                ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                &format!("Permission denied: {}", denied.verb.name()),
+            )
+        },
+    )
+}
+
+/// Rust permission gate consulted by the trusted `node:fs` facade before
+/// it delegates to any host filesystem op. Throws `ERR_ACCESS_DENIED`
+/// before any I/O when the engine denies the verb. Host paths go through
+/// the anchored checked resolver in Rust.
+fn host_fs_permission_gate(
+    ctx: Ctx<'_>,
+    path: String,
+    verb: String,
+    namespace: String,
+    follow_leaf_allowed: bool,
+) -> Result<bool> {
+    let Some(snap) = crate::perm_state::snapshot_from_node_state(&ctx) else {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    if snap.fast_path {
+        return Ok(true);
+    }
+    let verb = match verb.as_str() {
+        "read" => vaeljs_module_policy::permissions::FsVerb::Read,
+        "list" => vaeljs_module_policy::permissions::FsVerb::List,
+        "write" => vaeljs_module_policy::permissions::FsVerb::Write,
+        "remove" => vaeljs_module_policy::permissions::FsVerb::Remove,
+        "metadata" => vaeljs_module_policy::permissions::FsVerb::Metadata,
+        "link" => vaeljs_module_policy::permissions::FsVerb::Link,
+        "watch" => vaeljs_module_policy::permissions::FsVerb::Watch,
+        _ => {
+            return Err(throw_with_code(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:unknown",
+            ));
+        }
+    };
+    let in_virtual_fs = ctx
+        .userdata::<crate::vael::VaelState>()
+        .is_some_and(|s| s.in_virtual_fs);
+    let result = if namespace == "npm" {
+        crate::perm_state::check_fs_npm_snapshot(&snap, verb, &path, "node:fs", "fsPermissionGate")
+    } else if namespace == "virtual" || in_virtual_fs {
+        crate::perm_state::check_fs_virtual_snapshot(
+            &snap,
+            verb,
+            &path,
+            "node:fs",
+            "fsPermissionGate",
+        )
+    } else {
+        crate::perm_state::check_fs_host_snapshot_checked(
+            &snap,
+            verb,
+            &path,
+            follow_leaf_allowed,
+            "node:fs",
+            "fsPermissionGate",
+        )
+        .map(|_| ())
+    };
+    result.map(|()| true).map_err(|denied| {
+        throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!("Permission denied: {}", denied.verb.name()),
+        )
+    })
+}
+
+/// Retained-descriptor gate for `node:fs` fd operations.
+fn host_fs_permission_gate_fd(ctx: Ctx<'_>, fd: f64, verb: String) -> Result<bool> {
+    let Some(snap) = crate::perm_state::snapshot_from_node_state(&ctx) else {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    if snap.fast_path {
+        return Ok(true);
+    }
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    let Some((path, readable, writable)) = state.fd_table.path_info(fd) else {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    let path_text = path.to_string_lossy().into_owned();
+    let check = |verb: vaeljs_module_policy::permissions::FsVerb| {
+        crate::perm_state::check_fs_host_snapshot_checked(
+            &snap,
+            verb,
+            &path_text,
+            true,
+            "node:fs",
+            "fsPermissionGateFd",
+        )
+        .map(|_| ())
+        .map_err(|denied| {
+            throw_with_code(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                &format!("Permission denied: {}", denied.verb.name()),
+            )
+        })
+    };
+    match verb.as_str() {
+        "read" => {
+            if !readable {
+                return Err(throw_with_code(
+                    &ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    "Permission denied: fs:read",
+                ));
+            }
+            check(vaeljs_module_policy::permissions::FsVerb::Read)?;
+        }
+        "write" => {
+            if !writable {
+                return Err(throw_with_code(
+                    &ctx,
+                    None,
+                    Some("ERR_ACCESS_DENIED"),
+                    "Permission denied: fs:write",
+                ));
+            }
+            check(vaeljs_module_policy::permissions::FsVerb::Write)?;
+        }
+        "metadata" => check(vaeljs_module_policy::permissions::FsVerb::Metadata)?,
+        "truncate" => {
+            check(vaeljs_module_policy::permissions::FsVerb::Write)?;
+            check(vaeljs_module_policy::permissions::FsVerb::Metadata)?;
+        }
+        _ => {
+            return Err(throw_with_code(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:unknown",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Checked-mode Rust gate for one host path in a QuickJS context.
+/// Returns the anchored resolved path to use for the subsequent I/O.
+fn lite_fs_check(
+    ctx: &Ctx<'_>,
+    verb: vaeljs_module_policy::permissions::FsVerb,
+    path: &str,
+    follow_leaf_allowed: bool,
+) -> Result<std::path::PathBuf> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(std::path::PathBuf::from(path));
+    }
+    crate::perm_state::check_fs_host_snapshot_checked(
+        &snap,
+        verb,
+        path,
+        follow_leaf_allowed,
+        "node:fs",
+        "fsPermissionGate",
+    )
+    .map_err(|denied| {
+        throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!("Permission denied: {}", denied.verb.name()),
+        )
+    })
+}
+
+/// Directory `renameat` relocates a subtree atomically, beyond
+/// per-descendant authorization during the move. Fail closed unless
+/// the whole source-tree scope is provably granted.
+fn lite_ensure_directory_rename_atomic(ctx: &Ctx<'_>, src: &std::path::Path) -> Result<()> {
+    use vaeljs_module_policy::permissions::{PermissionDomain, PermissionState};
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(());
+    }
+    let denied = || {
+        throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:remove",
+        )
+    };
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let selector = format!("tree:{}", src.to_string_lossy());
+    match snap
+        .engine
+        .query(PermissionDomain::Fs, None, Some(&selector), &snap.cwd)
+    {
+        Ok(PermissionState::Granted) => Ok(()),
+        _ => Err(denied()),
+    }
+}
+
+/// Retained-descriptor revocation check enforced inside the Rust fd
+/// ops themselves: rechecks the descriptor's tagged anchored path
+/// against the live engine. Fails closed when the descriptor carries
+/// no tagged path in checked mode.
+fn lite_check_fd(ctx: &Ctx<'_>, fd_table: &FdTable, fd: u32, verb: &str) -> Result<()> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(());
+    }
+    let denied = |verb_name: &str| {
+        throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!("Permission denied: {verb_name}"),
+        )
+    };
+    let Some((path, readable, writable)) = fd_table.path_info(fd) else {
+        return Err(denied("fs:read"));
+    };
+    let path_text = path.to_string_lossy().into_owned();
+    let check = |verb: FsVerb| lite_fs_check(ctx, verb, &path_text, true).map(|_| ());
+    match verb {
+        "read" | "stat" => {
+            if verb == "read" && !readable {
+                return Err(denied("fs:read"));
+            }
+            check(FsVerb::Read)
+        }
+        "write" => {
+            if !writable {
+                return Err(denied("fs:write"));
+            }
+            check(FsVerb::Write)
+        }
+        "metadata" => check(FsVerb::Metadata),
+        "truncate" => {
+            if !writable {
+                return Err(denied("fs:write"));
+            }
+            check(FsVerb::Write)?;
+            check(FsVerb::Metadata)
+        }
+        _ => Err(denied("fs:read")),
+    }
+}
+
+fn lite_entry_visible(
+    snap: &crate::perm_state::PermSnapshot,
+    child: &str,
+    is_directory: bool,
+) -> bool {
+    if snap.fast_path {
+        return true;
+    }
+    crate::perm_state::check_fs_host_snapshot_checked(
+        snap,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        child,
+        false,
+        "node:fs",
+        "fsPermissionGate",
+    )
+    .is_ok()
+        && (is_directory
+            || crate::perm_state::check_fs_host_snapshot_checked(
+                snap,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                child,
+                false,
+                "node:fs",
+                "fsPermissionGate",
+            )
+            .is_ok())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteTreePrewalkMode {
+    Cp,
+    Rm,
+    Move,
+}
+
+fn lite_tree_prewalk(
+    ctx: &Ctx<'_>,
+    src: &std::path::Path,
+    dest: Option<&std::path::Path>,
+    mode: LiteTreePrewalkMode,
+) -> Result<()> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let denied = |ctx: &Ctx<'_>| {
+        throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        )
+    };
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        // Enumerate from the pinned no-follow descriptor; the
+        // mutation that follows re-pins every level.
+        let entries = read_dir_checked_nofollow(&dir).map_err(|e| throw_fs_error(ctx, e))?;
+        for entry in entries {
+            if entry.is_symlink {
+                return Err(denied(ctx));
+            }
+            let child = dir.join(&entry.name);
+            let is_dir = entry.is_directory;
+            let child_text = child.to_string_lossy().into_owned();
+            match mode {
+                LiteTreePrewalkMode::Cp => {
+                    if is_dir {
+                        lite_fs_check(
+                            ctx,
+                            vaeljs_module_policy::permissions::FsVerb::List,
+                            &child_text,
+                            false,
+                        )?;
+                    }
+                    lite_fs_check(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &child_text,
+                        false,
+                    )?;
+                }
+                LiteTreePrewalkMode::Rm => {
+                    lite_fs_check(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Remove,
+                        &child_text,
+                        false,
+                    )?;
+                }
+                LiteTreePrewalkMode::Move => {
+                    lite_fs_check(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                        &child_text,
+                        false,
+                    )?;
+                    lite_fs_check(
+                        ctx,
+                        vaeljs_module_policy::permissions::FsVerb::Remove,
+                        &child_text,
+                        false,
+                    )?;
+                }
+            }
+            if let Some(dest) = dest {
+                let rel = child.strip_prefix(src).unwrap_or(&child);
+                let counterpart = dest.join(rel);
+                lite_fs_check(
+                    ctx,
+                    vaeljs_module_policy::permissions::FsVerb::Write,
+                    &counterpart.to_string_lossy(),
+                    false,
+                )?;
+            }
+            if is_dir {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lite_cp_prewalk(ctx: &Ctx<'_>, src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    lite_tree_prewalk(ctx, src, Some(dest), LiteTreePrewalkMode::Cp)
+}
+
+fn lite_rm_prewalk(ctx: &Ctx<'_>, src: &std::path::Path) -> Result<()> {
+    lite_tree_prewalk(ctx, src, None, LiteTreePrewalkMode::Rm)
+}
+
+fn lite_move_prewalk(ctx: &Ctx<'_>, src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    lite_tree_prewalk(ctx, src, Some(dest), LiteTreePrewalkMode::Move)
+}
+
+fn lite_symlink_target_check(
+    ctx: &Ctx<'_>,
+    snap: &crate::perm_state::PermSnapshot,
+    target: &str,
+    dest_resolved: &std::path::Path,
+) -> Result<()> {
+    if snap.fast_path {
+        return Ok(());
+    }
+    let parent = dest_resolved
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let target_abs = if std::path::Path::new(target).is_absolute() {
+        target.to_owned()
+    } else {
+        parent.join(target).to_string_lossy().into_owned()
+    };
+    let resolved = crate::perm_state::resolve_checked_host_path(
+        &parent,
+        &target_abs,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        false,
+        "symlink",
+    )
+    .map_err(|denied| {
+        throw_with_code(
+            ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            &format!("Permission denied: {}", denied.verb.name()),
+        )
+    })?;
+    let target_text = resolved.to_string_lossy().into_owned();
+    lite_fs_check(
+        ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &target_text,
+        false,
+    )?;
+    lite_fs_check(
+        ctx,
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &target_text,
+        false,
+    )?;
+    Ok(())
+}
+
+fn host_process_env_gate(ctx: Ctx<'_>, key: String, verb: String) -> Result<bool> {
+    let verb = match verb.as_str() {
+        "read" => vaeljs_module_policy::permissions::EnvVerb::Read,
+        "write" => vaeljs_module_policy::permissions::EnvVerb::Write,
+        "remove" => vaeljs_module_policy::permissions::EnvVerb::Remove,
+        "list" => vaeljs_module_policy::permissions::EnvVerb::List,
+        _ => {
+            return Err(throw_with_code(
+                &ctx,
+                None,
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: env:unknown",
+            ));
+        }
+    };
+    check_node_env(&ctx, verb, &key)?;
+    Ok(true)
+}
+
+/// Aggregate `env:list` gate for `process.env` enumeration.
+fn host_process_env_list_gate(ctx: Ctx<'_>) -> Result<bool> {
+    let Some(snap) = crate::perm_state::snapshot_from_node_state(&ctx) else {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: env:list",
+        ));
+    };
+    if snap.fast_path {
+        return Ok(true);
+    }
+    // Candidate keys from the same sources as the entries snapshot:
+    // zero listable candidates (non-empty universe) fails closed too.
+    let candidates: Vec<String> = {
+        let vael_keys = ctx.userdata::<crate::vael::VaelState>().map(|state| {
+            state
+                .env_store
+                .borrow()
+                .process_entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<String>>()
+        });
+        vael_keys.unwrap_or_else(|| {
+            ctx.userdata::<NodeCompatState>()
+                .and_then(|state| {
+                    if let Some(worker_env) = state.worker_env.as_ref() {
+                        return Some(
+                            worker_env
+                                .borrow()
+                                .process_entries()
+                                .into_iter()
+                                .map(|(key, _)| key)
+                                .collect::<Vec<String>>(),
+                        );
+                    }
+                    state
+                        .process_env
+                        .borrow()
+                        .as_ref()
+                        .map(|env| env.keys().cloned().collect::<Vec<String>>())
+                })
+                .unwrap_or_else(|| env_entries().into_iter().map(|(key, _)| key).collect())
+        })
+    };
+    if crate::perm_state::env_list_gate_denied_snapshot(
+        &snap,
+        &candidates,
+        "node:process",
+        "process.env",
+    ) {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: env:list",
+        ));
+    }
+    Ok(true)
+}
+
 fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+    check_node_env(&ctx, vaeljs_module_policy::permissions::EnvVerb::Read, &key)?;
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
         let store = state.env_store.borrow();
         return match store.process_get(&key) {
@@ -2698,7 +3309,20 @@ fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
     }
 }
 
+/// Direct per-key read for `process.env` cache misses: checks only
+/// `env:read` on this single key and reads it straight from the env
+/// store, so a read-only grant without `env:list` still resolves
+/// `process.env.KEY` (the filtered snapshot cache cannot serve it).
+fn host_process_env_get_one<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+    host_process_env_get(ctx, key)
+}
+
 fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Result<bool> {
+    check_node_env(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        &key,
+    )?;
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
         let result = state.env_store.borrow_mut().process_set(&key, &value);
         result.map_err(|error| {
@@ -2729,6 +3353,11 @@ fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Resul
 }
 
 fn host_process_env_delete<'js>(ctx: Ctx<'js>, key: String) -> Result<bool> {
+    check_node_env(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Remove,
+        &key,
+    )?;
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
         state.env_store.borrow_mut().process_delete(&key);
         return Ok(true);
@@ -2761,8 +3390,33 @@ fn host_process_env_entries<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
             })
         })
     });
+    let mut entries = snapshot.unwrap_or_else(env_entries);
+    // Scoped enumeration for the JS snapshot cache: only keys allowed by
+    // both `env:list` and `env:read` are exposed.
+    if let Some(snap) = crate::perm_state::snapshot_from_node_state(&ctx)
+        && !snap.fast_path
+    {
+        entries.retain(|(key, _)| {
+            crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::List,
+                key,
+                "node:process",
+                "process.env",
+            )
+            .is_ok()
+                && crate::perm_state::check_env_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::EnvVerb::Read,
+                    key,
+                    "node:process",
+                    "process.env",
+                )
+                .is_ok()
+        });
+    }
     let arr = Array::new(ctx.clone())?;
-    for (idx, (k, v)) in snapshot.unwrap_or_else(env_entries).into_iter().enumerate() {
+    for (idx, (k, v)) in entries.into_iter().enumerate() {
         let pair = Array::new(ctx.clone())?;
         pair.set(0, k)?;
         pair.set(1, v)?;
@@ -2824,15 +3478,21 @@ fn host_process_hrtime_parts<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
 }
 
 fn host_process_env_version(ctx: Ctx<'_>) -> u64 {
-    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
-        return state.env_store.borrow().version();
-    }
-    if let Some(state) = ctx.userdata::<NodeCompatState>()
+    let store_version = if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        state.env_store.borrow().version()
+    } else if let Some(state) = ctx.userdata::<NodeCompatState>()
         && let Some(worker_env) = state.worker_env.as_ref()
     {
-        return worker_env.borrow().version();
-    }
-    0
+        worker_env.borrow().version()
+    } else {
+        0
+    };
+    // Fold the permission revision in so a `revokeSync` invalidates the JS
+    // snapshot cache in `events.js` even when the store itself is unchanged.
+    let revision = crate::perm_state::snapshot_from_node_state(&ctx)
+        .filter(|snap| !snap.fast_path)
+        .map_or(0, |snap| snap.engine.revision());
+    store_version.wrapping_add(revision.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 fn host_process_ppid() -> u32 {
@@ -3802,13 +4462,20 @@ fn npm_fs_json<'js>(
 }
 
 fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray<'js, u8>> {
-    let bytes = read_file(
-        path,
-        ReadOptions {
-            max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
-        },
-    )
-    .map_err(|e| throw_fs_error(&ctx, e))?;
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
+    let options = ReadOptions {
+        max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
+    };
+    let bytes = if crate::perm_state::snapshot(&ctx).fast_path {
+        read_file(resolved, options).map_err(|e| throw_fs_error(&ctx, e))?
+    } else {
+        read_file_checked_nofollow(&resolved, options).map_err(|e| throw_fs_error(&ctx, e))?
+    };
     TypedArray::<u8>::new(ctx, bytes)
 }
 
@@ -3843,6 +4510,15 @@ fn host_fs_write_file_sync<'js>(
     mode: u32,
     flags: Opt<Value<'js>>,
 ) -> Result<()> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     let (create, create_new, truncate, open_flags) = parse_write_file_flags(&ctx, flags)?;
     let bytes = read_bytes(&ctx, &data, "data must be a Uint8Array")?;
     let opts = WriteOptions {
@@ -3852,25 +4528,73 @@ fn host_fs_write_file_sync<'js>(
         truncate,
         open_flags,
     };
-    write_file_with_creation_mode(path, &bytes, opts, mode).map_err(|e| throw_fs_error(&ctx, e))
+    let path_buf = std::path::PathBuf::from(&path);
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        write_file_with_creation_mode(path, &bytes, opts, mode).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        write_file_checked_nofollow(&path_buf, &bytes, opts, mode)
+            .map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_exists_sync(ctx: Ctx<'_>, path: String) -> Result<bool> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     exists(path).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_stat_sync<'js>(ctx: Ctx<'js>, path: String, follow: bool) -> Result<Object<'js>> {
-    let info = if follow {
-        stat(path).map_err(|e| throw_fs_error(&ctx, e))?
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?
+    .to_string_lossy()
+    .into_owned();
+    let path_buf = std::path::PathBuf::from(&path);
+    let info = if crate::perm_state::snapshot(&ctx).fast_path {
+        if follow {
+            stat(path).map_err(|e| throw_fs_error(&ctx, e))?
+        } else {
+            lstat(path).map_err(|e| throw_fs_error(&ctx, e))?
+        }
     } else {
-        lstat(path).map_err(|e| throw_fs_error(&ctx, e))?
+        stat_checked_nofollow(&path_buf, follow).map_err(|e| throw_fs_error(&ctx, e))?
     };
     stat_to_js(&ctx, info)
 }
 
 fn host_fs_readdir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
-    let entries = read_dir(&path).map_err(|e| throw_fs_error(&ctx, e))?;
-    dir_entries_to_js(&ctx, entries, &path)
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let snap = crate::perm_state::snapshot(&ctx);
+    let entries = if snap.fast_path {
+        read_dir(&resolved_text)
+    } else {
+        read_dir_checked_nofollow(&resolved)
+    }
+    .map_err(|e| throw_fs_error(&ctx, e))?;
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            let child = std::path::Path::new(&resolved_text).join(&entry.name);
+            lite_entry_visible(&snap, &child.to_string_lossy(), entry.is_directory)
+        })
+        .collect();
+    dir_entries_to_js(&ctx, entries, &resolved_text)
 }
 
 fn recursive_entries_to_js<'js>(
@@ -3893,20 +4617,83 @@ fn recursive_entries_to_js<'js>(
 }
 
 fn host_fs_readdir_recursive_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
-    let entries = read_dir_recursive(&path).map_err(|e| throw_fs_error(&ctx, e))?;
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let snap = crate::perm_state::snapshot(&ctx);
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let entries = if snap.fast_path {
+        read_dir_recursive(&resolved_text)
+    } else {
+        read_dir_recursive_checked_nofollow(&resolved)
+    }
+    .map_err(|e| throw_fs_error(&ctx, e))?;
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            let child = std::path::Path::new(&resolved_text).join(&entry.relative_path);
+            lite_entry_visible(&snap, &child.to_string_lossy(), entry.is_directory)
+        })
+        .collect();
     recursive_entries_to_js(&ctx, entries)
 }
 
 fn host_fs_utimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
-    utimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        utimes(resolved, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        utimes_checked_nofollow(&resolved, atime, mtime, true).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool, mode: u32) -> Result<()> {
-    mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(|e| throw_fs_error(&ctx, e))
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        mkdir_with_mode(
+            resolved.to_string_lossy().into_owned(),
+            recursive,
+            Some(mode & 0o7777),
+        )
+        .map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        mkdir_checked_nofollow(&resolved, recursive, Some(mode & 0o7777))
+            .map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_rm_sync(ctx: Ctx<'_>, path: String, recursive: bool, force: bool) -> Result<()> {
-    match remove(path, RemoveOptions { recursive }) {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if recursive {
+        lite_rm_prewalk(&ctx, &resolved)?;
+    }
+    let result = if crate::perm_state::snapshot(&ctx).fast_path {
+        remove(
+            resolved.to_string_lossy().into_owned(),
+            RemoveOptions { recursive },
+        )
+    } else {
+        remove_checked_nofollow(&resolved, RemoveOptions { recursive })
+    };
+    match result {
         Ok(()) => Ok(()),
         Err(err) if force && err.code() == FsErrorCode::NotFound => Ok(()),
         Err(err) => Err(throw_fs_error(&ctx, err)),
@@ -3914,8 +4701,30 @@ fn host_fs_rm_sync(ctx: Ctx<'_>, path: String, recursive: bool, force: bool) -> 
 }
 
 fn host_fs_unlink_sync(ctx: Ctx<'_>, path: String) -> Result<()> {
-    let info = lstat(&path).map_err(|e| throw_fs_error(&ctx, e))?;
-    if info.is_directory {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        let text = resolved.to_string_lossy().into_owned();
+        let info = lstat(&text).map_err(|e| throw_fs_error(&ctx, e))?;
+        if info.is_directory {
+            return Err(throw_with_code(
+                &ctx,
+                None,
+                Some("EISDIR"),
+                "illegal operation on a directory, unlink",
+            ));
+        }
+        return remove(text, RemoveOptions { recursive: false })
+            .map_err(|e| throw_fs_error(&ctx, e));
+    }
+    if stat_checked_nofollow(&resolved, false)
+        .map(|info| info.is_directory)
+        .unwrap_or(false)
+    {
         return Err(throw_with_code(
             &ctx,
             None,
@@ -3923,27 +4732,113 @@ fn host_fs_unlink_sync(ctx: Ctx<'_>, path: String) -> Result<()> {
             "illegal operation on a directory, unlink",
         ));
     }
-    remove(path, RemoveOptions { recursive: false }).map_err(|e| throw_fs_error(&ctx, e))
+    unlink_checked_nofollow(&resolved).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_rename_sync(ctx: Ctx<'_>, old_path: String, new_path: String) -> Result<()> {
-    rename(old_path, new_path).map_err(|e| throw_fs_error(&ctx, e))
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &old_path,
+        true,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &old_path,
+        true,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &new_path,
+        true,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &new_path,
+        true,
+    )?;
+    lite_move_prewalk(&ctx, &src_resolved, &dest_resolved)?;
+    lite_ensure_directory_rename_atomic(&ctx, &src_resolved)?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        rename(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+        )
+        .map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        rename_checked_nofollow(&src_resolved, &dest_resolved).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_copy_file_sync(ctx: Ctx<'_>, src: String, dest: String, overwrite: bool) -> Result<()> {
-    copy_file(src, dest, CopyOptions { overwrite }).map_err(|e| throw_fs_error(&ctx, e))
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &src,
+        false,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    if overwrite {
+        lite_fs_check(
+            &ctx,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest,
+            false,
+        )?;
+    }
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        copy_file(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+            CopyOptions { overwrite },
+        )
+        .map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        copy_file_checked_nofollow(&src_resolved, &dest_resolved, CopyOptions { overwrite })
+            .map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_realpath_sync(ctx: Ctx<'_>, path: String) -> Result<String> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     realpath(path)
         .map_err(|e| throw_fs_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
 }
 
 fn host_fs_mkdtemp_sync(ctx: Ctx<'_>, prefix: String) -> Result<String> {
-    mkdtemp(&prefix)
-        .map_err(|e| throw_core_error(&ctx, e))
-        .and_then(|p| path_to_string(&ctx, p))
+    let prefix = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &prefix,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        mkdtemp(&prefix)
+    } else {
+        mkdtemp_checked(&prefix)
+    }
+    .map_err(|e| throw_core_error(&ctx, e))
+    .and_then(|p| path_to_string(&ctx, p))
 }
 
 fn mkstemp_result_to_js<'js>(
@@ -3971,10 +4866,23 @@ fn mkstemp_result_to_js<'js>(
 }
 
 fn host_fs_mkstemp_sync<'js>(ctx: Ctx<'js>, prefix: String) -> Result<Object<'js>> {
+    let prefix = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &prefix,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let res = mkstemp(&prefix, &state.fd_table);
+    let res = if state.permission_fast_path {
+        mkstemp(&prefix, &state.fd_table)
+    } else {
+        mkstemp_checked(&prefix, &state.fd_table)
+    };
     mkstemp_result_to_js(&ctx, res)
 }
 
@@ -4040,13 +4948,42 @@ fn host_fs_open_sync<'js>(
     mode: Opt<Value<'js>>,
 ) -> Result<u32> {
     let (flag_bits, mode_bits) = parse_open_args(&ctx, flags, mode)?;
+    let flag_value = |name: &str| {
+        open_flag_constants()
+            .into_iter()
+            .find(|(n, _)| n == &name)
+            .map_or(0, |(_, v)| v)
+    };
+    let accmode = flag_bits & 3;
+    let readable = accmode == 0 || accmode == 2;
+    let writable = accmode == 1
+        || accmode == 2
+        || (flag_bits & flag_value("O_CREAT")) != 0
+        || (flag_bits & flag_value("O_TRUNC")) != 0
+        || (flag_bits & flag_value("O_APPEND")) != 0;
+    use vaeljs_module_policy::permissions::FsVerb;
+    let resolved = if readable && !writable {
+        lite_fs_check(&ctx, FsVerb::Read, &path, false)?
+    } else if writable && !readable {
+        lite_fs_check(&ctx, FsVerb::Write, &path, false)?
+    } else {
+        lite_fs_check(&ctx, FsVerb::Read, &path, false)?;
+        lite_fs_check(&ctx, FsVerb::Write, &path, false)?
+    };
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    state
-        .fd_table
-        .open(path, flag_bits, mode_bits)
-        .map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        state
+            .fd_table
+            .open(resolved, flag_bits, mode_bits)
+            .map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        state
+            .fd_table
+            .open_checked_nofollow(resolved, flag_bits, mode_bits)
+            .map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_read_sync<'js>(
@@ -4065,6 +5002,7 @@ fn host_fs_read_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
+        lite_check_fd(&ctx, &state.fd_table, fd, "read")?;
         state
             .fd_table
             .read(fd, slice, pos)
@@ -4087,6 +5025,7 @@ fn host_fs_write_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
+        lite_check_fd(&ctx, &state.fd_table, fd, "write")?;
         state
             .fd_table
             .write(fd, slice, pos)
@@ -4111,6 +5050,7 @@ fn host_fs_fstat_sync<'js>(ctx: Ctx<'js>, fd: f64) -> Result<Object<'js>> {
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
+        lite_check_fd(&ctx, &state.fd_table, fd, "stat")?;
         state
             .fd_table
             .fstat(fd)
@@ -4136,6 +5076,7 @@ fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    lite_check_fd(&ctx, &state.fd_table, fd, "truncate")?;
     state
         .fd_table
         .ftruncate(fd, len)
@@ -4143,11 +5084,37 @@ fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
 }
 
 fn host_fs_truncate_sync(ctx: Ctx<'_>, path: String, len: f64) -> Result<()> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &resolved.to_string_lossy(),
+        false,
+    )?;
+
     let len = parse_non_neg_u64(&ctx, len, "len")?;
-    truncate(path, len).map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        truncate(resolved.to_string_lossy().into_owned(), len).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        truncate_checked_nofollow(&resolved, len).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_access_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     let raw = parse_non_neg_u64(&ctx, mode, "mode")?;
     let mode_u32 = u32::try_from(raw).map_err(|_| {
         throw_with_code(
@@ -4180,11 +5147,41 @@ fn host_fs_symlink_sync(
     path: String,
     kind: Opt<Option<String>>,
 ) -> Result<()> {
+    let snap = crate::perm_state::snapshot(&ctx);
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &path,
+        false,
+    )?;
+    lite_symlink_target_check(&ctx, &snap, &target, &dest_resolved)?;
     let symlink_kind = parse_symlink_kind(&ctx, kind)?;
-    symlink(target, path, symlink_kind).map_err(|e| throw_fs_error(&ctx, e))
+    if snap.fast_path {
+        symlink(
+            target,
+            dest_resolved.to_string_lossy().into_owned(),
+            symlink_kind,
+        )
+    } else {
+        symlink_checked_nofollow(
+            std::path::Path::new(&target),
+            &dest_resolved,
+            Some(symlink_kind),
+        )
+    }
+    .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_readlink_sync(ctx: Ctx<'_>, path: String) -> Result<String> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        true,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     readlink(path).map_err(|e| throw_fs_error(&ctx, e))
 }
 
@@ -4220,8 +5217,18 @@ fn parse_owner_id<'js>(ctx: &Ctx<'js>, value: Opt<Value<'js>>, name: &str) -> Re
 }
 
 fn host_fs_chmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
     let mode_u32 = parse_mode_u32(&ctx, mode)?;
-    chmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        chmod(resolved, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        chmod_checked_nofollow(&resolved, mode_u32, true).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn parse_cp_options<'js>(opts_obj: &Object<'js>) -> Result<CpOptions> {
@@ -4241,12 +5248,72 @@ fn host_fs_cp_sync<'js>(
     dest: String,
     opts_obj: Object<'js>,
 ) -> Result<()> {
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &src,
+        false,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    lite_cp_prewalk(&ctx, &src_resolved, &dest_resolved)?;
     let cp_opts = parse_cp_options(&opts_obj)?;
-    cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
+    // Checked single-file copies use the pinned copy; directory trees
+    // keep the std `cp` walker (dirfd-pinned per level on Unix) for
+    // Node's merge/dereference semantics.
+    let is_file = stat_checked_nofollow(&src_resolved, false)
+        .map(|info| info.is_file)
+        .unwrap_or(false);
+    if !crate::perm_state::snapshot(&ctx).fast_path && is_file && !cp_opts.dereference {
+        return copy_file_checked_nofollow(
+            &src_resolved,
+            &dest_resolved,
+            CopyOptions {
+                overwrite: cp_opts.force,
+            },
+        )
+        .map_err(|e| throw_fs_error(&ctx, e));
+    }
+    cp(
+        src_resolved.to_string_lossy().into_owned(),
+        dest_resolved.to_string_lossy().into_owned(),
+        &cp_opts,
+    )
+    .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_link_sync(ctx: Ctx<'_>, existing_path: String, new_path: String) -> Result<()> {
-    link(existing_path, new_path).map_err(|e| throw_fs_error(&ctx, e))
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &existing_path,
+        false,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &existing_path,
+        false,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &new_path,
+        false,
+    )?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        link(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+        )
+    } else {
+        link_checked_nofollow(&src_resolved, &dest_resolved)
+    }
+    .map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_chown_sync<'js>(
@@ -4255,9 +5322,19 @@ fn host_fs_chown_sync<'js>(
     uid: Opt<Value<'js>>,
     gid: Opt<Value<'js>>,
 ) -> Result<()> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
     let uid = parse_owner_id(&ctx, uid, "uid")?;
     let gid = parse_owner_id(&ctx, gid, "gid")?;
-    chown(path, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        chown(resolved, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        chown_checked_nofollow(&resolved, uid, gid, true).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_lchown_sync<'js>(
@@ -4266,21 +5343,60 @@ fn host_fs_lchown_sync<'js>(
     uid: Opt<Value<'js>>,
     gid: Opt<Value<'js>>,
 ) -> Result<()> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
     let uid = parse_owner_id(&ctx, uid, "uid")?;
     let gid = parse_owner_id(&ctx, gid, "gid")?;
-    lchown(path, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        lchown(resolved, uid, gid).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        chown_checked_nofollow(&resolved, uid, gid, false).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_lchmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
     let mode_u32 = parse_mode_u32(&ctx, mode)?;
-    lchmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        lchmod(resolved, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        chmod_checked_nofollow(&resolved, mode_u32, false).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_lutimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
-    lutimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+    if crate::perm_state::snapshot(&ctx).fast_path {
+        lutimes(resolved, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
+    } else {
+        utimes_checked_nofollow(&resolved, atime, mtime, false).map_err(|e| throw_fs_error(&ctx, e))
+    }
 }
 
 fn host_fs_statfs_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Object<'js>> {
+    let path = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+
     let info = statfs(path).map_err(|e| throw_fs_error(&ctx, e))?;
     statfs_to_js(&ctx, info)
 }
@@ -4302,6 +5418,7 @@ fn host_fs_fchmod_sync(ctx: Ctx<'_>, fd: f64, mode: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    lite_check_fd(&ctx, &state.fd_table, fd, "metadata")?;
     state
         .fd_table
         .fchmod(fd, mode_u32)
@@ -4320,6 +5437,7 @@ fn host_fs_fchown_sync<'js>(
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    lite_check_fd(&ctx, &state.fd_table, fd, "metadata")?;
     state
         .fd_table
         .fchown(fd, uid, gid)
@@ -4331,6 +5449,7 @@ fn host_fs_futimes_sync(ctx: Ctx<'_>, fd: f64, atime: f64, mtime: f64) -> Result
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    lite_check_fd(&ctx, &state.fd_table, fd, "metadata")?;
     state
         .fd_table
         .futimes(fd, atime, mtime)
@@ -6235,16 +7354,25 @@ fn host_fs_read_file_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
         move || {
-            read_file(
-                path,
-                ReadOptions {
-                    max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
-                },
-            )
+            let options = ReadOptions {
+                max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
+            };
+            if checked {
+                read_file_checked_nofollow(&resolved, options)
+            } else {
+                read_file(resolved, options)
+            }
         },
         |ctx, res| match res {
             Ok(bytes) => Ok(crate::reactor::JsOutcome::Resolve(
@@ -6324,22 +7452,29 @@ fn host_fs_write_file_async<'js>(
     catch_to_rejected_promise(&ctx, |ctx| {
         let (create, create_new, truncate, open_flags) = parse_write_file_flags(ctx, flags)?;
         let bytes = read_bytes(ctx, &data, "data must be a Uint8Array")?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &path,
+            false,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
             move || {
-                write_file_with_creation_mode(
-                    path,
-                    &bytes,
-                    WriteOptions {
-                        create,
-                        create_new,
-                        append,
-                        truncate,
-                        open_flags,
-                    },
-                    mode,
-                )
+                let write_options = WriteOptions {
+                    create,
+                    create_new,
+                    append,
+                    truncate,
+                    open_flags,
+                };
+                if checked {
+                    write_file_checked_nofollow(&resolved, &bytes, write_options, mode)
+                } else {
+                    write_file_with_creation_mode(resolved, &bytes, write_options, mode)
+                }
             },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
@@ -6358,10 +7493,25 @@ fn host_fs_stat_async<'js>(
     path: String,
     follow: bool,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || if follow { stat(path) } else { lstat(path) },
+        move || {
+            if checked {
+                stat_checked_nofollow(&resolved, follow)
+            } else if follow {
+                stat(resolved)
+            } else {
+                lstat(resolved)
+            }
+        },
         |ctx, res| match res {
             Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
                 stat_to_js(ctx, info)?.into_value(),
@@ -6377,12 +7527,33 @@ fn host_fs_readdir_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let snap = crate::perm_state::snapshot(&ctx);
+    let checked = !snap.fast_path;
+    let resolved_path = resolved.clone();
     spawn_node_async(
         &ctx,
         reactor,
         move || {
-            let entries = read_dir(&path)?;
-            Ok::<_, FsError>((entries, path))
+            let entries = if checked {
+                read_dir_checked_nofollow(&resolved_path)?
+            } else {
+                read_dir(&resolved_text)?
+            };
+            let entries: Vec<_> = entries
+                .into_iter()
+                .filter(|entry| {
+                    let child = std::path::Path::new(&resolved_text).join(&entry.name);
+                    lite_entry_visible(&snap, &child.to_string_lossy(), entry.is_directory)
+                })
+                .collect();
+            Ok::<_, FsError>((entries, resolved_text))
         },
         |ctx, res| match res {
             Ok((entries, path)) => {
@@ -6410,10 +7581,37 @@ fn host_fs_readdir_recursive_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let snap = crate::perm_state::snapshot(&ctx);
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let root_for_filter = resolved_text.clone();
+    let checked = !snap.fast_path;
+    let resolved_path = resolved.clone();
     spawn_node_async(
         &ctx,
         reactor,
-        move || read_dir_recursive(path),
+        move || {
+            let listed = if checked {
+                read_dir_recursive_checked_nofollow(&resolved_path)?
+            } else {
+                read_dir_recursive(&resolved_text)?
+            };
+            Ok::<_, FsError>(
+                listed
+                    .into_iter()
+                    .filter(|entry| {
+                        let child =
+                            std::path::Path::new(&root_for_filter).join(&entry.relative_path);
+                        lite_entry_visible(&snap, &child.to_string_lossy(), entry.is_directory)
+                    })
+                    .collect(),
+            )
+        },
         |ctx, res| match res {
             Ok(entries) => resolve_dir_entries(ctx, recursive_entries_to_js(ctx, entries)?),
             Err(err) => fs_error_outcome(ctx, err),
@@ -6429,10 +7627,23 @@ fn host_fs_utimes_async<'js>(
     atime: f64,
     mtime: f64,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || utimes(path, atime, mtime),
+        move || {
+            if checked {
+                utimes_checked_nofollow(&resolved, atime, mtime, true)
+            } else {
+                utimes(resolved, atime, mtime)
+            }
+        },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                 ctx.clone(),
@@ -6450,10 +7661,27 @@ fn host_fs_mkdir_async<'js>(
     recursive: bool,
     mode: u32,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || mkdir_with_mode(path, recursive, Some(mode & 0o7777)),
+        move || {
+            if checked {
+                mkdir_checked_nofollow(&resolved, recursive, Some(mode & 0o7777))
+            } else {
+                mkdir_with_mode(
+                    resolved.to_string_lossy().into_owned(),
+                    recursive,
+                    Some(mode & 0o7777),
+                )
+            }
+        },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                 ctx.clone(),
@@ -6471,13 +7699,33 @@ fn host_fs_rm_async<'js>(
     recursive: bool,
     force: bool,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if recursive {
+        lite_rm_prewalk(&ctx, &resolved)?;
+    }
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || match remove(path, RemoveOptions { recursive }) {
-            Ok(()) => Ok(()),
-            Err(err) if force && err.code() == FsErrorCode::NotFound => Ok(()),
-            Err(err) => Err(err),
+        move || {
+            let result = if checked {
+                remove_checked_nofollow(&resolved, RemoveOptions { recursive })
+            } else {
+                remove(
+                    resolved.to_string_lossy().into_owned(),
+                    RemoveOptions { recursive },
+                )
+            };
+            match result {
+                Ok(()) => Ok(()),
+                Err(err) if force && err.code() == FsErrorCode::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
         },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
@@ -6494,19 +7742,39 @@ fn host_fs_unlink_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
         move || -> std::result::Result<(), (Option<&'static str>, String)> {
-            let info = lstat(&path).map_err(|e| (Some(fs_error_code_str(&e)), e.to_string()))?;
+            let map_err = |e: FsError| (Some(fs_error_code_str(&e)), e.to_string());
+            if checked {
+                if stat_checked_nofollow(&resolved, false)
+                    .map(|info| info.is_directory)
+                    .unwrap_or(false)
+                {
+                    return Err((
+                        Some("EISDIR"),
+                        "illegal operation on a directory, unlink".to_owned(),
+                    ));
+                }
+                return unlink_checked_nofollow(&resolved).map_err(map_err);
+            }
+            let path = &resolved;
+            let info = lstat(path).map_err(map_err)?;
             if info.is_directory {
                 return Err((
                     Some("EISDIR"),
                     "illegal operation on a directory, unlink".to_owned(),
                 ));
             }
-            remove(path, RemoveOptions { recursive: false })
-                .map_err(|e| (Some(fs_error_code_str(&e)), e.to_string()))
+            remove(path.clone(), RemoveOptions { recursive: false }).map_err(map_err)
         },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
@@ -6527,10 +7795,46 @@ fn host_fs_rename_async<'js>(
     old_path: String,
     new_path: String,
 ) -> Result<Value<'js>> {
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &old_path,
+        true,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &old_path,
+        true,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &new_path,
+        true,
+    )?;
+    lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &new_path,
+        true,
+    )?;
+    lite_move_prewalk(&ctx, &src_resolved, &dest_resolved)?;
+    lite_ensure_directory_rename_atomic(&ctx, &src_resolved)?;
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || rename(old_path, new_path),
+        move || {
+            if checked {
+                rename_checked_nofollow(&src_resolved, &dest_resolved)
+            } else {
+                rename(
+                    src_resolved.to_string_lossy().into_owned(),
+                    dest_resolved.to_string_lossy().into_owned(),
+                )
+            }
+        },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                 ctx.clone(),
@@ -6548,10 +7852,41 @@ fn host_fs_copy_file_async<'js>(
     dest: String,
     overwrite: bool,
 ) -> Result<Value<'js>> {
+    let src_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &src,
+        false,
+    )?;
+    let dest_resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    if overwrite {
+        lite_fs_check(
+            &ctx,
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest,
+            false,
+        )?;
+    }
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || copy_file(src, dest, CopyOptions { overwrite }),
+        move || {
+            if checked {
+                copy_file_checked_nofollow(&src_resolved, &dest_resolved, CopyOptions { overwrite })
+            } else {
+                copy_file(
+                    src_resolved.to_string_lossy().into_owned(),
+                    dest_resolved.to_string_lossy().into_owned(),
+                    CopyOptions { overwrite },
+                )
+            }
+        },
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                 ctx.clone(),
@@ -6567,10 +7902,16 @@ fn host_fs_realpath_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
     spawn_node_async(
         &ctx,
         reactor,
-        move || realpath(path),
+        move || realpath(resolved),
         |ctx, res| match res {
             Ok(p) => match path_to_string(ctx, p) {
                 Ok(s) => Ok(crate::reactor::JsOutcome::Resolve(
@@ -6592,10 +7933,25 @@ fn host_fs_mkdtemp_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     prefix: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &prefix,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
+    let checked = !crate::perm_state::snapshot(&ctx).fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || mkdtemp(&prefix),
+        move || {
+            if checked {
+                mkdtemp_checked(&resolved)
+            } else {
+                mkdtemp(&resolved)
+            }
+        },
         |ctx, res| match res {
             Ok(p) => match path_to_string(ctx, p) {
                 Ok(s) => Ok(crate::reactor::JsOutcome::Resolve(
@@ -6617,14 +7973,29 @@ fn host_fs_mkstemp_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     prefix: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &prefix,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
     let fd_table = Arc::clone(&state.fd_table);
+    let checked = !state.permission_fast_path;
     spawn_node_async(
         &ctx,
         reactor,
-        move || mkstemp(&prefix, &fd_table),
+        move || {
+            if checked {
+                mkstemp_checked(&resolved, &fd_table)
+            } else {
+                mkstemp(&resolved, &fd_table)
+            }
+        },
         |ctx, res| match mkstemp_result_to_js(ctx, res) {
             Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
             Err(_) => {
@@ -6645,6 +8016,48 @@ fn host_fs_open_async<'js>(
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let (flag_bits, mode_bits) = parse_open_args(ctx, flags, mode)?;
+        let flag_value = |name: &str| {
+            open_flag_constants()
+                .into_iter()
+                .find(|(n, _)| n == &name)
+                .map_or(0, |(_, v)| v)
+        };
+        let accmode = flag_bits & 3;
+        let readable = accmode == 0 || accmode == 2;
+        let writable = accmode == 1
+            || accmode == 2
+            || (flag_bits & flag_value("O_CREAT")) != 0
+            || (flag_bits & flag_value("O_TRUNC")) != 0
+            || (flag_bits & flag_value("O_APPEND")) != 0;
+        let resolved = if readable && !writable {
+            lite_fs_check(
+                ctx,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+                false,
+            )?
+        } else if writable && !readable {
+            lite_fs_check(
+                ctx,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &path,
+                false,
+            )?
+        } else {
+            lite_fs_check(
+                ctx,
+                vaeljs_module_policy::permissions::FsVerb::Read,
+                &path,
+                false,
+            )?;
+            lite_fs_check(
+                ctx,
+                vaeljs_module_policy::permissions::FsVerb::Write,
+                &path,
+                false,
+            )?
+        };
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -6652,7 +8065,13 @@ fn host_fs_open_async<'js>(
         spawn_node_async(
             ctx,
             reactor,
-            move || fd_table.open(path, flag_bits, mode_bits),
+            move || {
+                if checked {
+                    fd_table.open_checked_nofollow(&resolved, flag_bits, mode_bits)
+                } else {
+                    fd_table.open(&resolved, flag_bits, mode_bits)
+                }
+            },
             |ctx, res| match res {
                 Ok(fd) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
                     ctx.clone(),
@@ -6698,6 +8117,7 @@ fn host_fs_read_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "read")?;
 
         let mut reactor_ref = reactor.borrow_mut();
         let completions = reactor_ref.completions_handle();
@@ -6822,6 +8242,7 @@ fn host_fs_write_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "write")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -6875,6 +8296,7 @@ fn host_fs_fstat_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "stat")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -6929,6 +8351,7 @@ fn host_fs_ftruncate_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "truncate")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -6957,6 +8380,7 @@ fn host_fs_fchmod_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "metadata")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -6980,10 +8404,29 @@ fn host_fs_truncate_async<'js>(
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let len = parse_non_neg_u64(ctx, len, "len")?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &path,
+            false,
+        )?;
+        lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &resolved.to_string_lossy(),
+            false,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || truncate(path, len),
+            move || {
+                if checked {
+                    truncate_checked_nofollow(&resolved, len)
+                } else {
+                    truncate(resolved.to_string_lossy().into_owned(), len)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7003,10 +8446,18 @@ fn host_fs_access_async<'js>(
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let mode_u32 = parse_mode_u32(ctx, mode)?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
         spawn_node_async(
             ctx,
             reactor,
-            move || access(path, mode_u32),
+            move || access(resolved, mode_u32),
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7026,11 +8477,31 @@ fn host_fs_symlink_async<'js>(
     kind: Opt<Option<String>>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
+        let snap = crate::perm_state::snapshot(ctx);
+        let dest_resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Link,
+            &path,
+            false,
+        )?;
+        lite_symlink_target_check(ctx, &snap, &target, &dest_resolved)?;
+        let dest_text = dest_resolved.to_string_lossy().into_owned();
         let symlink_kind = parse_symlink_kind(ctx, kind)?;
+        let checked = !snap.fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || symlink(target, path, symlink_kind),
+            move || {
+                if checked {
+                    symlink_checked_nofollow(
+                        std::path::Path::new(&target),
+                        std::path::Path::new(&dest_text),
+                        Some(symlink_kind),
+                    )
+                } else {
+                    symlink(target, dest_text, symlink_kind)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7047,10 +8518,18 @@ fn host_fs_readlink_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        true,
+    )?
+    .to_string_lossy()
+    .into_owned();
     spawn_node_async(
         &ctx,
         reactor,
-        move || readlink(path),
+        move || readlink(resolved),
         |ctx, res| match res {
             Ok(target) => Ok(crate::reactor::JsOutcome::Resolve(
                 JsString::from_str(ctx.clone(), &target)?.into_value(),
@@ -7069,10 +8548,23 @@ fn host_fs_chmod_async<'js>(
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let mode_u32 = parse_mode_u32(ctx, mode)?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            false,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || chmod(path, mode_u32),
+            move || {
+                if checked {
+                    chmod_checked_nofollow(&resolved, mode_u32, true)
+                } else {
+                    chmod(resolved, mode_u32)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7092,11 +8584,41 @@ fn host_fs_cp_async<'js>(
     opts_obj: Object<'js>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
+        let src_resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &src,
+            false,
+        )?;
+        let dest_resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &dest,
+            false,
+        )?;
+        lite_cp_prewalk(ctx, &src_resolved, &dest_resolved)?;
         let cp_opts = parse_cp_options(&opts_obj)?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
+        let is_file = stat_checked_nofollow(&src_resolved, false)
+            .map(|info| info.is_file)
+            .unwrap_or(false);
         spawn_node_async(
             ctx,
             reactor,
-            move || cp(src, dest, &cp_opts),
+            move || {
+                if checked && is_file && !cp_opts.dereference {
+                    return copy_file_checked_nofollow(
+                        &src_resolved,
+                        &dest_resolved,
+                        CopyOptions {
+                            overwrite: cp_opts.force,
+                        },
+                    );
+                }
+                let src_text = src_resolved.to_string_lossy().into_owned();
+                let dest_text = dest_resolved.to_string_lossy().into_owned();
+                cp(src_text, dest_text, &cp_opts)
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7115,10 +8637,42 @@ fn host_fs_link_async<'js>(
     new_path: String,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
+        let src_text = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &existing_path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+        lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Link,
+            &existing_path,
+            false,
+        )?;
+        let dest_text = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Link,
+            &new_path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || link(existing_path, new_path),
+            move || {
+                if checked {
+                    link_checked_nofollow(
+                        std::path::Path::new(&src_text),
+                        std::path::Path::new(&dest_text),
+                    )
+                } else {
+                    link(src_text, dest_text)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7140,10 +8694,23 @@ fn host_fs_chown_async<'js>(
     catch_to_rejected_promise(&ctx, |ctx| {
         let uid = parse_owner_id(ctx, uid, "uid")?;
         let gid = parse_owner_id(ctx, gid, "gid")?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            false,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || chown(path, uid, gid),
+            move || {
+                if checked {
+                    chown_checked_nofollow(&resolved, uid, gid, true)
+                } else {
+                    chown(resolved, uid, gid)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7165,10 +8732,23 @@ fn host_fs_lchown_async<'js>(
     catch_to_rejected_promise(&ctx, |ctx| {
         let uid = parse_owner_id(ctx, uid, "uid")?;
         let gid = parse_owner_id(ctx, gid, "gid")?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            true,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || lchown(path, uid, gid),
+            move || {
+                if checked {
+                    chown_checked_nofollow(&resolved, uid, gid, false)
+                } else {
+                    lchown(resolved, uid, gid)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7188,10 +8768,23 @@ fn host_fs_lchmod_async<'js>(
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let mode_u32 = parse_mode_u32(ctx, mode)?;
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            true,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || lchmod(path, mode_u32),
+            move || {
+                if checked {
+                    chmod_checked_nofollow(&resolved, mode_u32, false)
+                } else {
+                    lchmod(resolved, mode_u32)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7211,10 +8804,23 @@ fn host_fs_lutimes_async<'js>(
     mtime: f64,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
+        let resolved = lite_fs_check(
+            ctx,
+            vaeljs_module_policy::permissions::FsVerb::Metadata,
+            &path,
+            true,
+        )?;
+        let checked = !crate::perm_state::snapshot(ctx).fast_path;
         spawn_node_async(
             ctx,
             reactor,
-            move || lutimes(path, atime, mtime),
+            move || {
+                if checked {
+                    utimes_checked_nofollow(&resolved, atime, mtime, false)
+                } else {
+                    lutimes(resolved, atime, mtime)
+                }
+            },
             |ctx, res| match res {
                 Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                     ctx.clone(),
@@ -7231,10 +8837,18 @@ fn host_fs_statfs_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
+    let resolved = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?
+    .to_string_lossy()
+    .into_owned();
     spawn_node_async(
         &ctx,
         reactor,
-        move || statfs(path),
+        move || statfs(resolved),
         |ctx, res| match res {
             Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
                 statfs_to_js(ctx, info)?.into_value(),
@@ -7260,6 +8874,7 @@ fn host_fs_fchown_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "metadata")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -7288,6 +8903,7 @@ fn host_fs_futimes_async<'js>(
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let fd_table = Arc::clone(&state.fd_table);
+        lite_check_fd(ctx, &fd_table, fd, "metadata")?;
         spawn_node_async(
             ctx,
             reactor,
@@ -7352,6 +8968,9 @@ enum WatchTargetSnap {
 #[cfg(not(target_arch = "wasm32"))]
 struct WatchState {
     path: PathBuf,
+    /// The anchored canonical path authorized at creation (`fs:watch`),
+    /// rechecked against the live engine on every poll.
+    canonical_path: PathBuf,
     recursive: bool,
     snapshot: WatchTargetSnap,
     native: Option<FsNativeWatch>,
@@ -7602,8 +9221,12 @@ fn host_fs_watch<'js>(
     let recursive = opts_obj
         .get::<_, Option<bool>>("recursive")?
         .unwrap_or(false);
-    let path_buf =
-        std::path::absolute(&target_path).unwrap_or_else(|_| PathBuf::from(&target_path));
+    let path_buf = lite_fs_check(
+        &ctx,
+        vaeljs_module_policy::permissions::FsVerb::Watch,
+        &target_path,
+        false,
+    )?;
     let (native, snapshot) = match FsNativeWatch::start(&path_buf, recursive) {
         Ok(watcher) => (Some(watcher), WatchTargetSnap::Dir(BTreeMap::new())),
         Err(err) if err.code() == FsErrorCode::Unsupported => {
@@ -7660,8 +9283,10 @@ fn host_fs_watch<'js>(
     let (op_id, _promise) = reactor_ref.create_promise(&ctx, !persistent, Some(cancel_handle))?;
     reactor_ref.register_stream(&ctx, op_id, on_event);
 
+    let watch_snap = crate::perm_state::snapshot(&ctx);
     let mut watch_state = WatchState {
-        path: path_buf,
+        path: path_buf.clone(),
+        canonical_path: path_buf,
         recursive,
         snapshot,
         native,
@@ -7685,6 +9310,36 @@ fn host_fs_watch<'js>(
                     break;
                 }
                 drop(guard);
+
+                // Recheck the watched canonical path against the live
+                // engine on every poll: a post-creation revocation
+                // closes the watcher with ERR_ACCESS_DENIED instead of
+                // leaking events.
+                if !watch_snap.fast_path
+                    && let Err(denied) = crate::perm_state::check_fs_host_snapshot_checked(
+                        &watch_snap,
+                        vaeljs_module_policy::permissions::FsVerb::Watch,
+                        &watch_state.canonical_path.to_string_lossy(),
+                        false,
+                        "node:fs",
+                        "fsWatchPoll",
+                    )
+                {
+                    let msg = format!("Permission denied: {}", denied.verb.name());
+                    let _ = completions.push_stream(
+                        op_id,
+                        Box::new(move |ctx, cb| {
+                            let err = make_coded_error(ctx, None, "ERR_ACCESS_DENIED", &msg)?;
+                            let _ = cb.call::<_, Value<'_>>((
+                                Value::new_undefined(ctx.clone()),
+                                Value::new_undefined(ctx.clone()),
+                                err,
+                            ))?;
+                            Ok(false)
+                        }),
+                    );
+                    break;
+                }
 
                 match poll_watch_diff(&mut watch_state) {
                     Ok(events) if !events.is_empty() => {
@@ -11009,6 +12664,18 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_process_env_get)?,
     )?;
     host.set(
+        "processEnvGetOne",
+        Function::new(ctx.clone(), host_process_env_get_one)?,
+    )?;
+    host.set(
+        "processEnvGate",
+        Function::new(ctx.clone(), host_process_env_gate)?,
+    )?;
+    host.set(
+        "processEnvListGate",
+        Function::new(ctx.clone(), host_process_env_list_gate)?,
+    )?;
+    host.set(
         "processEnvSet",
         Function::new(ctx.clone(), host_process_env_set)?,
     )?;
@@ -11238,6 +12905,15 @@ pub(super) fn install<'js>(
     host.set(
         "urlDomainToUnicode",
         Function::new(ctx.clone(), host_url_domain_to_unicode)?,
+    )?;
+
+    host.set(
+        "fsPermissionGate",
+        Function::new(ctx.clone(), host_fs_permission_gate)?,
+    )?;
+    host.set(
+        "fsPermissionGateFd",
+        Function::new(ctx.clone(), host_fs_permission_gate_fd)?,
     )?;
 
     #[cfg(feature = "npm")]
@@ -12529,6 +14205,20 @@ pub(super) fn install<'js>(
             None
         },
         process_env: RefCell::new(None),
+        permissions: ctx
+            .userdata::<crate::vael::VaelState>()
+            .map(|s| std::sync::Arc::clone(&s.permissions))
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::deny_all())
+            }),
+        permission_cwd: ctx
+            .userdata::<crate::vael::VaelState>()
+            .map(|s| s.permission_cwd.clone())
+            .unwrap_or_else(crate::perm_state::startup_cwd_canonical),
+        permission_fast_path: ctx
+            .userdata::<crate::vael::VaelState>()
+            .map(|s| s.permission_fast_path)
+            .unwrap_or(false),
         is_worker,
         trace_sigint: Some(trace_sigint_state),
         lifecycle_uncaught: RefCell::new(pending_lifecycle_uncaught),

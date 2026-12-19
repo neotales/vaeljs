@@ -76,6 +76,18 @@ pub(crate) fn shutdown(js: &mut deno_core::JsRuntime) {
     }
 }
 
+/// Installs the runtime permission engine and anchored startup cwd into the
+/// filesystem backend before any guest code runs.
+pub(crate) fn configure_backend_permissions(
+    state: &mut OpState,
+    engine: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    startup_cwd: std::path::PathBuf,
+) {
+    if let Some(fs) = state.try_borrow_mut::<FsState>() {
+        fs.backend.set_permissions(engine, startup_cwd);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn resource_table(js: &deno_core::JsRuntime) -> Arc<vaeljs_std::fs::FileResourceTable> {
     Arc::clone(&js.op_state().borrow().borrow::<FsState>().backend.table)
@@ -424,6 +436,11 @@ fn op_vael_fs_submit<'s>(
             Err(error) => return Ok(outcome(scope, Err(error))),
         };
     let result = (|| {
+        // Recheck retained handles against the live engine before queuing
+        // (close stays unconditional inside `check_handle`).
+        if token != 0 {
+            fs.backend.check_handle(token, &op)?;
+        }
         // Acquire on the V8 thread before the job can be queued.
         let lease = if token == 0 {
             None

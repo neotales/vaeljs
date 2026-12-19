@@ -147,6 +147,35 @@ fn err_env<'js>(ctx: &Ctx<'js>, err: &StdEnvError) -> Result<Object<'js>> {
     Ok(obj)
 }
 
+fn err_permission<'js>(ctx: &Ctx<'js>, verb: &'static str) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    define_prop(&obj, "ok", false)?;
+    define_prop(&obj, "name", "Error")?;
+    define_prop(&obj, "code", "VAEL_PERMISSION_DENIED")?;
+    define_prop(&obj, "message", format!("Permission denied: {verb}"))?;
+    Ok(obj)
+}
+
+/// Runtime permission gate for the `vael:os/env` host ops, evaluated in
+/// Rust before the environment store is read or mutated. Returns the
+/// failure outcome object on denial.
+fn check_perm<'js>(
+    ctx: &Ctx<'js>,
+    verb: vaeljs_module_policy::permissions::EnvVerb,
+    key: &str,
+    operation: &str,
+) -> Result<Option<Object<'js>>> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(None);
+    }
+    match crate::perm_state::check_env_snapshot(&snap, verb, key, "vael:os/env", operation) {
+        Ok(()) => Ok(None),
+        Err(denied) => err_permission(ctx, denied.verb.name()).map(Some),
+    }
+}
+
 fn read_strict_string(value: &Value<'_>) -> Option<String> {
     value.as_string().and_then(|s| s.to_string().ok())
 }
@@ -202,6 +231,14 @@ fn host_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        &key,
+        "get",
+    )? {
+        return Ok(err);
+    }
     let val = with_env_store(&ctx, |s| s.get_vael(&key))?;
     ok_result(&ctx, opt_str_to_js(&ctx, val)?)
 }
@@ -213,6 +250,14 @@ fn host_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(val) = args.0.get(1).and_then(read_lossy_string) else {
         return err_type(&ctx, "value must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        &key,
+        "set",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.set_vael(&key, &val))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -224,6 +269,14 @@ fn host_has<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        &key,
+        "has",
+    )? {
+        return Ok(err);
+    }
     let found = with_env_store(&ctx, |s| s.has_vael(&key))?;
     ok_result(&ctx, found)
 }
@@ -232,6 +285,14 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Remove,
+        &key,
+        "remove",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.remove_vael(&key))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -240,7 +301,58 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
 }
 
 fn host_to_object<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let map: Vec<(String, String)> = with_env_store(&ctx, |s| s.to_object_vael())?;
+    // Zero `env:list` permission at all fails closed with a denial instead
+    // of silently returning an empty snapshot.
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            match crate::perm_state::env_list_state_snapshot(&snap) {
+                Ok(vaeljs_module_policy::permissions::PermissionState::Denied) | Err(_) => {
+                    return err_permission(&ctx, "env:list");
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+    let mut map: Vec<(String, String)> = with_env_store(&ctx, |s| s.to_object_vael())?;
+    // Zero listable keys (with a non-empty universe) fails closed too.
+    {
+        let snap = crate::perm_state::snapshot(&ctx);
+        if !snap.fast_path {
+            let candidates: Vec<String> = map.iter().map(|(key, _)| key.clone()).collect();
+            if crate::perm_state::env_list_gate_denied_snapshot(
+                &snap,
+                &candidates,
+                "vael:os/env",
+                "toObject",
+            ) {
+                return err_permission(&ctx, "env:list");
+            }
+        }
+    }
+    // Scoped enumeration: only keys allowed by both `env:list` and
+    // `env:read` are exposed; denied values never reach JS.
+    let snap = crate::perm_state::snapshot(&ctx);
+    if !snap.fast_path {
+        map.retain(|(key, _)| {
+            crate::perm_state::check_env_snapshot(
+                &snap,
+                vaeljs_module_policy::permissions::EnvVerb::List,
+                key,
+                "vael:os/env",
+                "toObject",
+            )
+            .is_ok()
+                && crate::perm_state::check_env_snapshot(
+                    &snap,
+                    vaeljs_module_policy::permissions::EnvVerb::Read,
+                    key,
+                    "vael:os/env",
+                    "toObject",
+                )
+                .is_ok()
+        });
+    }
     let obj = new_null_proto_object(&ctx)?;
     for (k, v) in &map {
         define_prop(&obj, k, v.as_str())?;
@@ -255,6 +367,16 @@ fn host_merge<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Ok(entries) = serde_json::from_str::<Vec<(String, Option<String>)>>(&raw) else {
         return err_type(&ctx, "invalid merge entries");
     };
+    for (key, value) in &entries {
+        let verb = if value.is_some() {
+            vaeljs_module_policy::permissions::EnvVerb::Write
+        } else {
+            vaeljs_module_policy::permissions::EnvVerb::Remove
+        };
+        if let Some(err) = check_perm(&ctx, verb, key, "merge")? {
+            return Ok(err);
+        }
+    }
     let res = with_env_store(&ctx, |s| s.merge_vael(&entries))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -269,6 +391,16 @@ fn host_union<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Ok(entries) = serde_json::from_str::<Vec<(String, Option<String>)>>(&raw) else {
         return err_type(&ctx, "invalid union entries");
     };
+    for (key, value) in &entries {
+        let verb = if value.is_some() {
+            vaeljs_module_policy::permissions::EnvVerb::Write
+        } else {
+            vaeljs_module_policy::permissions::EnvVerb::Remove
+        };
+        if let Some(err) = check_perm(&ctx, verb, key, "union")? {
+            return Ok(err);
+        }
+    }
     let res = with_env_store(&ctx, |s| s.union_vael(&entries))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -276,35 +408,135 @@ fn host_union<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     }
 }
 
-fn convenience_call<'js>(
+fn path_env_key() -> &'static str {
+    if cfg!(windows) { "Path" } else { "PATH" }
+}
+
+/// Convenience-helper candidate selection: authorizes each candidate
+/// key with `env:read` before the memory store is read for it, and
+/// returns the first authorized non-empty value. Denied candidates are
+/// never read; when none is authorized the helper fails closed.
+fn convenience_candidates<'js>(
     ctx: Ctx<'js>,
-    mem_fn: fn(&MemoryEnvStore) -> Option<String>,
+    keys: &[&str],
+    operation: &str,
 ) -> Result<Object<'js>> {
-    let val = with_memory_store(&ctx, |m| mem_fn(m))?;
+    use vaeljs_module_policy::permissions::EnvVerb;
+    let snap = crate::perm_state::snapshot(&ctx);
+    let mut authorized: Vec<bool> = Vec::with_capacity(keys.len());
+    let mut any_authorized = false;
+    for key in keys {
+        let ok = snap.fast_path
+            || crate::perm_state::check_env_snapshot(
+                &snap,
+                EnvVerb::Read,
+                key,
+                "vael:os/env",
+                operation,
+            )
+            .is_ok();
+        any_authorized |= ok;
+        authorized.push(ok);
+    }
+    if !any_authorized {
+        return err_permission(&ctx, "env:read");
+    }
+    let val = with_memory_store(&ctx, |m| {
+        for (key, ok) in keys.iter().zip(authorized.iter()) {
+            if *ok && let Some(value) = m.get(key).filter(|v| !v.is_empty()) {
+                return Some(value);
+            }
+        }
+        None
+    })?;
     ok_result(&ctx, opt_str_to_js(&ctx, val)?)
 }
 
 fn host_home<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(ctx, MemoryEnvStore::home)
+    if !cfg!(windows) {
+        return convenience_candidates(ctx, &["HOME"], "home");
+    }
+    use vaeljs_module_policy::permissions::EnvVerb;
+    let snap = crate::perm_state::snapshot(&ctx);
+    let authorized = |key: &str| {
+        snap.fast_path
+            || crate::perm_state::check_env_snapshot(
+                &snap,
+                EnvVerb::Read,
+                key,
+                "vael:os/env",
+                "home",
+            )
+            .is_ok()
+    };
+    let userprofile_ok = authorized("USERPROFILE");
+    let drive_ok = authorized("HOMEDRIVE");
+    let path_ok = authorized("HOMEPATH");
+    let home_ok = authorized("HOME");
+    if !(userprofile_ok || drive_ok || path_ok || home_ok) {
+        return err_permission(&ctx, "env:read");
+    }
+    let val = with_memory_store(&ctx, |m| {
+        let pick = |key: &str| m.get(key).filter(|v| !v.is_empty());
+        if userprofile_ok && let Some(value) = pick("USERPROFILE") {
+            return Some(value);
+        }
+        if drive_ok
+            && path_ok
+            && let (Some(drive), Some(path)) = (pick("HOMEDRIVE"), pick("HOMEPATH"))
+        {
+            return Some(format!("{drive}{path}"));
+        }
+        if home_ok {
+            return pick("HOME");
+        }
+        None
+    })?;
+    ok_result(&ctx, opt_str_to_js(&ctx, val)?)
 }
 
 fn host_hostname<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(ctx, MemoryEnvStore::hostname)
+    let keys: &[&str] = if cfg!(windows) {
+        &["COMPUTERNAME", "HOSTNAME", "HOST"]
+    } else {
+        &["HOSTNAME", "HOST", "COMPUTERNAME"]
+    };
+    convenience_candidates(ctx, keys, "hostname")
 }
 
 fn host_shell<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(ctx, MemoryEnvStore::shell)
+    let keys: &[&str] = if cfg!(windows) {
+        &["COMSPEC", "SHELL"]
+    } else {
+        &["SHELL", "COMSPEC"]
+    };
+    convenience_candidates(ctx, keys, "shell")
 }
 
 fn host_os<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(ctx, MemoryEnvStore::os)
+    // Each candidate is authorized before it is read: an `OSTYPE`
+    // grant must never disclose `OS`, and vice versa.
+    convenience_candidates(ctx, &["OS", "OSTYPE"], "os")
 }
 
 fn host_user<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(ctx, MemoryEnvStore::user)
+    let keys: &[&str] = if cfg!(windows) {
+        &["USERNAME", "USER", "LOGNAME"]
+    } else {
+        &["USER", "LOGNAME", "USERNAME"]
+    };
+    convenience_candidates(ctx, keys, "user")
 }
 
 fn host_path<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        path_env_key(),
+        "path",
+    )? {
+        return Ok(err);
+    }
     let val = with_memory_store(&ctx, |m| m.path())?;
     ok_result(&ctx, val)
 }
@@ -313,6 +545,14 @@ fn host_set_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(val) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "value must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        path_env_key(),
+        "setPath",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.update_path(|m| m.set_path(&val)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -329,6 +569,16 @@ fn host_split_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
             None => return err_type(&ctx, "value must be a string"),
         },
     };
+    if opt.is_none()
+        && let Some(err) = check_perm(
+            &ctx,
+            vaeljs_module_policy::permissions::EnvVerb::Read,
+            path_env_key(),
+            "splitPath",
+        )?
+    {
+        return Ok(err);
+    }
     let parts = with_memory_store(&ctx, |m| m.split_path(opt.as_deref()))?;
     let arr = Array::new(ctx.clone())?;
     for (idx, part) in parts.iter().enumerate() {
@@ -361,6 +611,14 @@ fn host_prepend_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        path_env_key(),
+        "prependPath",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.update_path(|m| m.prepend_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -372,6 +630,14 @@ fn host_append_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        path_env_key(),
+        "appendPath",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.update_path(|m| m.append_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -383,6 +649,14 @@ fn host_has_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        path_env_key(),
+        "hasPath",
+    )? {
+        return Ok(err);
+    }
     let found = with_memory_store(&ctx, |m| m.has_path(&entry))?;
     ok_result(&ctx, found)
 }
@@ -391,6 +665,14 @@ fn host_remove_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        path_env_key(),
+        "removePath",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| s.update_path(|m| m.remove_path(&entry)))?;
     match res {
         Ok(()) => ok_unit(&ctx),
@@ -405,6 +687,14 @@ fn host_replace_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(new_entry) = args.0.get(1).and_then(read_strict_string) else {
         return err_type(&ctx, "newEntry must be a string");
     };
+    if let Some(err) = check_perm(
+        &ctx,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        path_env_key(),
+        "replacePath",
+    )? {
+        return Ok(err);
+    }
     let res = with_env_store(&ctx, |s| {
         s.update_path(|m| m.replace_path(&old_entry, &new_entry))
     })?;
@@ -610,6 +900,9 @@ fn host_exec_command_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
     let Some(raw) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "invalid command payload");
     };
+    if !crate::perm_state::snapshot(&ctx).fast_path {
+        return err_permission(&ctx, "run:spawn");
+    }
     if command_substitution_unsupported(&ctx) {
         return err_env(
             &ctx,
@@ -655,6 +948,19 @@ fn host_exec_command_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         resolve.call::<_, ()>((json_str,))?;
         return Ok(promise.into_value());
     };
+
+    if !crate::perm_state::snapshot(&ctx).fast_path {
+        let (promise, resolve, _reject) = Promise::new(&ctx)?;
+        let json_str = serde_json::to_string(&json!({
+            "ok": false,
+            "name": "Error",
+            "code": "VAEL_PERMISSION_DENIED",
+            "message": "Permission denied: run:spawn"
+        }))
+        .unwrap_or_default();
+        resolve.call::<_, ()>((json_str,))?;
+        return Ok(promise.into_value());
+    }
 
     if command_substitution_unsupported(&ctx) {
         let (promise, resolve, _reject) = Promise::new(&ctx)?;

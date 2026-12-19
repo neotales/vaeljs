@@ -21,7 +21,34 @@ use deno_core::{OpState, op2, v8};
 
 /// Captures the runtime isolation port from `OpState`: a worker-purpose
 /// environment store, when present, is authoritative for this load.
+/// In checked mode the captured environment is filtered through
+/// `env:read`, and missing permission state fails closed to an empty
+/// environment (the host process environment is never consulted).
 fn capture_runtime(state: &OpState) -> vaeljs_std::config::ConfigRuntime {
+    let perm_fast = state
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .is_some_and(|perm| perm.is_unrestricted_fast_path());
+    if perm_fast {
+        #[cfg(any(
+            feature = "vael-env",
+            feature = "node-compat",
+            feature = "vael-ansi",
+            feature = "vael-fmt"
+        ))]
+        {
+            if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+                return vaeljs_std::config::ConfigRuntime::with_env(store.entries_snapshot());
+            }
+        }
+        return vaeljs_std::config::ConfigRuntime::process();
+    }
+    // Checked (or missing state): isolated, permission-filtered env. A
+    // worker store, when installed, is authoritative (even when empty);
+    // otherwise the process environment entries are the candidate set.
+    #[allow(unused_mut)]
+    let mut entries: Vec<(String, String)> = Vec::new();
+    #[allow(unused_mut)]
+    let mut has_store = false;
     #[cfg(any(
         feature = "vael-env",
         feature = "node-compat",
@@ -30,11 +57,72 @@ fn capture_runtime(state: &OpState) -> vaeljs_std::config::ConfigRuntime {
     ))]
     {
         if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            return vaeljs_std::config::ConfigRuntime::with_env(store.entries_snapshot());
+            entries = store.entries_snapshot();
+            has_store = true;
         }
     }
-    let _ = state;
-    vaeljs_std::config::ConfigRuntime::process()
+    if !has_store {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            entries = vaeljs_std::env::process::to_object().into_iter().collect();
+        }
+    }
+    let _ = has_store;
+    let engine = state
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .map(|perm| std::sync::Arc::clone(&perm.engine));
+    let filtered = match engine {
+        Some(engine) => entries
+            .into_iter()
+            .filter(|(key, _)| {
+                crate::perm_state::check_env(
+                    &engine,
+                    vaeljs_module_policy::permissions::EnvVerb::Read,
+                    key,
+                    "vael:config",
+                    "load",
+                )
+                .is_ok()
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    vaeljs_std::config::ConfigRuntime::with_env(filtered)
+}
+
+/// Whether the JSON load descriptor references any host-file source
+/// (file kinds or any source carrying a `path`). Such backends are not
+/// yet permission-mediated, so checked mode fails closed for them.
+fn config_input_has_host_file_source(input: &str) -> bool {
+    // Fail closed: an unparseable descriptor is treated as a host-file
+    // source so checked mode denies it instead of loading blind.
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
+        return true;
+    };
+    let Some(sources) = parsed.get("sources").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    sources.iter().any(|source| {
+        let Some(obj) = source.as_object() else {
+            return false;
+        };
+        if obj.contains_key("path") {
+            return true;
+        }
+        matches!(
+            obj.get("kind").and_then(|v| v.as_str()),
+            Some("json" | "jsonc" | "yaml" | "toml" | "dotenv" | "keepass" | "file")
+        )
+    })
+}
+
+const CONFIG_PERMISSION_DENIED_ENVELOPE: &str = "{\"ok\":false,\"code\":\"VAEL_PERMISSION_DENIED\",\"message\":\"Permission denied: vael:config host-file sources are not mediated in checked mode\"}";
+
+fn config_checked_host_file_denied(state: &OpState, input: &str) -> bool {
+    let fast = state
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .is_some_and(|perm| perm.is_unrestricted_fast_path());
+    !fast && config_input_has_host_file_source(input)
 }
 
 /// Loads configuration sources described by `input` (JSON) and returns the
@@ -43,6 +131,9 @@ fn capture_runtime(state: &OpState) -> vaeljs_std::config::ConfigRuntime {
 #[op2]
 #[string]
 fn op_vael_config_load(state: &mut OpState, #[string] input: String) -> String {
+    if config_checked_host_file_denied(state, &input) {
+        return CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned();
+    }
     let runtime = capture_runtime(state);
     vaeljs_std::config::load_envelope_with_runtime(&input, &runtime)
 }
@@ -54,6 +145,9 @@ fn op_vael_config_load(state: &mut OpState, #[string] input: String) -> String {
 async fn op_vael_config_load_async(state: Rc<RefCell<OpState>>, #[string] input: String) -> String {
     let runtime = {
         let borrowed = state.borrow();
+        if config_checked_host_file_denied(&borrowed, &input) {
+            return CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned();
+        }
         capture_runtime(&borrowed)
     };
     if tokio::runtime::Handle::try_current().is_ok() {

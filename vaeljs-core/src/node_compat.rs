@@ -73,16 +73,21 @@ use vaeljs_node_core::crypto::scrypt::{
 };
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, FdTable, FsErrorCode, FsNativeWatch, FsStatFs, ReadOptions,
-    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chown, copy_file, cp, exists, lchmod,
-    lchown, link, lstat, lutimes, mkdir_with_mode, open_flag_constants, parse_open_flags, read_dir,
-    read_dir_recursive, read_file, readlink, realpath, remove, rename, stat, statfs, symlink,
-    truncate, utimes, write_file_with_creation_mode,
+    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, chmod_checked_nofollow, chown,
+    chown_checked_nofollow, copy_file, copy_file_checked_nofollow, cp, exists, lchmod, lchown,
+    link, link_checked_nofollow, lstat, lutimes, mkdir_checked_nofollow, mkdir_with_mode,
+    open_flag_constants, parse_open_flags, read_dir, read_dir_checked_nofollow, read_dir_recursive,
+    read_dir_recursive_checked_nofollow, read_file, read_file_checked_nofollow, readlink, realpath,
+    remove, remove_checked_nofollow, rename, rename_checked_nofollow, stat, stat_checked_nofollow,
+    statfs, symlink, symlink_checked_nofollow, truncate, truncate_checked_nofollow,
+    unlink_checked_nofollow, utimes, utimes_checked_nofollow, write_file_checked_nofollow,
+    write_file_with_creation_mode,
 };
 #[cfg(feature = "npm")]
 use vaeljs_node_core::helpers::NPM_VIRTUAL_AGGREGATE_READ_BYTES;
 use vaeljs_node_core::helpers::{
-    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkstemp, node_error_code_str,
-    random_uuid, timing_safe_equal,
+    DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, mkdtemp_checked, mkstemp,
+    mkstemp_checked, node_error_code_str, random_uuid, timing_safe_equal,
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpu_infos as os_cpu_infos, cpus_count, dev_null,
@@ -1045,6 +1050,9 @@ enum WatchTargetSnap {
 
 struct WatchState {
     path: PathBuf,
+    /// The anchored canonical path authorized at creation (`fs:watch`),
+    /// rechecked against the live engine on every poll.
+    canonical_path: PathBuf,
     recursive: bool,
     snapshot: WatchTargetSnap,
     // NFS-05: kernel-backed watcher on Linux (`inotify`); `None` falls
@@ -2702,7 +2710,170 @@ fn op_node_process_chdir(state: &mut OpState, #[string] dir: String) -> Result<(
             "process.chdir() is not supported in workers",
         ));
     }
+    // In checked mode `chdir` is a privileged control effect: gate it on
+    // `sys:control` for the `cwd` resource instead of silently rebasing
+    // the process working directory under anchored relative paths.
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => {}
+        Some(perm) => {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            crate::perm_state::check_sys(
+                &engine,
+                vaeljs_module_policy::permissions::SysVerb::Control,
+                "cwd",
+                "chdir",
+                "node:process",
+                "process.chdir",
+            )
+            .map_err(|denied| {
+                NodeOpError::new(
+                    "Error",
+                    Some("ERR_ACCESS_DENIED"),
+                    format!("Permission denied: {}", denied.verb.name()),
+                )
+            })?;
+        }
+        // Missing permission state fails closed.
+        None => {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: sys:control",
+            ));
+        }
+    }
     chdir(dir).map_err(NodeOpError::from_core)
+}
+
+/// Runtime permission gate for `node:process` env access. Denials use the
+/// Node error code `ERR_ACCESS_DENIED` (never the Vael spelling).
+fn check_node_env(
+    state: &OpState,
+    verb: vaeljs_module_policy::permissions::EnvVerb,
+    key: &str,
+    operation: &str,
+) -> Result<(), NodeOpError> {
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        // Missing permission state fails closed.
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            format!(
+                "Permission denied: {}",
+                vaeljs_module_policy::permissions::Verb::Env(verb).name()
+            ),
+        ));
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(());
+    }
+    crate::perm_state::check_env(&perm.engine, verb, key, "node:process", operation).map_err(
+        |denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        },
+    )
+}
+
+#[op2(fast)]
+fn op_node_process_env_gate(
+    state: &mut OpState,
+    #[string] key: String,
+    #[string] verb: &str,
+) -> Result<bool, NodeOpError> {
+    let verb = match verb {
+        "read" => vaeljs_module_policy::permissions::EnvVerb::Read,
+        "list" => vaeljs_module_policy::permissions::EnvVerb::List,
+        "write" => vaeljs_module_policy::permissions::EnvVerb::Write,
+        "remove" => vaeljs_module_policy::permissions::EnvVerb::Remove,
+        _ => {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: env:unknown",
+            ));
+        }
+    };
+    check_node_env(state, verb, &key, "process.env")?;
+    Ok(true)
+}
+
+/// Aggregate `env:list` gate for `process.env` enumeration: zero list
+/// permission at all throws instead of silently yielding no keys.
+#[op2(fast)]
+fn op_node_process_env_list_gate(state: &mut OpState) -> Result<bool, NodeOpError> {
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: env:list",
+        ));
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(true);
+    }
+    let engine = std::sync::Arc::clone(&perm.engine);
+    let cwd = perm.startup_cwd.clone();
+    // Candidate keys from the same sources as the entries snapshot:
+    // zero listable candidates (with a non-empty universe) also fails
+    // closed, so a read-only surface cannot enumerate at all.
+    let candidates: Vec<String> =
+        if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            store
+                .process_entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        } else if let Some(process) = state.try_borrow::<NodeProcessState>()
+            && let Some(env) = process.env.as_ref()
+        {
+            env.keys().cloned().collect()
+        } else {
+            env_entries().into_iter().map(|(key, _)| key).collect()
+        };
+    if crate::perm_state::env_list_gate_denied(
+        &engine,
+        &cwd,
+        &candidates,
+        "node:process",
+        "process.env",
+    ) {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: env:list",
+        ));
+    }
+    Ok(true)
+}
+
+/// Shared direct per-key env read: checks only `env:read` on this
+/// single key and reads it straight from the env store.
+fn node_process_env_get_impl(
+    state: &mut OpState,
+    key: &str,
+) -> Result<Option<String>, NodeOpError> {
+    check_node_env(
+        state,
+        vaeljs_module_policy::permissions::EnvVerb::Read,
+        key,
+        "process.env",
+    )?;
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return Ok(store.process_get(key));
+    }
+    if let Some(process) = state.try_borrow::<NodeProcessState>()
+        && let Some(env) = process.env.as_ref()
+    {
+        return Ok(env.get(key).cloned());
+    }
+    if key.is_empty() || key.contains('\0') || key.contains('=') {
+        return Ok(None);
+    }
+    env_get(key).map_err(NodeOpError::from_core)
 }
 
 #[op2]
@@ -2711,18 +2882,20 @@ fn op_node_process_env_get(
     state: &mut OpState,
     #[string] key: String,
 ) -> Result<Option<String>, NodeOpError> {
-    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        return Ok(store.process_get(&key));
-    }
-    if let Some(process) = state.try_borrow::<NodeProcessState>()
-        && let Some(env) = process.env.as_ref()
-    {
-        return Ok(env.get(&key).cloned());
-    }
-    if key.is_empty() || key.contains('\0') || key.contains('=') {
-        return Ok(None);
-    }
-    env_get(&key).map_err(NodeOpError::from_core)
+    node_process_env_get_impl(state, &key)
+}
+
+/// Direct per-key read for `process.env` cache misses: checks only
+/// `env:read` on this single key and reads it straight from the env
+/// store, so a read-only grant without `env:list` still resolves
+/// `process.env.KEY` (the filtered snapshot cache cannot serve it).
+#[op2]
+#[string]
+fn op_node_process_env_get_one(
+    state: &mut OpState,
+    #[string] key: String,
+) -> Result<Option<String>, NodeOpError> {
+    node_process_env_get_impl(state, &key)
 }
 
 #[op2(fast)]
@@ -2731,6 +2904,12 @@ fn op_node_process_env_set(
     #[string] key: &str,
     #[string] value: &str,
 ) -> Result<bool, NodeOpError> {
+    check_node_env(
+        state,
+        vaeljs_module_policy::permissions::EnvVerb::Write,
+        key,
+        "process.env",
+    )?;
     if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
         store
             .process_set(key, value)
@@ -2741,31 +2920,71 @@ fn op_node_process_env_set(
 }
 
 #[op2(fast)]
-fn op_node_process_env_delete(state: &mut OpState, #[string] key: &str) -> bool {
+fn op_node_process_env_delete(
+    state: &mut OpState,
+    #[string] key: &str,
+) -> Result<bool, NodeOpError> {
+    check_node_env(
+        state,
+        vaeljs_module_policy::permissions::EnvVerb::Remove,
+        key,
+        "process.env",
+    )?;
     if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
         store.process_delete(key);
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 #[op2]
 #[serde]
 fn op_node_process_env_entries(state: &mut OpState) -> Vec<(String, String)> {
-    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-        return store.process_entries();
+    let mut entries: Vec<(String, String)> =
+        if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            store.process_entries()
+        } else if let Some(process) = state.try_borrow::<NodeProcessState>()
+            && let Some(env) = process.env.as_ref()
+        {
+            let mut entries: Vec<(String, String)> = env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            entries
+        } else {
+            env_entries()
+        };
+    // Scoped enumeration for the JS snapshot cache: only keys allowed by
+    // both `env:list` and `env:read` are exposed, so a denied value can
+    // never be served from the cache after a revocation.
+    // Missing permission state fails closed (no entries exposed).
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        None => return Vec::new(),
+        Some(perm) if perm.is_unrestricted_fast_path() => {}
+        Some(perm) => {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            entries.retain(|(key, _)| {
+                crate::perm_state::check_env(
+                    &engine,
+                    vaeljs_module_policy::permissions::EnvVerb::List,
+                    key,
+                    "node:process",
+                    "process.env",
+                )
+                .is_ok()
+                    && crate::perm_state::check_env(
+                        &engine,
+                        vaeljs_module_policy::permissions::EnvVerb::Read,
+                        key,
+                        "node:process",
+                        "process.env",
+                    )
+                    .is_ok()
+            });
+        }
     }
-    if let Some(process) = state.try_borrow::<NodeProcessState>()
-        && let Some(env) = process.env.as_ref()
-    {
-        let mut entries: Vec<(String, String)> = env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        return entries;
-    }
-    env_entries()
+    entries
 }
 
 #[op2]
@@ -2895,10 +3114,22 @@ fn op_node_process_hrtime_parts() -> (u64, u64) {
 #[op2]
 #[serde]
 fn op_node_process_env_version(state: &mut OpState) -> u64 {
-    state
+    let store_version = state
         .try_borrow::<crate::runtime::WorkerEnvStore>()
         .map(|store| store.version())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // Fold the permission revision in so a `revokeSync` invalidates the JS
+    // snapshot cache in `events.js` even when the store itself is unchanged.
+    let revision = state
+        .try_borrow::<crate::perm_state::PermissionRuntimeState>()
+        .map_or(0, |perm| {
+            if perm.is_unrestricted_fast_path() {
+                0
+            } else {
+                perm.engine.revision()
+            }
+        });
+    store_version.wrapping_add(revision.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 #[op2(fast)]
@@ -4115,6 +4346,170 @@ fn op_node_fs_is_npm_path(#[string] path: &str) -> bool {
     vaeljs_node_core::url::npm_fs_path(path).is_some()
 }
 
+/// Rust permission gate consulted by the trusted `node:fs` facade before
+/// it delegates to any host filesystem op. Returns `true` when allowed
+/// (always on the sealed `allow_all` fast path) and throws
+/// `ERR_ACCESS_DENIED` before any I/O when the engine denies the verb.
+/// Host paths are resolved through the anchored checked resolver
+/// (rejecting `..`, NUL bytes, and symlink components) in Rust.
+#[op2(fast)]
+fn op_node_fs_permission_gate(
+    state: &mut OpState,
+    #[string] path: String,
+    #[string] verb: &str,
+    #[string] namespace: &str,
+    follow_leaf_allowed: bool,
+) -> Result<bool, NodeOpError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        // Missing permission state fails closed.
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(true);
+    }
+    let verb = match verb {
+        "read" => FsVerb::Read,
+        "list" => FsVerb::List,
+        "write" => FsVerb::Write,
+        "remove" => FsVerb::Remove,
+        "metadata" => FsVerb::Metadata,
+        "link" => FsVerb::Link,
+        "watch" => FsVerb::Watch,
+        _ => {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:unknown",
+            ));
+        }
+    };
+    let result = if namespace == "npm" {
+        crate::perm_state::check_fs_npm(&perm.engine, verb, &path, "node:fs", "fsPermissionGate")
+    } else if namespace == "virtual" {
+        crate::perm_state::check_fs_virtual(
+            &perm.engine,
+            verb,
+            &path,
+            "node:fs",
+            "fsPermissionGate",
+        )
+    } else {
+        let base = perm.startup_cwd.clone();
+        crate::perm_state::check_fs_host_checked(
+            &perm.engine,
+            &base,
+            verb,
+            &path,
+            follow_leaf_allowed,
+            "node:fs",
+            "fsPermissionGate",
+        )
+        .map(|_| ())
+    };
+    result.map(|()| true).map_err(|denied| {
+        NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            format!("Permission denied: {}", denied.verb.name()),
+        )
+    })
+}
+
+/// Retained-descriptor gate for `node:fs` fd operations: rechecks the
+/// descriptor's tagged authorized path against the live engine on every
+/// read/write/stat/truncate/chmod/chown/utimes operation (close is not
+/// gated here). Unknown/stdio/virtual descriptors are not host paths and
+/// pass through.
+#[op2(fast)]
+fn op_node_fs_permission_gate_fd(
+    state: &mut OpState,
+    fd: f64,
+    #[string] verb: &str,
+) -> Result<bool, NodeOpError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    let Some(perm) = state.try_borrow::<crate::perm_state::PermissionRuntimeState>() else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    if perm.is_unrestricted_fast_path() {
+        return Ok(true);
+    }
+    let fd = parse_nonneg_u32(fd, "fd")?;
+    let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    let Some((path, readable, writable)) = fd_table.path_info(fd) else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            "Permission denied: fs:read",
+        ));
+    };
+    let path_text = path.to_string_lossy().into_owned();
+    let base = perm.startup_cwd.clone();
+    let engine = std::sync::Arc::clone(&perm.engine);
+    let check = |verb: FsVerb| {
+        crate::perm_state::check_fs_host_checked(
+            &engine,
+            &base,
+            verb,
+            &path_text,
+            true,
+            "node:fs",
+            "fsPermissionGateFd",
+        )
+        .map(|_| ())
+        .map_err(|denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })
+    };
+    match verb {
+        "read" => {
+            if !readable {
+                return Err(NodeOpError::new(
+                    "Error",
+                    Some("ERR_ACCESS_DENIED"),
+                    "Permission denied: fs:read",
+                ));
+            }
+            check(FsVerb::Read)?;
+        }
+        "write" => {
+            if !writable {
+                return Err(NodeOpError::new(
+                    "Error",
+                    Some("ERR_ACCESS_DENIED"),
+                    "Permission denied: fs:write",
+                ));
+            }
+            check(FsVerb::Write)?;
+        }
+        "metadata" => check(FsVerb::Metadata)?,
+        "truncate" => {
+            check(FsVerb::Write)?;
+            check(FsVerb::Metadata)?;
+        }
+        _ => {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:unknown",
+            ));
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "npm")]
 #[op2]
 #[buffer]
@@ -4174,13 +4569,20 @@ fn rm_impl(path: &str, recursive: bool, force: bool) -> Result<(), NodeOpError> 
 
 fn open_in_table(
     fd_table: &Arc<FdTable>,
-    path: &str,
+    path: &std::path::Path,
     flags: u32,
     mode: u32,
+    checked: bool,
 ) -> Result<u32, NodeOpError> {
-    fd_table
-        .open(path, flags, mode)
-        .map_err(NodeOpError::from_fs)
+    if checked {
+        fd_table
+            .open_checked_nofollow(path, flags, mode)
+            .map_err(NodeOpError::from_fs)
+    } else {
+        fd_table
+            .open(path, flags, mode)
+            .map_err(NodeOpError::from_fs)
+    }
 }
 
 fn close_in_table(fd_table: &Arc<FdTable>, fd: u32) -> Result<(), NodeOpError> {
@@ -4216,16 +4618,375 @@ fn map_readdir_recursive(path: &str) -> Result<Vec<RecursiveDirEntryDto>, NodeOp
         .collect())
 }
 
+/// Checked-mode `readdir`: entries come from the pinned no-follow
+/// directory descriptor, never a path re-open.
+fn map_readdir_entries_checked(path: &str) -> Result<Vec<DirEntryDto>, NodeOpError> {
+    let entries =
+        read_dir_checked_nofollow(std::path::Path::new(path)).map_err(NodeOpError::from_fs)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| DirEntryDto {
+            name: e.name,
+            parent_path: path.to_owned(),
+            is_file: e.is_file,
+            is_directory: e.is_directory,
+            is_symbolic_link: e.is_symlink,
+        })
+        .collect())
+}
+
+/// Checked-mode recursive `readdir` through pinned descriptors.
+fn map_readdir_recursive_checked(path: &str) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    let entries = read_dir_recursive_checked_nofollow(std::path::Path::new(path))
+        .map_err(NodeOpError::from_fs)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| RecursiveDirEntryDto {
+            name: e.name,
+            relative_path: e.relative_path,
+            parent_path: e.parent_path,
+            is_file: e.is_file,
+            is_directory: e.is_directory,
+            is_symbolic_link: e.is_symlink,
+        })
+        .collect())
+}
+
+/// Snapshot of the runtime permission state for `node:fs` Rust ops.
+/// `checked` is false only on the sealed unrestricted fast path; a
+/// missing state is checked with no engine (fail closed).
+#[derive(Clone)]
+struct NodeFsPermSnapshot {
+    engine: Option<std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>>,
+    cwd: std::path::PathBuf,
+    checked: bool,
+}
+
+fn node_fs_perm_snapshot(state: &OpState) -> NodeFsPermSnapshot {
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if !perm.is_unrestricted_fast_path() => NodeFsPermSnapshot {
+            engine: Some(std::sync::Arc::clone(&perm.engine)),
+            cwd: perm.startup_cwd.clone(),
+            checked: true,
+        },
+        Some(_) => NodeFsPermSnapshot {
+            engine: None,
+            cwd: crate::perm_state::startup_cwd_fallback(),
+            checked: false,
+        },
+        None => NodeFsPermSnapshot {
+            engine: None,
+            cwd: crate::perm_state::startup_cwd_fallback(),
+            checked: true,
+        },
+    }
+}
+
+impl NodeFsPermSnapshot {
+    fn check(
+        &self,
+        verb: vaeljs_module_policy::permissions::FsVerb,
+        path: &str,
+        follow_leaf_allowed: bool,
+    ) -> Result<std::path::PathBuf, NodeOpError> {
+        if !self.checked {
+            return Ok(std::path::PathBuf::from(path));
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!(
+                    "Permission denied: {}",
+                    vaeljs_module_policy::permissions::Verb::Fs(verb).name()
+                ),
+            ));
+        };
+        crate::perm_state::check_fs_host_checked(
+            engine,
+            &self.cwd,
+            verb,
+            path,
+            follow_leaf_allowed,
+            "node:fs",
+            "fsPermissionGate",
+        )
+        .map_err(|denied| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {}", denied.verb.name()),
+            )
+        })
+    }
+    fn visible(&self, child: &str, is_directory: bool) -> bool {
+        use vaeljs_module_policy::permissions::FsVerb;
+        if !self.checked {
+            return true;
+        }
+        self.check(FsVerb::List, child, false).is_ok()
+            && (is_directory || self.check(FsVerb::Read, child, false).is_ok())
+    }
+    /// Directory `renameat` relocates a subtree atomically, beyond
+    /// per-descendant authorization during the move. Fail closed
+    /// unless the whole source-tree scope is provably granted.
+    fn ensure_directory_rename_atomic(&self, src: &std::path::Path) -> Result<(), NodeOpError> {
+        use vaeljs_module_policy::permissions::{PermissionDomain, PermissionState};
+        if !self.checked {
+            return Ok(());
+        }
+        let denied = || {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                "Permission denied: fs:remove".to_owned(),
+            )
+        };
+        let Ok(meta) = std::fs::symlink_metadata(src) else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(denied());
+        };
+        let selector = format!("tree:{}", src.to_string_lossy());
+        match engine.query(PermissionDomain::Fs, None, Some(&selector), &self.cwd) {
+            Ok(PermissionState::Granted) => Ok(()),
+            _ => Err(denied()),
+        }
+    }
+    /// Retained-descriptor revocation check enforced inside the Rust fd
+    /// ops themselves (not only via the JS gate): rechecks the
+    /// descriptor's tagged anchored path against the live engine.
+    /// Fails closed when the descriptor carries no tagged path in
+    /// checked mode.
+    fn check_fd(&self, fd_table: &FdTable, fd: u32, verb: &str) -> Result<(), NodeOpError> {
+        use vaeljs_module_policy::permissions::FsVerb;
+        if !self.checked {
+            return Ok(());
+        }
+        let denied = |verb_name: &str| {
+            NodeOpError::new(
+                "Error",
+                Some("ERR_ACCESS_DENIED"),
+                format!("Permission denied: {verb_name}"),
+            )
+        };
+        let Some((path, readable, writable)) = fd_table.path_info(fd) else {
+            return Err(denied("fs:read"));
+        };
+        let path_text = path.to_string_lossy().into_owned();
+        match verb {
+            "read" | "stat" => {
+                if verb == "read" && !readable {
+                    return Err(denied("fs:read"));
+                }
+                self.check(FsVerb::Read, &path_text, true).map(|_| ())
+            }
+            "write" => {
+                if !writable {
+                    return Err(denied("fs:write"));
+                }
+                self.check(FsVerb::Write, &path_text, true).map(|_| ())
+            }
+            "metadata" => self.check(FsVerb::Metadata, &path_text, true).map(|_| ()),
+            "truncate" => {
+                if !writable {
+                    return Err(denied("fs:write"));
+                }
+                self.check(FsVerb::Write, &path_text, true)?;
+                self.check(FsVerb::Metadata, &path_text, true).map(|_| ())
+            }
+            _ => Err(denied("fs:read")),
+        }
+    }
+}
+
+fn filter_dir_entries(snap: &NodeFsPermSnapshot, entries: Vec<DirEntryDto>) -> Vec<DirEntryDto> {
+    if !snap.checked {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let child = std::path::Path::new(&entry.parent_path).join(&entry.name);
+            snap.visible(&child.to_string_lossy(), entry.is_directory)
+        })
+        .collect()
+}
+
+fn filter_recursive_entries(
+    snap: &NodeFsPermSnapshot,
+    root: &str,
+    entries: Vec<RecursiveDirEntryDto>,
+) -> Vec<RecursiveDirEntryDto> {
+    if !snap.checked {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let child = std::path::Path::new(root).join(&entry.relative_path);
+            snap.visible(&child.to_string_lossy(), entry.is_directory)
+        })
+        .collect()
+}
+
+/// Pre-authorizes every descendant of a recursive source tree before
+/// any mutation, refusing symlinks and denied descendants. `cp` checks
+/// List (directories) + Read on sources and Write on counterparts;
+/// `rm` checks Remove on every descendant; `move`/`rename` check
+/// Read + Remove on sources and Write on counterparts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeTreePrewalkMode {
+    Cp,
+    Rm,
+    Move,
+}
+
+fn node_tree_prewalk(
+    snap: &NodeFsPermSnapshot,
+    src: &std::path::Path,
+    dest: Option<&std::path::Path>,
+    mode: NodeTreePrewalkMode,
+) -> Result<(), NodeOpError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    if !snap.checked {
+        return Ok(());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        // Enumerate from the pinned no-follow descriptor; the
+        // mutation that follows re-pins every level.
+        let entries = read_dir_checked_nofollow(&dir).map_err(NodeOpError::from_fs)?;
+        for entry in entries {
+            if entry.is_symlink {
+                return Err(NodeOpError::new(
+                    "Error",
+                    Some("ERR_ACCESS_DENIED"),
+                    "Permission denied: fs:read",
+                ));
+            }
+            let child = dir.join(&entry.name);
+            let is_dir = entry.is_directory;
+            let child_text = child.to_string_lossy().into_owned();
+            match mode {
+                NodeTreePrewalkMode::Cp => {
+                    if is_dir {
+                        snap.check(FsVerb::List, &child_text, false)?;
+                    }
+                    snap.check(FsVerb::Read, &child_text, false)?;
+                }
+                NodeTreePrewalkMode::Rm => {
+                    snap.check(FsVerb::Remove, &child_text, false)?;
+                }
+                NodeTreePrewalkMode::Move => {
+                    snap.check(FsVerb::Read, &child_text, false)?;
+                    snap.check(FsVerb::Remove, &child_text, false)?;
+                }
+            }
+            if let Some(dest) = dest {
+                let rel = child.strip_prefix(src).unwrap_or(&child);
+                let counterpart = dest.join(rel);
+                snap.check(FsVerb::Write, &counterpart.to_string_lossy(), false)?;
+            }
+            if is_dir {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn node_cp_prewalk(
+    snap: &NodeFsPermSnapshot,
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), NodeOpError> {
+    node_tree_prewalk(snap, src, Some(dest), NodeTreePrewalkMode::Cp)
+}
+
+fn node_rm_prewalk(snap: &NodeFsPermSnapshot, src: &std::path::Path) -> Result<(), NodeOpError> {
+    node_tree_prewalk(snap, src, None, NodeTreePrewalkMode::Rm)
+}
+
+fn node_move_prewalk(
+    snap: &NodeFsPermSnapshot,
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<(), NodeOpError> {
+    node_tree_prewalk(snap, src, Some(dest), NodeTreePrewalkMode::Move)
+}
+
+/// Checks a symlink target for `node:fs` symlink creation in checked
+/// mode: resolved against the link's parent directory, rejecting `..`
+/// and requiring Read + Link on the resolved target.
+fn node_symlink_target_check(
+    snap: &NodeFsPermSnapshot,
+    target: &str,
+    dest_resolved: &std::path::Path,
+) -> Result<(), NodeOpError> {
+    use vaeljs_module_policy::permissions::FsVerb;
+    if !snap.checked {
+        return Ok(());
+    }
+    let parent = dest_resolved
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let target_abs = if std::path::Path::new(target).is_absolute() {
+        target.to_owned()
+    } else {
+        parent.join(target).to_string_lossy().into_owned()
+    };
+    let resolved = crate::perm_state::resolve_checked_host_path(
+        &parent,
+        &target_abs,
+        FsVerb::Read,
+        false,
+        "symlink",
+    )
+    .map_err(|denied| {
+        NodeOpError::new(
+            "Error",
+            Some("ERR_ACCESS_DENIED"),
+            format!("Permission denied: {}", denied.verb.name()),
+        )
+    })?;
+    let target_text = resolved.to_string_lossy().into_owned();
+    snap.check(FsVerb::Read, &target_text, false)?;
+    snap.check(FsVerb::Link, &target_text, false)?;
+    Ok(())
+}
+
 #[op2]
 #[buffer]
-fn op_node_fs_read_file_sync(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
-    read_file(
-        path,
-        ReadOptions {
-            max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
-        },
-    )
-    .map_err(NodeOpError::from_fs)
+fn op_node_fs_read_file_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<Vec<u8>, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
+    let options = ReadOptions {
+        max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
+    };
+    if snap.checked {
+        read_file_checked_nofollow(&resolved, options).map_err(NodeOpError::from_fs)
+    } else {
+        read_file(resolved, options).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
@@ -4238,6 +4999,13 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     mode: u32,
     #[serde] opts: WriteFileOptsDto,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+
     let bytes = read_v8_bytes(
         scope,
         pristine_view_validators(state),
@@ -4251,91 +5019,286 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         truncate: opts.truncate.unwrap_or(true),
         open_flags: opts.open_flags.unwrap_or(0),
     };
-    write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        write_file_checked_nofollow(&resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+    } else {
+        write_file_with_creation_mode(resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
-fn op_node_fs_exists_sync(#[string] path: String) -> Result<bool, NodeOpError> {
+fn op_node_fs_exists_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<bool, NodeOpError> {
+    let path = node_fs_perm_snapshot(state)
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     exists(path).map_err(NodeOpError::from_fs)
 }
 
 #[op2]
 #[serde]
-fn op_node_fs_stat_sync(#[string] path: String, follow: bool) -> Result<StatDto, NodeOpError> {
-    let info = if follow {
-        stat(path).map_err(NodeOpError::from_fs)?
+fn op_node_fs_stat_sync(
+    state: &mut OpState,
+    #[string] path: String,
+    follow: bool,
+) -> Result<StatDto, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    let info = if snap.checked {
+        stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?
+    } else if follow {
+        stat(resolved).map_err(NodeOpError::from_fs)?
     } else {
-        lstat(path).map_err(NodeOpError::from_fs)?
+        lstat(resolved).map_err(NodeOpError::from_fs)?
     };
     Ok(StatDto::from(info))
 }
 
 #[op2]
 #[serde]
-fn op_node_fs_readdir_sync(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
-    map_readdir_entries(&path)
+fn op_node_fs_readdir_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<Vec<DirEntryDto>, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    // Rust-side anchored resolution (rejects `..`/symlinks) in checked mode.
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let entries = if snap.checked {
+        map_readdir_entries_checked(&resolved.to_string_lossy())?
+    } else {
+        map_readdir_entries(&resolved.to_string_lossy())?
+    };
+    Ok(filter_dir_entries(&snap, entries))
 }
 
 #[op2]
 #[serde]
 fn op_node_fs_readdir_recursive_sync(
+    state: &mut OpState,
     #[string] path: String,
 ) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
-    map_readdir_recursive(&path)
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let entries = if snap.checked {
+        map_readdir_recursive_checked(&resolved.to_string_lossy())?
+    } else {
+        map_readdir_recursive(&resolved.to_string_lossy())?
+    };
+    Ok(filter_recursive_entries(
+        &snap,
+        &resolved.to_string_lossy(),
+        entries,
+    ))
 }
 
 #[op2(fast)]
 fn op_node_fs_utimes_sync(
+    state: &mut OpState,
     #[string] path: String,
     atime: f64,
     mtime: f64,
 ) -> Result<(), NodeOpError> {
-    utimes(path, atime, mtime).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+
+    if snap.checked {
+        utimes_checked_nofollow(&resolved, atime, mtime, true).map_err(NodeOpError::from_fs)
+    } else {
+        utimes(resolved, atime, mtime).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
 fn op_node_fs_mkdir_sync(
+    state: &mut OpState,
     #[string] path: String,
     recursive: bool,
     mode: u32,
 ) -> Result<(), NodeOpError> {
-    mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    if snap.checked {
+        mkdir_checked_nofollow(&resolved, recursive, Some(mode & 0o7777))
+            .map_err(NodeOpError::from_fs)
+    } else {
+        mkdir_with_mode(
+            resolved.to_string_lossy().into_owned(),
+            recursive,
+            Some(mode & 0o7777),
+        )
+        .map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
 fn op_node_fs_rm_sync(
+    state: &mut OpState,
     #[string] path: String,
     recursive: bool,
     force: bool,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if recursive {
+        node_rm_prewalk(&snap, &resolved)?;
+    }
+    if snap.checked {
+        return match remove_checked_nofollow(&resolved, RemoveOptions { recursive }) {
+            Ok(()) => Ok(()),
+            Err(error) if force && error.code() == FsErrorCode::NotFound => Ok(()),
+            Err(error) => Err(NodeOpError::from_fs(error)),
+        };
+    }
+    let path = resolved.to_string_lossy().into_owned();
+
     rm_impl(&path, recursive, force)
 }
 
 #[op2(fast)]
-fn op_node_fs_unlink_sync(#[string] path: String) -> Result<(), NodeOpError> {
-    unlink_impl(&path)
+fn op_node_fs_unlink_sync(state: &mut OpState, #[string] path: String) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if snap.checked {
+        if stat_checked_nofollow(&resolved, false)
+            .map(|info| info.is_directory)
+            .unwrap_or(false)
+        {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("EISDIR"),
+                "illegal operation on a directory, unlink",
+            ));
+        }
+        return unlink_checked_nofollow(&resolved).map_err(NodeOpError::from_fs);
+    }
+    unlink_impl(&resolved.to_string_lossy())
 }
 
 #[op2(fast)]
 fn op_node_fs_rename_sync(
+    state: &mut OpState,
     #[string] old_path: String,
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
-    rename(old_path, new_path).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let src_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &old_path,
+        true,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &old_path,
+        true,
+    )?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &new_path,
+        true,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &new_path,
+        true,
+    )?;
+    node_move_prewalk(&snap, &src_resolved, &dest_resolved)?;
+    snap.ensure_directory_rename_atomic(&src_resolved)?;
+    if snap.checked {
+        rename_checked_nofollow(&src_resolved, &dest_resolved).map_err(NodeOpError::from_fs)
+    } else {
+        rename(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+        )
+        .map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
 fn op_node_fs_copy_file_sync(
+    state: &mut OpState,
     #[string] src: String,
     #[string] dest: String,
     overwrite: bool,
 ) -> Result<(), NodeOpError> {
-    copy_file(src, dest, CopyOptions { overwrite }).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    if overwrite {
+        snap.check(
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest,
+            false,
+        )?;
+    }
+    if snap.checked {
+        copy_file_checked_nofollow(&src_resolved, &dest_resolved, CopyOptions { overwrite })
+            .map_err(NodeOpError::from_fs)
+    } else {
+        copy_file(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+            CopyOptions { overwrite },
+        )
+        .map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 #[string]
-fn op_node_fs_realpath_sync(#[string] path: String) -> Result<String, NodeOpError> {
+fn op_node_fs_realpath_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<String, NodeOpError> {
+    let path = node_fs_perm_snapshot(state)
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     realpath(path)
         .map_err(NodeOpError::from_fs)
         .and_then(path_to_string)
@@ -4343,10 +5306,27 @@ fn op_node_fs_realpath_sync(#[string] path: String) -> Result<String, NodeOpErro
 
 #[op2]
 #[string]
-fn op_node_fs_mkdtemp_sync(#[string] prefix: String) -> Result<String, NodeOpError> {
-    mkdtemp(&prefix)
-        .map_err(NodeOpError::from_core)
-        .and_then(path_to_string)
+fn op_node_fs_mkdtemp_sync(
+    state: &mut OpState,
+    #[string] prefix: String,
+) -> Result<String, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let prefix = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &prefix,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
+    if snap.checked {
+        mkdtemp_checked(&prefix)
+    } else {
+        mkdtemp(&prefix)
+    }
+    .map_err(NodeOpError::from_core)
+    .and_then(path_to_string)
 }
 
 /// Converts a `mkstemp` result to its DTO; when the path cannot be
@@ -4376,8 +5356,22 @@ fn op_node_fs_mkstemp_sync(
     state: &mut OpState,
     #[string] prefix: String,
 ) -> Result<MkstempDto, NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let prefix = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &prefix,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table))
+    if snap.checked {
+        mkstemp_result(&fd_table, mkstemp_checked(&prefix, &fd_table))
+    } else {
+        mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table))
+    }
 }
 
 #[op2]
@@ -4432,8 +5426,37 @@ fn op_node_fs_open_sync<'s, 'i>(
             "flags must be a string or non-negative integer",
         ));
     };
+    let snap = node_fs_perm_snapshot(state);
+    let flag_value = |name: &str| {
+        open_flag_constants()
+            .into_iter()
+            .find(|(n, _)| n == &name)
+            .map_or(0, |(_, v)| v)
+    };
+    let accmode = parsed_flags & 3;
+    let readable = accmode == 0 || accmode == 2;
+    let writable = accmode == 1
+        || accmode == 2
+        || (parsed_flags & flag_value("O_CREAT")) != 0
+        || (parsed_flags & flag_value("O_TRUNC")) != 0
+        || (parsed_flags & flag_value("O_APPEND")) != 0;
+    use vaeljs_module_policy::permissions::FsVerb;
+    let resolved = if readable && !writable {
+        snap.check(FsVerb::Read, &path, false)?
+    } else if writable && !readable {
+        snap.check(FsVerb::Write, &path, false)?
+    } else {
+        snap.check(FsVerb::Read, &path, false)?;
+        snap.check(FsVerb::Write, &path, false)?
+    };
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
-    open_in_table(&fd_table, &path, parsed_flags, parsed_mode)
+    open_in_table(
+        &fd_table,
+        &resolved,
+        parsed_flags,
+        parsed_mode,
+        snap.checked,
+    )
 }
 
 #[op2]
@@ -4461,6 +5484,7 @@ fn op_node_fs_read_sync<'s, 'i>(
     // non-shared store cannot shrink underneath the slice.
     let slice = v8_store_slice_mut(&store, offset, end)?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "read")?;
     let n = fd_table
         .read(fd, slice, pos)
         .map_err(NodeOpError::from_fs)?;
@@ -4485,6 +5509,7 @@ fn op_node_fs_write_sync<'s, 'i>(
         "data must be a TypedArray or DataView",
     )?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "write")?;
     fd_table
         .write(fd, &bytes, pos)
         .map_err(NodeOpError::from_fs)
@@ -4502,6 +5527,7 @@ fn op_node_fs_close_sync(state: &mut OpState, fd: f64) -> Result<(), NodeOpError
 fn op_node_fs_fstat_sync(state: &mut OpState, fd: f64) -> Result<StatDto, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "stat")?;
     fd_table
         .fstat(fd)
         .map(StatDto::from)
@@ -4520,101 +5546,291 @@ fn op_node_fs_ftruncate_sync(state: &mut OpState, fd: f64, len: f64) -> Result<(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let len = parse_nonneg_u64(len, "len")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "truncate")?;
     fd_table.ftruncate(fd, len).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
-fn op_node_fs_truncate_sync(#[string] path: String, len: f64) -> Result<(), NodeOpError> {
+fn op_node_fs_truncate_sync(
+    state: &mut OpState,
+    #[string] path: String,
+    len: f64,
+) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &resolved.to_string_lossy(),
+        false,
+    )?;
+
     let len = parse_nonneg_u64(len, "len")?;
-    truncate(path, len).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        truncate_checked_nofollow(&resolved, len).map_err(NodeOpError::from_fs)
+    } else {
+        truncate(resolved.to_string_lossy().into_owned(), len).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
-fn op_node_fs_access_sync(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+fn op_node_fs_access_sync(
+    state: &mut OpState,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let path = node_fs_perm_snapshot(state)
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     let mode = parse_nonneg_u32(mode, "mode")?;
     access(path, mode).map_err(NodeOpError::from_fs)
 }
 
 #[op2]
 fn op_node_fs_symlink_sync(
+    state: &mut OpState,
     #[string] target: String,
     #[string] path: String,
     #[string] kind: Option<String>,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &path,
+        false,
+    )?;
+    node_symlink_target_check(&snap, &target, &dest_resolved)?;
     let kind = parse_symlink_kind(kind.as_deref())?;
-    symlink(target, path, kind).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        symlink_checked_nofollow(std::path::Path::new(&target), &dest_resolved, Some(kind))
+            .map_err(NodeOpError::from_fs)
+    } else {
+        symlink(target, dest_resolved.to_string_lossy().into_owned(), kind)
+            .map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 #[string]
-fn op_node_fs_readlink_sync(#[string] path: String) -> Result<String, NodeOpError> {
+fn op_node_fs_readlink_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<String, NodeOpError> {
+    let path = node_fs_perm_snapshot(state)
+        .check(vaeljs_module_policy::permissions::FsVerb::Read, &path, true)?
+        .to_string_lossy()
+        .into_owned();
+
     readlink(path).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
-fn op_node_fs_chmod_sync(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+fn op_node_fs_chmod_sync(
+    state: &mut OpState,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+
     let mode = parse_nonneg_u32(mode, "mode")?;
-    chmod(path, mode).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        chmod_checked_nofollow(&resolved, mode, true).map_err(NodeOpError::from_fs)
+    } else {
+        chmod(resolved, mode).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 fn op_node_fs_cp_sync(
+    state: &mut OpState,
     #[string] src: String,
     #[string] dest: String,
     #[serde] opts: CpOptsDto,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    node_cp_prewalk(&snap, &src_resolved, &dest_resolved)?;
     let cp_opts = CpOptions::from(opts);
-    cp(src, dest, &cp_opts).map_err(NodeOpError::from_fs)
+    // Checked single-file copies go through the pinned copy; directory
+    // trees keep the std `cp` walker (itself dirfd-pinned per level on
+    // Unix) because Node's merge/dereference semantics differ from
+    // the `vael:fs` tree copy.
+    let is_file = stat_checked_nofollow(&src_resolved, false)
+        .map(|info| info.is_file)
+        .unwrap_or(false);
+    if snap.checked && is_file && !cp_opts.dereference {
+        return copy_file_checked_nofollow(
+            &src_resolved,
+            &dest_resolved,
+            CopyOptions {
+                overwrite: cp_opts.force,
+            },
+        )
+        .map_err(NodeOpError::from_fs);
+    }
+    cp(
+        src_resolved.to_string_lossy().into_owned(),
+        dest_resolved.to_string_lossy().into_owned(),
+        &cp_opts,
+    )
+    .map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
 fn op_node_fs_link_sync(
+    state: &mut OpState,
     #[string] existing_path: String,
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
-    link(existing_path, new_path).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let src_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &existing_path,
+        false,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &existing_path,
+        false,
+    )?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &new_path,
+        false,
+    )?;
+    if snap.checked {
+        link_checked_nofollow(&src_resolved, &dest_resolved).map_err(NodeOpError::from_fs)
+    } else {
+        link(
+            src_resolved.to_string_lossy().into_owned(),
+            dest_resolved.to_string_lossy().into_owned(),
+        )
+        .map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 fn op_node_fs_chown_sync(
+    state: &mut OpState,
     #[string] path: String,
     uid: Option<f64>,
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
-    chown(path, uid, gid).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        chown_checked_nofollow(&resolved, uid, gid, true).map_err(NodeOpError::from_fs)
+    } else {
+        chown(resolved, uid, gid).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 fn op_node_fs_lchown_sync(
+    state: &mut OpState,
     #[string] path: String,
     uid: Option<f64>,
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
-    lchown(path, uid, gid).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        chown_checked_nofollow(&resolved, uid, gid, false).map_err(NodeOpError::from_fs)
+    } else {
+        lchown(resolved, uid, gid).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
-fn op_node_fs_lchmod_sync(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+fn op_node_fs_lchmod_sync(
+    state: &mut OpState,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+
     let mode = parse_nonneg_u32(mode, "mode")?;
-    lchmod(path, mode).map_err(NodeOpError::from_fs)
+    if snap.checked {
+        chmod_checked_nofollow(&resolved, mode, false).map_err(NodeOpError::from_fs)
+    } else {
+        lchmod(resolved, mode).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2(fast)]
 fn op_node_fs_lutimes_sync(
+    state: &mut OpState,
     #[string] path: String,
     atime: f64,
     mtime: f64,
 ) -> Result<(), NodeOpError> {
-    lutimes(path, atime, mtime).map_err(NodeOpError::from_fs)
+    let snap = node_fs_perm_snapshot(state);
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+
+    if snap.checked {
+        utimes_checked_nofollow(&resolved, atime, mtime, false).map_err(NodeOpError::from_fs)
+    } else {
+        lutimes(resolved, atime, mtime).map_err(NodeOpError::from_fs)
+    }
 }
 
 #[op2]
 #[serde]
-fn op_node_fs_statfs_sync(#[string] path: String) -> Result<StatFsDto, NodeOpError> {
+fn op_node_fs_statfs_sync(
+    state: &mut OpState,
+    #[string] path: String,
+) -> Result<StatFsDto, NodeOpError> {
+    let path = node_fs_perm_snapshot(state)
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     statfs(path)
         .map(StatFsDto::from)
         .map_err(NodeOpError::from_fs)
@@ -4632,6 +5848,7 @@ fn op_node_fs_fchmod_sync(state: &mut OpState, fd: f64, mode: f64) -> Result<(),
     let fd = parse_nonneg_u32(fd, "fd")?;
     let mode = parse_nonneg_u32(mode, "mode")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "metadata")?;
     fd_table.fchmod(fd, mode).map_err(NodeOpError::from_fs)
 }
 
@@ -4646,6 +5863,7 @@ fn op_node_fs_fchown_sync(
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "metadata")?;
     fd_table.fchown(fd, uid, gid).map_err(NodeOpError::from_fs)
 }
 
@@ -4658,6 +5876,7 @@ fn op_node_fs_futimes_sync(
 ) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow::<NodeFdTable>().0.clone();
+    node_fs_perm_snapshot(state).check_fd(&fd_table, fd, "metadata")?;
     fd_table
         .futimes(fd, atime, mtime)
         .map_err(NodeOpError::from_fs)
@@ -4677,15 +5896,29 @@ async fn run_blocking<T: Send + 'static>(
 
 #[op2]
 #[buffer]
-async fn op_node_fs_read_file_async(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
+async fn op_node_fs_read_file_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<Vec<u8>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
     run_blocking(move || {
-        read_file(
-            path,
-            ReadOptions {
-                max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
-            },
-        )
-        .map_err(NodeOpError::from_fs)
+        let options = ReadOptions {
+            max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
+        };
+        if checked {
+            read_file_checked_nofollow(&resolved, options).map_err(NodeOpError::from_fs)
+        } else {
+            read_file(resolved, options).map_err(NodeOpError::from_fs)
+        }
     })
     .await
 }
@@ -4719,12 +5952,23 @@ async fn op_node_fs_npm_read_async(
 
 #[op2]
 async fn op_node_fs_write_file_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     #[buffer(copy)] bytes: Vec<u8>,
     append: bool,
     mode: u32,
     #[serde] opts: WriteFileOptsDto,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
     run_blocking(move || {
         let opts = WriteOptions {
             create: opts.create.unwrap_or(true),
@@ -4733,7 +5977,12 @@ async fn op_node_fs_write_file_async(
             truncate: opts.truncate.unwrap_or(true),
             open_flags: opts.open_flags.unwrap_or(0),
         };
-        write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+        if checked {
+            write_file_checked_nofollow(&resolved, &bytes, opts, mode).map_err(NodeOpError::from_fs)
+        } else {
+            write_file_with_creation_mode(resolved, &bytes, opts, mode)
+                .map_err(NodeOpError::from_fs)
+        }
     })
     .await
 }
@@ -4741,14 +5990,27 @@ async fn op_node_fs_write_file_async(
 #[op2]
 #[scoped]
 async fn op_node_fs_stat_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     follow: bool,
 ) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &path,
+        !follow,
+    )?;
+    let checked = snap.checked;
     run_blocking(move || {
-        let info = if follow {
-            stat(path).map_err(NodeOpError::from_fs)?
+        let info = if checked {
+            stat_checked_nofollow(&resolved, follow).map_err(NodeOpError::from_fs)?
+        } else if follow {
+            stat(resolved).map_err(NodeOpError::from_fs)?
         } else {
-            lstat(path).map_err(NodeOpError::from_fs)?
+            lstat(resolved).map_err(NodeOpError::from_fs)?
         };
         Ok(AsyncFsResult(StatDto::from(info)))
     })
@@ -4758,77 +6020,297 @@ async fn op_node_fs_stat_async(
 #[op2]
 #[scoped]
 async fn op_node_fs_readdir_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
 ) -> Result<AsyncFsResult<Vec<DirEntryDto>>, NodeOpError> {
-    run_blocking(move || map_readdir_entries(&path).map(AsyncFsResult)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let checked = snap.checked;
+    run_blocking(move || {
+        let entries = if checked {
+            map_readdir_entries_checked(&resolved_text)
+        } else {
+            map_readdir_entries(&resolved_text)
+        };
+        entries.map(|entries| AsyncFsResult(filter_dir_entries(&snap, entries)))
+    })
+    .await
 }
 
 #[op2]
 #[scoped]
 async fn op_node_fs_readdir_recursive_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
 ) -> Result<AsyncFsResult<Vec<RecursiveDirEntryDto>>, NodeOpError> {
-    run_blocking(move || map_readdir_recursive(&path).map(AsyncFsResult)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::List,
+        &path,
+        false,
+    )?;
+    let resolved_text = resolved.to_string_lossy().into_owned();
+    let root_for_filter = resolved_text.clone();
+    let checked = snap.checked;
+    run_blocking(move || {
+        let entries = if checked {
+            map_readdir_recursive_checked(&resolved_text)
+        } else {
+            map_readdir_recursive(&resolved_text)
+        };
+        entries.map(|entries| {
+            AsyncFsResult(filter_recursive_entries(&snap, &root_for_filter, entries))
+        })
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_utimes_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     atime: f64,
     mtime: f64,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || utimes(path, atime, mtime).map_err(NodeOpError::from_fs)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            utimes_checked_nofollow(&resolved, atime, mtime, true).map_err(NodeOpError::from_fs)
+        } else {
+            utimes(resolved, atime, mtime).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_mkdir_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     recursive: bool,
     mode: u32,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
     run_blocking(move || {
-        mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
+        if checked {
+            mkdir_checked_nofollow(&resolved, recursive, Some(mode & 0o7777))
+                .map_err(NodeOpError::from_fs)
+        } else {
+            mkdir_with_mode(
+                resolved.to_string_lossy().into_owned(),
+                recursive,
+                Some(mode & 0o7777),
+            )
+            .map_err(NodeOpError::from_fs)
+        }
     })
     .await
 }
 
 #[op2]
 async fn op_node_fs_rm_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     recursive: bool,
     force: bool,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || rm_impl(&path, recursive, force)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    if recursive {
+        node_rm_prewalk(&snap, &resolved)?;
+    }
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            return match remove_checked_nofollow(&resolved, RemoveOptions { recursive }) {
+                Ok(()) => Ok(()),
+                Err(error) if force && error.code() == FsErrorCode::NotFound => Ok(()),
+                Err(error) => Err(NodeOpError::from_fs(error)),
+            };
+        }
+        let path = resolved.to_string_lossy().into_owned();
+        rm_impl(&path, recursive, force)
+    })
+    .await
 }
 
 #[op2]
-async fn op_node_fs_unlink_async(#[string] path: String) -> Result<(), NodeOpError> {
-    run_blocking(move || unlink_impl(&path)).await
+async fn op_node_fs_unlink_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &path,
+        true,
+    )?;
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            if stat_checked_nofollow(&resolved, false)
+                .map(|info| info.is_directory)
+                .unwrap_or(false)
+            {
+                return Err(NodeOpError::new(
+                    "Error",
+                    Some("EISDIR"),
+                    "illegal operation on a directory, unlink",
+                ));
+            }
+            return unlink_checked_nofollow(&resolved).map_err(NodeOpError::from_fs);
+        }
+        unlink_impl(&resolved.to_string_lossy())
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_rename_async(
+    state: Rc<RefCell<OpState>>,
     #[string] old_path: String,
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || rename(old_path, new_path).map_err(NodeOpError::from_fs)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let src_path = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Read,
+        &old_path,
+        true,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &old_path,
+        true,
+    )?;
+    let dest_path = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &new_path,
+        true,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Remove,
+        &new_path,
+        true,
+    )?;
+    node_move_prewalk(&snap, &src_path, &dest_path)?;
+    snap.ensure_directory_rename_atomic(&src_path)?;
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            rename_checked_nofollow(&src_path, &dest_path).map_err(NodeOpError::from_fs)
+        } else {
+            rename(
+                src_path.to_string_lossy().into_owned(),
+                dest_path.to_string_lossy().into_owned(),
+            )
+            .map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_copy_file_async(
+    state: Rc<RefCell<OpState>>,
     #[string] src: String,
     #[string] dest: String,
     overwrite: bool,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    if overwrite {
+        snap.check(
+            vaeljs_module_policy::permissions::FsVerb::Remove,
+            &dest,
+            false,
+        )?;
+    }
+    let checked = snap.checked;
     run_blocking(move || {
-        copy_file(src, dest, CopyOptions { overwrite }).map_err(NodeOpError::from_fs)
+        if checked {
+            copy_file_checked_nofollow(&src_resolved, &dest_resolved, CopyOptions { overwrite })
+                .map_err(NodeOpError::from_fs)
+        } else {
+            copy_file(
+                src_resolved.to_string_lossy().into_owned(),
+                dest_resolved.to_string_lossy().into_owned(),
+                CopyOptions { overwrite },
+            )
+            .map_err(NodeOpError::from_fs)
+        }
     })
     .await
 }
 
 #[op2]
 #[string]
-async fn op_node_fs_realpath_async(#[string] path: String) -> Result<String, NodeOpError> {
+async fn op_node_fs_realpath_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let path = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     run_blocking(move || {
         realpath(path)
             .map_err(NodeOpError::from_fs)
@@ -4839,11 +6321,32 @@ async fn op_node_fs_realpath_async(#[string] path: String) -> Result<String, Nod
 
 #[op2]
 #[string]
-async fn op_node_fs_mkdtemp_async(#[string] prefix: String) -> Result<String, NodeOpError> {
+async fn op_node_fs_mkdtemp_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] prefix: String,
+) -> Result<String, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let prefix = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &prefix,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+    let checked = snap.checked;
+
     run_blocking(move || {
-        mkdtemp(&prefix)
-            .map_err(NodeOpError::from_core)
-            .and_then(path_to_string)
+        if checked {
+            mkdtemp_checked(&prefix)
+        } else {
+            mkdtemp(&prefix)
+        }
+        .map_err(NodeOpError::from_core)
+        .and_then(path_to_string)
     })
     .await
 }
@@ -4854,9 +6357,30 @@ async fn op_node_fs_mkstemp_async(
     state: Rc<RefCell<OpState>>,
     #[string] prefix: String,
 ) -> Result<AsyncFsResult<MkstempDto>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let prefix = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Write,
+            &prefix,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
+    let checked = snap.checked;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table)).map(AsyncFsResult))
-        .await
+    run_blocking(move || {
+        if checked {
+            mkstemp_result(&fd_table, mkstemp_checked(&prefix, &fd_table))
+        } else {
+            mkstemp_result(&fd_table, mkstemp(&prefix, &fd_table))
+        }
+        .map(AsyncFsResult)
+    })
+    .await
 }
 
 /// Retains ownership across the blocking job and the isolate's completion queue.
@@ -4923,6 +6447,35 @@ fn op_node_fs_open_async<'s, 'i>(
             ));
         }
     };
+    // Rust-layer permission gate (mirrors the sync open): resolve and
+    // authorize the anchored path here, then open that exact path.
+    let (resolved_path, checked) = {
+        let guard = state.borrow();
+        let snap = node_fs_perm_snapshot(&guard);
+        let flag_value = |name: &str| {
+            open_flag_constants()
+                .into_iter()
+                .find(|(n, _)| n == &name)
+                .map_or(0, |(_, v)| v)
+        };
+        let accmode = parsed_flags & 3;
+        let readable = accmode == 0 || accmode == 2;
+        let writable = accmode == 1
+            || accmode == 2
+            || (parsed_flags & flag_value("O_CREAT")) != 0
+            || (parsed_flags & flag_value("O_TRUNC")) != 0
+            || (parsed_flags & flag_value("O_APPEND")) != 0;
+        use vaeljs_module_policy::permissions::FsVerb;
+        let resolved = if readable && !writable {
+            snap.check(FsVerb::Read, &path, false)?
+        } else if writable && !readable {
+            snap.check(FsVerb::Write, &path, false)?
+        } else {
+            snap.check(FsVerb::Read, &path, false)?;
+            snap.check(FsVerb::Write, &path, false)?
+        };
+        (resolved, snap.checked)
+    };
     // Use a native promise, not the async-op bridge: that bridge installs
     // promise ID metadata via prototype-sensitive assignment after dispatch.
     let internal_error = || NodeOpError::new("Error", Some("EIO"), "could not start async open");
@@ -4947,7 +6500,7 @@ fn op_node_fs_open_async<'s, 'i>(
 
     runtime.spawn(async move {
         let result = run_blocking(move || {
-            let fd = open_in_table(&table, &path, parsed_flags, parsed_mode)?;
+            let fd = open_in_table(&table, &resolved_path, parsed_flags, parsed_mode, checked)?;
             Ok(PendingOpenFd {
                 table,
                 fd: Some(fd),
@@ -5088,7 +6641,12 @@ async fn op_node_fs_read_async(
     };
     let max_len = parse_nonneg_u32(len, "length")? as usize;
     validate_read_position(pos, max_len)?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "read")?;
 
     // Read into an owned `Vec<u8>` and park it under a numeric handle;
     // the guest buffer is only written by the synchronous
@@ -5153,7 +6711,12 @@ async fn op_node_fs_write_async(
         })?),
         None => parse_opt_nonneg_u64(position, "position")?,
     };
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "write")?;
     run_blocking(move || {
         fd_table
             .write(fd, &bytes, pos)
@@ -5176,7 +6739,12 @@ async fn op_node_fs_fstat_async(
     fd: f64,
 ) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "stat")?;
     run_blocking(move || {
         fd_table
             .fstat(fd)
@@ -5212,7 +6780,12 @@ async fn op_node_fs_ftruncate_async(
 ) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let len = parse_nonneg_u64(len, "len")?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "truncate")?;
     run_blocking(move || fd_table.ftruncate(fd, len).map_err(NodeOpError::from_fs)).await
 }
 
@@ -5224,104 +6797,369 @@ async fn op_node_fs_fchmod_async(
 ) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let mode = parse_nonneg_u32(mode, "mode")?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "metadata")?;
     run_blocking(move || fd_table.fchmod(fd, mode).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
-async fn op_node_fs_truncate_async(#[string] path: String, len: f64) -> Result<(), NodeOpError> {
+async fn op_node_fs_truncate_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    len: f64,
+) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &path,
+        false,
+    )?;
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &resolved.to_string_lossy(),
+        false,
+    )?;
+
     let len = parse_nonneg_u64(len, "len")?;
-    run_blocking(move || truncate(path, len).map_err(NodeOpError::from_fs)).await
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            truncate_checked_nofollow(&resolved, len).map_err(NodeOpError::from_fs)
+        } else {
+            truncate(resolved.to_string_lossy().into_owned(), len).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
-async fn op_node_fs_access_async(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+async fn op_node_fs_access_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let path = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     let mode = parse_nonneg_u32(mode, "mode")?;
     run_blocking(move || access(path, mode).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
 async fn op_node_fs_symlink_async(
+    state: Rc<RefCell<OpState>>,
     #[string] target: String,
     #[string] path: String,
     #[string] kind: Option<String>,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &path,
+        false,
+    )?;
+    node_symlink_target_check(&snap, &target, &dest_resolved)?;
+    let dest_text = dest_resolved.to_string_lossy().into_owned();
     let kind = parse_symlink_kind(kind.as_deref())?;
-    run_blocking(move || symlink(target, path, kind).map_err(NodeOpError::from_fs)).await
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            symlink_checked_nofollow(
+                std::path::Path::new(&target),
+                std::path::Path::new(&dest_text),
+                Some(kind),
+            )
+            .map_err(NodeOpError::from_fs)
+        } else {
+            symlink(target, dest_text, kind).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 #[string]
-async fn op_node_fs_readlink_async(#[string] path: String) -> Result<String, NodeOpError> {
+async fn op_node_fs_readlink_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<String, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let path = snap
+        .check(vaeljs_module_policy::permissions::FsVerb::Read, &path, true)?
+        .to_string_lossy()
+        .into_owned();
+
     run_blocking(move || readlink(path).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
-async fn op_node_fs_chmod_async(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+async fn op_node_fs_chmod_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
     let mode = parse_nonneg_u32(mode, "mode")?;
-    run_blocking(move || chmod(path, mode).map_err(NodeOpError::from_fs)).await
+    run_blocking(move || {
+        if checked {
+            chmod_checked_nofollow(&resolved, mode, true).map_err(NodeOpError::from_fs)
+        } else {
+            chmod(resolved, mode).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_cp_async(
+    state: Rc<RefCell<OpState>>,
     #[string] src: String,
     #[string] dest: String,
     #[serde] opts: CpOptsDto,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let src_resolved = snap.check(vaeljs_module_policy::permissions::FsVerb::Read, &src, false)?;
+    let dest_resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Write,
+        &dest,
+        false,
+    )?;
+    node_cp_prewalk(&snap, &src_resolved, &dest_resolved)?;
     let cp_opts = CpOptions::from(opts);
-    run_blocking(move || cp(src, dest, &cp_opts).map_err(NodeOpError::from_fs)).await
+    let checked = snap.checked;
+    let is_file = stat_checked_nofollow(&src_resolved, false)
+        .map(|info| info.is_file)
+        .unwrap_or(false);
+    run_blocking(move || {
+        if checked && is_file && !cp_opts.dereference {
+            return copy_file_checked_nofollow(
+                &src_resolved,
+                &dest_resolved,
+                CopyOptions {
+                    overwrite: cp_opts.force,
+                },
+            )
+            .map_err(NodeOpError::from_fs);
+        }
+        let src_text = src_resolved.to_string_lossy().into_owned();
+        let dest_text = dest_resolved.to_string_lossy().into_owned();
+        cp(src_text, dest_text, &cp_opts).map_err(NodeOpError::from_fs)
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_link_async(
+    state: Rc<RefCell<OpState>>,
     #[string] existing_path: String,
     #[string] new_path: String,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || link(existing_path, new_path).map_err(NodeOpError::from_fs)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let src_text = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &existing_path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+    snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Link,
+        &existing_path,
+        false,
+    )?;
+    let dest_text = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Link,
+            &new_path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            link_checked_nofollow(
+                std::path::Path::new(&src_text),
+                std::path::Path::new(&dest_text),
+            )
+            .map_err(NodeOpError::from_fs)
+        } else {
+            link(src_text, dest_text).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_chown_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     uid: Option<f64>,
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        false,
+    )?;
+    let checked = snap.checked;
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
-    run_blocking(move || chown(path, uid, gid).map_err(NodeOpError::from_fs)).await
+    run_blocking(move || {
+        if checked {
+            chown_checked_nofollow(&resolved, uid, gid, true).map_err(NodeOpError::from_fs)
+        } else {
+            chown(resolved, uid, gid).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_lchown_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     uid: Option<f64>,
     gid: Option<f64>,
 ) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+    let checked = snap.checked;
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
-    run_blocking(move || lchown(path, uid, gid).map_err(NodeOpError::from_fs)).await
+    run_blocking(move || {
+        if checked {
+            chown_checked_nofollow(&resolved, uid, gid, false).map_err(NodeOpError::from_fs)
+        } else {
+            lchown(resolved, uid, gid).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
-async fn op_node_fs_lchmod_async(#[string] path: String, mode: f64) -> Result<(), NodeOpError> {
+async fn op_node_fs_lchmod_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    mode: f64,
+) -> Result<(), NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+    let checked = snap.checked;
     let mode = parse_nonneg_u32(mode, "mode")?;
-    run_blocking(move || lchmod(path, mode).map_err(NodeOpError::from_fs)).await
+    run_blocking(move || {
+        if checked {
+            chmod_checked_nofollow(&resolved, mode, false).map_err(NodeOpError::from_fs)
+        } else {
+            lchmod(resolved, mode).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 async fn op_node_fs_lutimes_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
     atime: f64,
     mtime: f64,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || lutimes(path, atime, mtime).map_err(NodeOpError::from_fs)).await
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let resolved = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Metadata,
+        &path,
+        true,
+    )?;
+    let checked = snap.checked;
+    run_blocking(move || {
+        if checked {
+            utimes_checked_nofollow(&resolved, atime, mtime, false).map_err(NodeOpError::from_fs)
+        } else {
+            lutimes(resolved, atime, mtime).map_err(NodeOpError::from_fs)
+        }
+    })
+    .await
 }
 
 #[op2]
 #[scoped]
 async fn op_node_fs_statfs_async(
+    state: Rc<RefCell<OpState>>,
     #[string] path: String,
 ) -> Result<AsyncFsResult<StatFsDto>, NodeOpError> {
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
+    let path = snap
+        .check(
+            vaeljs_module_policy::permissions::FsVerb::Read,
+            &path,
+            false,
+        )?
+        .to_string_lossy()
+        .into_owned();
+
     run_blocking(move || {
         statfs(path)
             .map(StatFsDto::from)
@@ -5341,7 +7179,12 @@ async fn op_node_fs_fchown_async(
     let fd = parse_nonneg_u32(fd, "fd")?;
     let uid = parse_opt_owner_id(uid)?;
     let gid = parse_opt_owner_id(gid)?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "metadata")?;
     run_blocking(move || fd_table.fchown(fd, uid, gid).map_err(NodeOpError::from_fs)).await
 }
 
@@ -5353,7 +7196,12 @@ async fn op_node_fs_futimes_async(
     mtime: f64,
 ) -> Result<(), NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
+    let snap = {
+        let guard = state.borrow();
+        node_fs_perm_snapshot(&guard)
+    };
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
+    snap.check_fd(&fd_table, fd, "metadata")?;
     run_blocking(move || {
         fd_table
             .futimes(fd, atime, mtime)
@@ -5571,7 +7419,12 @@ fn op_node_fs_watch_create(
             "invalid watch path",
         ));
     }
-    let path_buf = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
+    let snap = node_fs_perm_snapshot(state);
+    let path_buf = snap.check(
+        vaeljs_module_policy::permissions::FsVerb::Watch,
+        &path,
+        false,
+    )?;
     // NFS-05/NFS-30: prefer the kernel watcher; only `Unsupported` (no
     // inotify on this platform) falls back to polling snapshots. Cap
     // overflows and missing paths fail at creation.
@@ -5584,7 +7437,8 @@ fn op_node_fs_watch_create(
     };
     let entry = WatchEntry {
         state: Arc::new(Mutex::new(WatchState {
-            path: path_buf,
+            path: path_buf.clone(),
+            canonical_path: path_buf,
             recursive,
             snapshot,
             native,
@@ -5621,6 +7475,32 @@ async fn op_node_fs_watch_poll(
         }
         if entry.closed.load(Ordering::Acquire) {
             return Ok(None);
+        }
+        // Recheck the watched canonical path against the live engine on
+        // every poll: a post-creation revocation closes the watcher and
+        // surfaces ERR_ACCESS_DENIED instead of leaking events.
+        {
+            let snap = {
+                let guard = state.borrow();
+                node_fs_perm_snapshot(&guard)
+            };
+            if snap.checked {
+                let canonical = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .canonical_path
+                    .clone();
+                if let Err(err) = snap.check(
+                    vaeljs_module_policy::permissions::FsVerb::Watch,
+                    &canonical.to_string_lossy(),
+                    false,
+                ) {
+                    entry.closed.store(true, Ordering::Release);
+                    entry.cancel.notify_waiters();
+                    return Err(err);
+                }
+            }
         }
         let watch_state = Arc::clone(&entry.state);
         let events = run_blocking(move || {
@@ -8909,6 +10789,9 @@ deno_core::extension!(
         op_node_process_cwd,
         op_node_process_chdir,
         op_node_process_env_get,
+        op_node_process_env_get_one,
+        op_node_process_env_gate,
+        op_node_process_env_list_gate,
         op_node_process_env_set,
         op_node_process_env_delete,
         op_node_process_env_entries,
@@ -8964,6 +10847,8 @@ deno_core::extension!(
         op_node_url_domain_to_ascii,
         op_node_url_domain_to_unicode,
         op_node_fs_read_file_sync,
+        op_node_fs_permission_gate,
+        op_node_fs_permission_gate_fd,
         op_node_fs_write_file_sync,
         op_node_fs_exists_sync,
         op_node_fs_stat_sync,
@@ -11464,6 +13349,9 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         processCwd: ops.op_node_process_cwd,
         processChdir: ops.op_node_process_chdir,
         processEnvGet: ops.op_node_process_env_get,
+        processEnvGetOne: ops.op_node_process_env_get_one,
+        processEnvGate: ops.op_node_process_env_gate,
+        processEnvListGate: ops.op_node_process_env_list_gate,
         processEnvSet: ops.op_node_process_env_set,
         processEnvDelete: ops.op_node_process_env_delete,
         processEnvEntries: ops.op_node_process_env_entries,
@@ -11517,6 +13405,8 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
         fsIsNpmPath: ops.op_node_fs_is_npm_path,
+        fsPermissionGate: ops.op_node_fs_permission_gate,
+        fsPermissionGateFd: ops.op_node_fs_permission_gate_fd,
         fsNpmRead: ops.op_node_fs_npm_read,
         fsNpmReadAsync: ops.op_node_fs_npm_read_async,
         fsNpmStat: ops.op_node_fs_npm_stat,

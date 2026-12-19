@@ -26,6 +26,26 @@ fn op_vael_ansi_fmt_get_env<'s, 'i>(
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return v8::undefined(scope).into();
     }
+    // Permission gate: `vael:ansi`/`vael:fmt` env lookups go through
+    // `env:read` in checked mode; denial reads as absent (fail closed).
+    match state.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+        Some(perm) if perm.is_unrestricted_fast_path() => {}
+        Some(perm) => {
+            let engine = std::sync::Arc::clone(&perm.engine);
+            if crate::perm_state::check_env(
+                &engine,
+                vaeljs_module_policy::permissions::EnvVerb::Read,
+                &name,
+                "vael:ansi",
+                "getEnv",
+            )
+            .is_err()
+            {
+                return v8::undefined(scope).into();
+            }
+        }
+        None => return v8::undefined(scope).into(),
+    }
     if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
         return match store.vael_get(&name) {
             Some(value) => match v8::String::new(scope, &value) {

@@ -287,6 +287,207 @@
         routeFd("Futimes", npmFsReadOnly);
     }
 
+    // Runtime permission gate: every host filesystem entry is wrapped so
+    // the Rust engine (`host.fsPermissionGate`) authorizes the verb on the
+    // resolved path before any I/O is delegated. The host bag is private
+    // to this factory closure, so guest code cannot skip or replace the
+    // wrappers, and internal callers (promises, streams, cp) all funnel
+    // through the wrapped host properties. On the sealed `allow_all`
+    // fast path the Rust gate returns immediately.
+    const fsPermissionGate = typeof host.fsPermissionGate === "function" ? host.fsPermissionGate : null;
+    function gateFsPath(path, verb, namespace, followLeafAllowed) {
+        if (fsPermissionGate === null) return;
+        let gatedPath = path;
+        if (typeof gatedPath !== "string") {
+            // Non-string paths (URL/Buffer/Uint8Array) are converted
+            // through the same trusted converter the public impls use;
+            // a conversion failure falls through to the host op's own
+            // type error instead of silently skipping the gate.
+            try {
+                gatedPath = toFsPath(gatedPath);
+            } catch {
+                return;
+            }
+        }
+        reflectApplyIntrinsic(fsPermissionGate, undefined, [
+            gatedPath,
+            verb,
+            namespace === undefined ? (isNpmFsPath(gatedPath) ? "npm" : "host") : namespace,
+            followLeafAllowed === true,
+        ]);
+    }
+    // Coerces a non-string path argument (URL/Buffer/Uint8Array) to the
+    // exact string the gate authorizes, so the host op receives the
+    // coerced `pathStr` rather than the raw guest object. Conversion
+    // failures keep the raw value so the host op reports its own type
+    // error instead of silently skipping the gate.
+    function coerceGatePath(value) {
+        if (typeof value === "string") return value;
+        try {
+            return toFsPath(value);
+        } catch {
+            return value;
+        }
+    }
+    function wrapFsGate1(name, verbs, namespace) {
+        const original = host[name];
+        if (typeof original !== "function") return;
+        host[name] = (...args) => {
+            // `lstat` reaches the stat host op with follow=false: the leaf
+            // itself is not followed, so the Rust resolver allows a
+            // symlink leaf (ancestors are still checked).
+            const followLeaf = (name === "fsStatSync" || name === "fsStatAsync") && args[1] === false;
+            const pathStr = coerceGatePath(args[0]);
+            args[0] = pathStr;
+            for (let i = 0; i < verbs.length; i++) gateFsPath(pathStr, verbs[i], namespace, followLeaf);
+            return reflectApplyIntrinsic(original, undefined, args);
+        };
+    }
+    function wrapFsGate2(name, checks) {
+        const original = host[name];
+        if (typeof original !== "function") return;
+        host[name] = (...args) => {
+            for (let i = 0; i < checks.length; i++) {
+                const pathIndex = checks[i][0];
+                const pathStr = coerceGatePath(args[pathIndex]);
+                args[pathIndex] = pathStr;
+                gateFsPath(pathStr, checks[i][1]);
+            }
+            // `copyFile` overwriting the destination also requires the
+            // remove verb on it (the impl passes an overwrite boolean;
+            // a numeric mode without COPYFILE_EXCL means overwrite too).
+            if (name === "fsCopyFileSync" || name === "fsCopyFileAsync") {
+                const ow = args[2];
+                if (ow === true
+                    || (typeof ow === "number" && (ow & fsConstants.COPYFILE_EXCL) === 0)) {
+                    gateFsPath(args[1], "remove");
+                }
+            }
+            return reflectApplyIntrinsic(original, undefined, args);
+        };
+    }
+    function gateFsOpen(path, flags) {
+        let needRead = false;
+        let needWrite = false;
+        if (typeof flags === "string") {
+            if (flags === "") {
+                // Empty/unknown flags fail closed: gate both verbs (the
+                // host op will reject the flag itself afterwards).
+                needRead = true;
+                needWrite = true;
+            } else {
+                if (stringIndexOf(flags, "r") !== -1 || stringIndexOf(flags, "+") !== -1) needRead = true;
+                if (stringIndexOf(flags, "w") !== -1 || stringIndexOf(flags, "a") !== -1
+                    || stringIndexOf(flags, "x") !== -1 || stringIndexOf(flags, "+") !== -1) needWrite = true;
+                if (!needRead && !needWrite) {
+                    needRead = true;
+                    needWrite = true;
+                }
+            }
+        } else if (typeof flags === "number") {
+            const constants = fsConstants;
+            // Access mode is the low two bits: O_RDONLY (0) needs only
+            // read, O_WRONLY (1) only write, O_RDWR (2) both. Node does
+            // not publish O_ACCMODE, so mask with the literal 3.
+            const mode = flags & 3;
+            if (mode === 0) needRead = true;
+            else if (mode === 1) needWrite = true;
+            else { needRead = true; needWrite = true; }
+            if ((flags & constants.O_CREAT) !== 0 || (flags & constants.O_TRUNC) !== 0
+                || (flags & constants.O_APPEND) !== 0) needWrite = true;
+        } else {
+            needRead = true;
+            needWrite = true;
+        }
+        if (needRead) gateFsPath(path, "read");
+        if (needWrite) gateFsPath(path, "write");
+    }
+    if (fsPermissionGate !== null) {
+        const singlePathGates = [
+            ["ReadFile", ["read"]],
+            ["Exists", ["read"]],
+            ["Stat", ["read"]],
+            ["Readdir", ["list"]],
+            ["ReaddirRecursive", ["list"]],
+            ["Realpath", ["read"]],
+            ["Access", ["read"]],
+            ["Readlink", ["read"]],
+            ["Statfs", ["read"]],
+            ["Mkdir", ["write"]],
+            ["Mkdtemp", ["write"]],
+            ["Mkstemp", ["write"]],
+            ["WriteFile", ["write"]],
+            ["Rm", ["remove"]],
+            ["Unlink", ["remove"]],
+            ["Truncate", ["write", "metadata"]],
+            ["Utimes", ["metadata"]],
+            ["Chmod", ["metadata"]],
+            ["Lchmod", ["metadata"]],
+            ["Chown", ["metadata"]],
+            ["Lchown", ["metadata"]],
+            ["Lutimes", ["metadata"]],
+        ];
+        for (let i = 0; i < singlePathGates.length; i++) {
+            wrapFsGate1(`fs${singlePathGates[i][0]}Sync`, singlePathGates[i][1]);
+            wrapFsGate1(`fs${singlePathGates[i][0]}Async`, singlePathGates[i][1]);
+        }
+        const twoPathGates = [
+            ["Rename", [[0, "read"], [0, "remove"], [1, "write"], [1, "remove"]]],
+            ["CopyFile", [[0, "read"], [1, "write"]]],
+            ["Cp", [[0, "read"], [1, "write"]]],
+            ["Link", [[0, "read"], [1, "link"]]],
+            ["Symlink", [[1, "link"]]],
+        ];
+        for (let i = 0; i < twoPathGates.length; i++) {
+            wrapFsGate2(`fs${twoPathGates[i][0]}Sync`, twoPathGates[i][1]);
+            wrapFsGate2(`fs${twoPathGates[i][0]}Async`, twoPathGates[i][1]);
+        }
+        for (const suffix of ["Sync", "Async"]) {
+            const openName = `fsOpen${suffix}`;
+            const originalOpen = host[openName];
+            if (typeof originalOpen === "function") {
+                host[openName] = (...args) => {
+                    const pathStr = coerceGatePath(args[0]);
+                    args[0] = pathStr;
+                    gateFsOpen(pathStr, args[1]);
+                    return reflectApplyIntrinsic(originalOpen, undefined, args);
+                };
+            }
+        }
+        wrapFsGate1("fsWatch", ["watch"]);
+        wrapFsGate1("fsNpmRead", ["read"], "npm");
+        wrapFsGate1("fsNpmReadAsync", ["read"], "npm");
+        wrapFsGate1("fsNpmStat", ["read"], "npm");
+        wrapFsGate1("fsNpmReaddir", ["list"], "npm");
+    }
+    // Retained-descriptor gate: fd operations recheck the descriptor's
+    // tagged authorized path in Rust on every operation (close excluded).
+    // Virtual (npm snapshot) descriptors are handled by the routing
+    // wrappers above and never reach the host fd gate.
+    const fsPermissionGateFd = typeof host.fsPermissionGateFd === "function" ? host.fsPermissionGateFd : null;
+    function wrapFsGateFd(name, verb) {
+        const original = host[name];
+        if (typeof original !== "function" || fsPermissionGateFd === null) return;
+        host[name] = (...args) => {
+            const fd = args[0];
+            if (typeof fd === "number" && fd >= 0 && fd < firstVirtualFd) {
+                reflectApplyIntrinsic(fsPermissionGateFd, undefined, [fd, verb]);
+            }
+            return reflectApplyIntrinsic(original, undefined, args);
+        };
+    }
+    if (fsPermissionGateFd !== null) {
+        for (const suffix of ["Sync", "Async"]) {
+            wrapFsGateFd(`fsRead${suffix}`, "read");
+            wrapFsGateFd(`fsWrite${suffix}`, "write");
+            wrapFsGateFd(`fsFstat${suffix}`, "read");
+            wrapFsGateFd(`fsFtruncate${suffix}`, "truncate");
+            wrapFsGateFd(`fsFchmod${suffix}`, "metadata");
+            wrapFsGateFd(`fsFchown${suffix}`, "metadata");
+            wrapFsGateFd(`fsFutimes${suffix}`, "metadata");
+        }
+    }
+
     function isUint8ArrayPath(value) {
         // Pristine internal-slot tag only: never `instanceof`, whose
         // `Symbol.hasInstance` lookup can be polluted (SEC-R2-2).
@@ -1548,18 +1749,71 @@
             this._entries = entries;
             this._index = 0;
             this._encoding = encoding ?? "utf8";
+            // Remember whether `Read` on the directory was granted at
+            // open time: later reads recheck it only in that case, so a
+            // post-open revocation throws instead of leaking entries.
+            this._readGranted = false;
+            if (fsPermissionGate !== null) {
+                try {
+                    gateFsPath(path, "read");
+                    this._readGranted = true;
+                } catch {
+                    this._readGranted = false;
+                }
+            }
         }
         readSync() {
-            if (this._entries === null || this._index >= this._entries.length) return null;
-            const entry = this._entries[this._index++];
-            const dirent = new Dirent(entry, entry.parentPath ?? this.path);
-            if (this._encoding !== "utf8") {
-                defineDataProp(dirent, "name", encodeReaddirName(entry.name, this._encoding));
+            if (this._entries === null) return null;
+            while (this._index < this._entries.length) {
+                // Recheck the authorized directory on every read so a
+                // revocation after open denies subsequent entries.
+                if (fsPermissionGate !== null) {
+                    gateFsPath(this.path, "list");
+                    if (this._readGranted) gateFsPath(this.path, "read");
+                }
+                const entry = this._entries[this._index++];
+                // Per-entry filter: a child denied after open is skipped,
+                // never disclosed from the materialized snapshot.
+                if (fsPermissionGate !== null) {
+                    let visible = true;
+                    try {
+                        // Directory entries require `list`; file entries
+                        // require `read` (the parent directory's `list`
+                        // was already rechecked above).
+                        const childPath = pathJoin(this.path, entry.name);
+                        if (entry.isDirectory) {
+                            gateFsPath(childPath, "list");
+                        } else {
+                            gateFsPath(childPath, "read");
+                        }
+                    } catch {
+                        visible = false;
+                    }
+                    if (!visible) continue;
+                }
+                const dirent = new Dirent(entry, entry.parentPath ?? this.path);
+                if (this._encoding !== "utf8") {
+                    defineDataProp(dirent, "name", encodeReaddirName(entry.name, this._encoding));
+                }
+                return dirent;
             }
-            return dirent;
+            return null;
         }
         read(callback) {
-            const entry = this.readSync();
+            // Permission (and any other) failures from readSync are
+            // delivered on the async channel: `callback(err)` for the
+            // callback form, a rejected Promise for the Promise form.
+            // Only `readSync()` throws synchronously.
+            let entry;
+            try {
+                entry = this.readSync();
+            } catch (err) {
+                if (typeof callback === "function") {
+                    scheduleMicrotask(() => callback(err));
+                    return undefined;
+                }
+                return bootPromiseReject(err);
+            }
             if (typeof callback === "function") {
                 scheduleMicrotask(() => callback(null, entry));
                 return undefined;
@@ -2482,11 +2736,19 @@
             throw makeNodeError(makeError, "EMFILE", "EMFILE: too many watchFile watchers");
         }
         const watcher = new StatWatcher();
+        // Only a genuinely missing file (`ENOENT`/`ENOTDIR`) becomes a
+        // zeroed missing-file snapshot. Any other failure — notably a
+        // permission denial (`ERR_ACCESS_DENIED` from a revoked or
+        // out-of-scope read grant) — propagates instead of being
+        // silently converted into fake missing-file stats that keep
+        // polling forever.
         const snapshot = () => {
             try {
                 return host.fsStatSync(resolved, true);
-            } catch {
-                return null;
+            } catch (err) {
+                const code = err !== null && err !== undefined ? err.code : undefined;
+                if (code === "ENOENT" || code === "ENOTDIR") return null;
+                throw err;
             }
         };
         const record = {
@@ -2508,7 +2770,18 @@
         ], "|");
         record.timer = timersMod.setInterval(() => {
             if (!record.active || record.stopped) return;
-            const currRaw = snapshot();
+            let currRaw;
+            try {
+                currRaw = snapshot();
+            } catch (err) {
+                // Denied (or otherwise un-stat-able) mid-watch: stop the
+                // watcher outright — cancelling the interval and
+                // unregistering it — and surface the error instead of
+                // emitting zeroed stats or polling on.
+                watcher.stop();
+                try { watcher.emit("error", err); } catch {}
+                return;
+            }
             const changed = comparable(currRaw) !== comparable(record.prevRaw);
             if (changed) {
                 const curr = new Stats(currRaw ?? {}, record.bigint);

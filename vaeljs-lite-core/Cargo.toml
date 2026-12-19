@@ -420,3 +420,7 @@ required-features = ["npm"]
 [[test]]
 name = "npm_suite"
 required-features = ["npm"]
+
+[[test]]
+name = "permissions"
+required-features = ["vael-env", "vael-fs", "node-compat"]

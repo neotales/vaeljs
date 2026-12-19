@@ -1792,6 +1792,7 @@ pub struct RuntimeOptions {
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::builtins::TelemetrySink>,
     test_filter: Option<String>,
+    permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 }
 
 impl Default for RuntimeOptions {
@@ -1831,6 +1832,9 @@ impl Default for RuntimeOptions {
             telemetry_provider_lock: false,
             telemetry_sink: None,
             test_filter: None,
+            permissions: std::sync::Arc::new(
+                vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
+            ),
         }
     }
 }
@@ -1859,6 +1863,44 @@ impl RuntimeOptions {
     pub fn with_allow_native(mut self, allowed: bool) -> Self {
         self.allow_native = allowed;
         self
+    }
+
+    /// Sets the runtime permission engine checked by the Rust `env`/`fs`
+    /// adapters on both the `vael:*` and `node:*` surfaces and exposed to
+    /// guests as the frozen `Vael.permissions` facade.
+    ///
+    /// The default is a sealed `allow_all` engine (the zero-overhead
+    /// unrestricted fast path). Passing a scoped engine enables checked
+    /// dispatch; the engine is locked before guest evaluation. The same
+    /// `Arc` is propagated to `node:worker_threads` children, so a child
+    /// can never widen rights beyond its parent and a parent revocation
+    /// narrows live children immediately.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_permissions(
+        mut self,
+        engine: vaeljs_module_policy::permissions::PermissionEngine,
+    ) -> Self {
+        self.permissions = std::sync::Arc::new(engine);
+        self
+    }
+
+    /// Sets the runtime permission engine from a shared `Arc`, for sharing
+    /// one engine across runtimes and `node:worker_threads` children.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_permissions_arc(
+        mut self,
+        engine: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+    ) -> Self {
+        self.permissions = engine;
+        self
+    }
+
+    /// Returns the shared permission engine for this runtime.
+    #[must_use]
+    pub fn permissions(
+        &self,
+    ) -> std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine> {
+        std::sync::Arc::clone(&self.permissions)
     }
 
     /// Authorizes native `node:ffi` calls.
@@ -2343,6 +2385,7 @@ struct HostRuntimeConfig {
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::builtins::TelemetrySink>,
     test_filter: Option<String>,
+    permissions: std::sync::Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2374,6 +2417,9 @@ impl Default for HostRuntimeConfig {
             telemetry_provider_lock: false,
             telemetry_sink: None,
             test_filter: None,
+            permissions: std::sync::Arc::new(
+                vaeljs_module_policy::permissions::PermissionEngine::allow_all(),
+            ),
         }
     }
 }
@@ -2631,6 +2677,7 @@ impl Runtime {
             telemetry_provider_lock: options.telemetry_provider_lock,
             telemetry_sink: options.telemetry_sink,
             test_filter: options.test_filter,
+            permissions: options.permissions,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -2805,6 +2852,7 @@ impl Runtime {
             telemetry_provider_lock: options.telemetry_provider_lock,
             telemetry_sink: options.telemetry_sink,
             test_filter: options.test_filter,
+            permissions: options.permissions,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -3142,6 +3190,7 @@ impl Runtime {
             vaeljs_stdio::init(),
             vaeljs_uuid::init(),
             crate::web_platform::vaeljs_web_platform::init(),
+            crate::permissions_api::vaeljs_permissions_api::init(),
         ];
         #[cfg(feature = "vael-archive")]
         extensions.push(crate::archive::vaeljs_archive::init());
@@ -3427,6 +3476,16 @@ impl Runtime {
                 feature = "vael-trace"
             ))]
             state.put(env_store);
+            // Guest runtimes start locked: listener registration from guest
+            // code is refused with VAEL_PERMISSIONS_LOCKED.
+            host_config.permissions.lock();
+            let permission_state = crate::perm_state::PermissionRuntimeState::new(
+                std::sync::Arc::clone(&host_config.permissions),
+            );
+            let fs_permissions = permission_state.engine.clone();
+            let fs_cwd = permission_state.startup_cwd.clone();
+            state.put(permission_state);
+            crate::fs::configure_backend_permissions(&mut state, fs_permissions, fs_cwd);
         }
         js.v8_isolate().set_slot(callbacks);
         if host_config.memory_limit.is_some() {

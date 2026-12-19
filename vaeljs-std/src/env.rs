@@ -1996,13 +1996,14 @@ fn read_substitution_chunk_windows(
     Ok(Some(read as usize))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct SubstitutionJob {
     #[cfg(windows)]
     handle: isize,
 }
 
 impl SubstitutionJob {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_arch = "wasm32"), allow(dead_code))]
     fn assign(child: &std::process::Child) -> Self {
         #[cfg(windows)]
         {
@@ -2215,6 +2216,7 @@ fn kill_substitution_tree(
     *reaped = true;
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn is_dangerous_loader_var(key: &str) -> bool {
     matches!(
         key.to_ascii_uppercase().as_str(),

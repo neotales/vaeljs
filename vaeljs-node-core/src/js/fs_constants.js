@@ -12,8 +12,9 @@
 // SEC-H4/H6: when the host provides target-exact `O_*` values
 // (`host.fsOpenConstants()`, from `libc` on Unix / CRT on Windows), they
 // override the static table above — the static Linux numbers are wrong
-// on Linux aarch64. `O_CLOEXEC` is consumed internally for flag
-// validation/forwarding and never published (Node does not export it).
+// on Linux aarch64. `O_CLOEXEC` and `O_ACCMODE` are consumed internally
+// for flag validation/forwarding and never published (Node does not
+// export either).
 // The accumulator is null-prototype and every property is installed
 // with `defineDataProp`, so a setter planted on `Object.prototype`
 // (e.g. `Object.prototype.O_EXCL`) can never intercept a write or hide
@@ -111,7 +112,7 @@ function vaelMakeFsConstants(platform, hostFlags) {
         const flagKeys = objectKeys(hostFlags);
         for (let i = 0; i < flagKeys.length; i++) {
             const key = flagKeys[i];
-            if (key === "O_CLOEXEC") continue;
+            if (key === "O_CLOEXEC" || key === "O_ACCMODE") continue;
             const desc = getOwnPropertyDescriptor(hostFlags, key);
             const value = desc !== undefined && "value" in desc ? desc.value : hostFlags[key];
             if (typeof value === "number") defineDataProp(out, key, value);

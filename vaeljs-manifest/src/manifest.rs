@@ -258,6 +258,21 @@ impl Manifest {
     /// unsupported transport such as `http:` returns
     /// [`Error::UnsupportedTransport`].
     pub fn parse(text: &str) -> Result<Self, Error> {
+        Self::parse_with_options(text, false)
+    }
+
+    /// Parses and validates one manifest, optionally skipping
+    /// `permissions` validation entirely (for `--only-explicit`,
+    /// `--no-config`, and remote runs, where an invalid selector or
+    /// verb inside `permissions` must not fail startup while unrelated
+    /// config keys still load).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::parse`], except that errors
+    /// originating solely from the `permissions` block are suppressed
+    /// when `skip_permissions` is true.
+    pub fn parse_with_options(text: &str, skip_permissions: bool) -> Result<Self, Error> {
         if text.len() > MAX_MANIFEST_BYTES {
             return Err(Error::ManifestTooLarge {
                 limit: MAX_MANIFEST_BYTES,
@@ -299,7 +314,11 @@ impl Manifest {
                 "workspaces" => workspaces = parse_patterns(value, "workspaces")?,
                 "db" => db = Some(parse_db(value)?),
                 "tasks" => tasks = crate::tasks::parse_tasks(value)?,
-                "permissions" => permissions = parse_permissions(value)?,
+                "permissions" => {
+                    if !skip_permissions {
+                        permissions = parse_permissions(value)?;
+                    }
+                }
                 other => {
                     let position = positions
                         .get(other)
@@ -343,6 +362,19 @@ impl Manifest {
     /// non-regular file, or any error from [`Self::parse`], including
     /// [`Error::ManifestTooLarge`].
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::from_path_with_options(path, false)
+    }
+
+    /// Reads a manifest from a caller-supplied path, optionally skipping
+    /// `permissions` validation (see [`Self::parse_with_options`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::from_path`].
+    pub fn from_path_with_options(
+        path: impl AsRef<Path>,
+        skip_permissions: bool,
+    ) -> Result<Self, Error> {
         let file = open_regular_nofollow(path.as_ref()).map_err(|source| Error::Io { source })?;
         let mut bytes = Vec::new();
         let mut limited = file.take(MAX_MANIFEST_BYTES as u64 + 1);
@@ -360,7 +392,7 @@ impl Manifest {
                 "the manifest is not valid UTF-8",
             ),
         })?;
-        Self::parse(&text)
+        Self::parse_with_options(&text, skip_permissions)
     }
 }
 

@@ -52,12 +52,14 @@ impl ProcQuery {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ByteBudget {
     remaining: usize,
     count: usize,
     max_count: usize,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl ByteBudget {
     pub(crate) fn new(query: &ProcQuery) -> Self {
         Self {
@@ -97,6 +99,7 @@ impl ByteBudget {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn names_match(candidate: &str, needle: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
         candidate == needle

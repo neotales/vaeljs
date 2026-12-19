@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use vaeljs_manifest::{Error, Manifest};
+use vaeljs_manifest::{EntryDiscovery, Error, MANIFEST_FILE_NAME, Manifest};
 use vaeljs_module_policy::permissions::{Effect, PermissionDomain, Verb};
 
 #[test]
@@ -419,4 +419,84 @@ fn resolve_preserves_omitted_and_explicit_empty_allow_layers() {
         .unwrap();
     let allow = resolved.allow.expect("allow layer present");
     assert_eq!(allow.rule_count(), 1);
+}
+
+#[test]
+fn resolve_accepts_verbatim_canonical_base() {
+    // Windows `canonicalize` yields `\\?\C:\...` bases (discovery passes
+    // exactly those as the declaring directory). Resolution must strip
+    // the verbatim prefix instead of failing with `InvalidBase`, on any
+    // host platform.
+    let manifest = Manifest::parse(
+        r#"{"name":"@a/b","permissions":{"allow":[{"domain":"fs","verbs":["read"],"target":"tree:./inputs"}]}}"#,
+    )
+    .expect("valid");
+    let resolved = manifest
+        .permissions
+        .resolve(Path::new(r"\\?\C:\work\proj"))
+        .expect("verbatim drive base resolves");
+    let allow = resolved.allow.expect("allow layer present");
+    assert_eq!(allow.rule_count(), 1);
+    // A verbatim UNC base strips to `\\server\share\...` and stays
+    // unsupported (UNC selectors are never accepted).
+    assert_eq!(
+        manifest
+            .permissions
+            .resolve(Path::new(r"\\?\UNC\server\share\proj"))
+            .unwrap_err(),
+        vaeljs_module_policy::permissions::PermissionError::InvalidBase
+    );
+}
+
+#[test]
+fn entry_discovery_cache_key_isolates_skip_permissions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("ws");
+    let member = root.join("packages").join("a");
+    std::fs::create_dir_all(&member).expect("member dir");
+    std::fs::write(
+        root.join(MANIFEST_FILE_NAME),
+        r#"{"name":"@acme/root","workspaces":["packages/*"],"permissions":{"allow":[{"domain":"env","verbs":["read"],"target":"key:HOME"}]}}"#,
+    )
+    .expect("write root manifest");
+    std::fs::write(member.join(MANIFEST_FILE_NAME), r#"{"name":"@acme/a"}"#)
+        .expect("write member manifest");
+    let entry_file = member.join("index.ts");
+    std::fs::write(&entry_file, "export const x = 1;\n").expect("write entry");
+
+    // A permissions-stripped discovery must not poison the cached
+    // workspace snapshot for a later normal discovery on the same
+    // `EntryDiscovery` instance.
+    let mut discovery = EntryDiscovery::default();
+    let stripped = discovery
+        .for_entry_with_options(&member, &entry_file, true)
+        .expect("stripped discovery");
+    assert!(
+        stripped.permissions.is_empty(),
+        "skip_permissions=true strips permission layers"
+    );
+    let normal = discovery
+        .for_entry_with_options(&member, &entry_file, false)
+        .expect("normal discovery");
+    assert_eq!(
+        normal.permissions.len(),
+        1,
+        "skip_permissions=false after stripped discovery loads root permission layer"
+    );
+
+    // And the reverse order on a fresh instance: normal first, then
+    // stripped still strips.
+    let mut discovery = EntryDiscovery::default();
+    let normal = discovery
+        .for_entry_with_options(&member, &entry_file, false)
+        .expect("normal discovery first");
+    assert_eq!(normal.permissions.len(), 1);
+    let stripped = discovery
+        .for_entry_with_options(&member, &entry_file, true)
+        .expect("stripped discovery second");
+    assert!(stripped.permissions.is_empty());
+    let normal_again = discovery
+        .for_entry_with_options(&member, &entry_file, false)
+        .expect("normal discovery again");
+    assert_eq!(normal_again.permissions.len(), 1);
 }

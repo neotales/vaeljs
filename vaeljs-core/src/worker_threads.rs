@@ -285,6 +285,10 @@ struct WorkerRuntimeRole {
     /// SEA bundle inherited from the parent runtime (NSEA-04): workers see
     /// the same `node:sea` assets as their parent.
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    /// Parent runtime permission engine (the identical `Arc`): a child can
+    /// never widen rights beyond its parent, and a parent `revokeSync`
+    /// narrows this worker immediately.
+    permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
     /// Parent runtime stdout/stderr sinks so worker console/stdio output stays
     /// inside embedder capture.
     stdout: Option<crate::host_bridge::OutputSink>,
@@ -690,6 +694,7 @@ pub fn spawn_worker(
         Vec::new(),
         Vec::new(),
         None,
+        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
     )
 }
 
@@ -727,6 +732,7 @@ pub fn spawn_worker_with_policy(
         Vec::new(),
         Vec::new(),
         None,
+        std::sync::Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
     )
 }
 
@@ -766,6 +772,7 @@ fn spawn_worker_inner(
     argv: Vec<String>,
     exec_argv: Vec<String>,
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    permissions: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -825,6 +832,7 @@ fn spawn_worker_inner(
                 blocked_builtins,
                 ffi_allowed,
                 sea_assets,
+                permissions,
                 stdout,
                 stderr,
                 force_tty,
@@ -998,6 +1006,10 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
     {
         runtime_options = runtime_options.with_allow_ffi(role.ffi_allowed);
     }
+    // Inherit the parent's exact permission engine: the child can never
+    // widen rights, and parent revocations apply immediately.
+    runtime_options =
+        runtime_options.with_permissions_arc(std::sync::Arc::clone(&role.permissions));
     // A worker inherits the parent's authority and never widens it. The
     // parent's npm/remote/local-CJS policy is not carried across the thread
     // boundary in this phase, so npm stays unavailable inside a worker rather
@@ -1976,6 +1988,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         blocked_builtins,
         ffi_allowed,
         sea_assets,
+        permissions,
     ) = {
         let borrowed = state.borrow();
         let host = match borrowed.try_borrow::<WorkerHostState>() {
@@ -2019,6 +2032,18 @@ fn op_vael_worker_spawn<'s, 'i>(
             match role.as_ref() {
                 Some(role) => role.sea_assets.clone(),
                 None => host.sea_assets.clone(),
+            },
+            // The child gets a narrowing overlay of the spawning isolate's
+            // permission engine: ancestor revocations always block it,
+            // while its own revocations/seal never affect the parent.
+            match role.as_ref() {
+                Some(role) => role.permissions.child_overlay(),
+                None => match borrowed.try_borrow::<crate::perm_state::PermissionRuntimeState>() {
+                    Some(perm) => perm.engine.child_overlay(),
+                    None => std::sync::Arc::new(
+                        vaeljs_module_policy::permissions::PermissionEngine::deny_all(),
+                    ),
+                },
             },
         )
     };
@@ -2071,6 +2096,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         descriptor.argv,
         worker_exec_argv,
         sea_assets,
+        permissions,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();

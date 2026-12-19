@@ -40,14 +40,44 @@ pub(super) struct FsState {
     admission: Mutex<Admission>,
     /// Async FIFO reads currently inside the cancellable wait.
     fifo_reads: AtomicUsize,
+    permissions: Mutex<crate::perm_state::PermSnapshot>,
+    unrestricted_fast_path: AtomicBool,
 }
 struct DirectoryCursor {
     entries: VecDeque<DirEntry>,
+    /// Anchored authorized directory path, rechecked on every read.
+    path: String,
+    /// Whether `Read` on the directory was granted at open time; later
+    /// reads recheck `Read` only when it was granted at open.
+    granted_read: bool,
     _slot: FileReservation,
 }
+/// Walk entry source: lazy `NativeWalk` on the unrestricted fast
+/// path; eager pinned-descriptor materialization in checked mode.
+enum WalkSource {
+    Native(Box<NativeWalk>),
+    Pinned {
+        entries: VecDeque<vaeljs_std::fs::WalkEntry>,
+        last_dir: Option<String>,
+    },
+}
+
+/// True when `path` is strictly below directory `dir`.
+fn is_descendant_path(path: &str, dir: &str) -> bool {
+    if dir == "/" || dir == "\\" {
+        return path.starts_with(dir) && path != dir;
+    }
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+
 struct WalkCursor {
-    walk: NativeWalk,
+    source: WalkSource,
     pending_error: Option<FsError>,
+    /// Anchored authorized walk root, rechecked on every read.
+    path: String,
+    /// Whether `Read` on the root was granted at open time (see above).
+    granted_read: bool,
     _slot: FileReservation,
 }
 impl FsState {
@@ -61,6 +91,426 @@ impl FsState {
             next_walk: AtomicUsize::new(1),
             admission: Mutex::new(Admission::default()),
             fifo_reads: AtomicUsize::new(0),
+            // Fail closed until assembly installs the runtime engine via
+            // `set_permissions` (always called before guest code runs).
+            permissions: Mutex::new(crate::perm_state::PermSnapshot {
+                engine: Arc::new(vaeljs_module_policy::permissions::PermissionEngine::deny_all()),
+                cwd: crate::perm_state::startup_cwd_canonical(),
+                fast_path: false,
+            }),
+            unrestricted_fast_path: AtomicBool::new(false),
+        }
+    }
+    /// Installs the runtime permission engine and anchored startup cwd.
+    /// Called once at assembly, before guest code runs.
+    pub(super) fn set_permissions(
+        &self,
+        engine: Arc<vaeljs_module_policy::permissions::PermissionEngine>,
+        cwd: PathBuf,
+    ) {
+        let fast_path = engine.is_unrestricted_fast_path();
+        *self.permissions.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::perm_state::PermSnapshot {
+                engine,
+                cwd,
+                fast_path,
+            };
+        self.unrestricted_fast_path
+            .store(fast_path, Ordering::Release);
+    }
+    fn perm_snapshot(&self) -> crate::perm_state::PermSnapshot {
+        self.permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn check_fs(
+        &self,
+        verb: vaeljs_module_policy::permissions::FsVerb,
+        path: &str,
+        op: &str,
+    ) -> NativeResult<()> {
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let snap = self.perm_snapshot();
+        crate::perm_state::check_fs_host_snapshot(&snap, verb, path, "vael:fs", op).map_err(
+            |denied| FsError::PolicyDenied {
+                verb: denied.verb.name(),
+            },
+        )
+    }
+    fn check_fs_resolved(
+        &self,
+        verb: vaeljs_module_policy::permissions::FsVerb,
+        path: &str,
+        op: &str,
+        follow_leaf_allowed: bool,
+    ) -> NativeResult<PathBuf> {
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return Ok(PathBuf::from(path));
+        }
+        let snap = self.perm_snapshot();
+        if snap.fast_path {
+            return Ok(PathBuf::from(path));
+        }
+        crate::perm_state::check_fs_host_snapshot_checked(
+            &snap,
+            verb,
+            path,
+            follow_leaf_allowed,
+            "vael:fs",
+            op,
+        )
+        .map_err(|denied| FsError::PolicyDenied {
+            verb: denied.verb.name(),
+        })
+    }
+    fn policy_denied(verb: vaeljs_module_policy::permissions::FsVerb) -> FsError {
+        FsError::PolicyDenied {
+            verb: vaeljs_module_policy::permissions::Verb::Fs(verb).name(),
+        }
+    }
+    /// Whether a directory/walk child entry may be disclosed in checked
+    /// mode: `List` on the child, plus `Read` for non-directory metadata.
+    fn entry_visible(&self, child: &str, is_directory: bool, op: &str) -> bool {
+        use vaeljs_module_policy::permissions::FsVerb;
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.check_fs(FsVerb::List, child, op).is_err() {
+            return false;
+        }
+        is_directory || self.check_fs(FsVerb::Read, child, op).is_ok()
+    }
+    /// Builds the permission predicate threaded into checked pinned
+    /// traversals: every entry opened/copied/removed is authorized
+    /// through the live engine at that moment.
+    fn checked_authorize<'a>(
+        &'a self,
+        op: &'a str,
+    ) -> impl FnMut(&std::path::Path, CheckedFsVerb, bool) -> NativeResult<()> + 'a {
+        use vaeljs_module_policy::permissions::FsVerb;
+        move |path, verb, _is_directory| {
+            let fs_verb = match verb {
+                CheckedFsVerb::Read => FsVerb::Read,
+                CheckedFsVerb::List => FsVerb::List,
+                CheckedFsVerb::Write => FsVerb::Write,
+                CheckedFsVerb::Remove => FsVerb::Remove,
+                CheckedFsVerb::Metadata => FsVerb::Metadata,
+                CheckedFsVerb::Link => FsVerb::Link,
+                CheckedFsVerb::Watch => FsVerb::Watch,
+            };
+            self.check_fs(fs_verb, &path.to_string_lossy(), op)
+        }
+    }
+    /// Directory `renameat` relocates a whole subtree atomically, so
+    /// per-descendant authorization during the move itself is
+    /// impossible. Fail closed unless the engine query proves the
+    /// entire source tree uniformly granted.
+    fn ensure_directory_rename_atomic(&self, src: &str) -> NativeResult<()> {
+        use vaeljs_module_policy::permissions::{FsVerb, PermissionDomain, PermissionState};
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let src_path = std::path::Path::new(src);
+        let Ok(meta) = std::fs::symlink_metadata(src_path) else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        let snap = self.perm_snapshot();
+        if snap.fast_path {
+            return Ok(());
+        }
+        let selector = format!("tree:{}", src_path.to_string_lossy());
+        match snap
+            .engine
+            .query(PermissionDomain::Fs, None, Some(&selector), &snap.cwd)
+        {
+            Ok(PermissionState::Granted) => Ok(()),
+            _ => Err(Self::policy_denied(FsVerb::Remove)),
+        }
+    }
+    /// Pre-authorizes every descendant of a recursive source tree before
+    /// any mutation, refusing symlinks and denied descendants.
+    fn prewalk_tree(
+        &self,
+        src: &str,
+        dest: Option<&str>,
+        _op: &str,
+        check_src: &dyn Fn(&Self, &std::path::Path, bool) -> NativeResult<()>,
+        check_dest: &dyn Fn(&Self, &std::path::Path, bool) -> NativeResult<()>,
+    ) -> NativeResult<()> {
+        if self.unrestricted_fast_path.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let src_path = PathBuf::from(src);
+        let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        let mut stack = vec![src_path.clone()];
+        while let Some(dir) = stack.pop() {
+            // Enumerate from the pinned no-follow descriptor so a
+            // swapped-in ancestor cannot redirect the authorization
+            // scan itself; mutations re-pin every level.
+            let entries = read_dir_checked_nofollow(&dir)?;
+            for entry in entries {
+                if entry.is_symlink {
+                    return Err(Self::policy_denied(
+                        vaeljs_module_policy::permissions::FsVerb::Read,
+                    ));
+                }
+                let child = dir.join(&entry.name);
+                let is_dir = entry.is_directory;
+                check_src(self, &child, is_dir)?;
+                if let Some(dest_root) = dest {
+                    let rel = child.strip_prefix(&src_path).unwrap_or(&child);
+                    let counterpart = std::path::Path::new(dest_root).join(rel);
+                    check_dest(self, &counterpart, is_dir)?;
+                }
+                if is_dir {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Rechecks a retained open handle against the live engine on every
+    /// operation other than close.
+    fn check_handle(&self, path: &str, read: bool, write: bool, op: &str) -> NativeResult<()> {
+        use vaeljs_module_policy::permissions::FsVerb;
+        if self.unrestricted_fast_path.load(Ordering::Acquire) || op == "close" {
+            return Ok(());
+        }
+        match op {
+            "read" | "readAt" => {
+                if !read {
+                    return Err(Self::policy_denied(FsVerb::Read));
+                }
+                self.check_fs_resolved(FsVerb::Read, path, op, true)?;
+            }
+            "write" => {
+                if !write {
+                    return Err(Self::policy_denied(FsVerb::Write));
+                }
+                self.check_fs_resolved(FsVerb::Write, path, op, true)?;
+            }
+            "stat" => {
+                self.check_fs_resolved(FsVerb::Read, path, op, true)?;
+            }
+            "truncate" => {
+                self.check_fs_resolved(FsVerb::Write, path, op, true)?;
+                self.check_fs(FsVerb::Metadata, path, op)?;
+            }
+            "utimes" => {
+                self.check_fs_resolved(FsVerb::Metadata, path, op, true)?;
+            }
+            "seek" | "sync" | "syncData" | "isTerminal" | "setRaw" => {
+                if read {
+                    self.check_fs_resolved(FsVerb::Read, path, op, true)?;
+                }
+                if write {
+                    self.check_fs_resolved(FsVerb::Write, path, op, true)?;
+                }
+                if !read && !write {
+                    self.check_fs_resolved(FsVerb::Read, path, op, true)?;
+                }
+            }
+            "lock" | "unlock" => {
+                self.check_fs_resolved(FsVerb::Metadata, path, op, true)?;
+            }
+            _ => {
+                return Err(Self::policy_denied(FsVerb::Read));
+            }
+        }
+        Ok(())
+    }
+    /// Permission gate evaluated before any filesystem I/O for `op`.
+    /// In checked mode it also rewrites `r.path`/`r.to` to the anchored
+    /// resolved absolute paths so subsequent OS I/O never uses the raw
+    /// guest string or the live OS cwd.
+    fn check_op(&self, op: &str, r: &mut Request) -> NativeResult<()> {
+        use vaeljs_module_policy::permissions::FsVerb;
+        macro_rules! resolve_field {
+            ($field:expr, $verb:expr, $follow:expr) => {{
+                let resolved = self.check_fs_resolved($verb, &$field, op, $follow)?;
+                $field = resolved.to_string_lossy().into_owned();
+            }};
+        }
+        match op {
+            "cwd" | "uid" | "gid" | "umask" | "directoryRead" | "directoryClose" | "walkRead"
+            | "walkSkip" | "walkClose" => Ok(()),
+            "readFile" | "readTextFile" | "stat" | "isDir" | "isFile" | "realpath" => {
+                resolve_field!(r.path, FsVerb::Read, false);
+                Ok(())
+            }
+            "lstat" | "readlink" => {
+                resolve_field!(r.path, FsVerb::Read, true);
+                Ok(())
+            }
+            "directoryOpen" | "walkOpen" => {
+                resolve_field!(r.path, FsVerb::List, false);
+                Ok(())
+            }
+            "writeFile" | "writeTextFile" | "writeFileAtomic" | "mkdir" | "ensureDir"
+            | "ensureFile" => {
+                resolve_field!(r.path, FsVerb::Write, false);
+                Ok(())
+            }
+            "mktemp" | "mkdtemp" => {
+                let dir_text = match r.options.dir.as_deref() {
+                    Some(dir) => dir.to_string_lossy().into_owned(),
+                    None => r.path.clone(),
+                };
+                let resolved = self.check_fs_resolved(FsVerb::Write, &dir_text, op, false)?;
+                if r.options.dir.is_some() {
+                    r.options.dir = Some(resolved);
+                } else {
+                    r.path = resolved.to_string_lossy().into_owned();
+                }
+                Ok(())
+            }
+            "open" | "create" => {
+                if r.options.read {
+                    resolve_field!(r.path, FsVerb::Read, false);
+                }
+                if r.options.write || r.options.append || r.options.truncate || r.options.create {
+                    resolve_field!(r.path, FsVerb::Write, false);
+                }
+                if !r.options.read
+                    && !(r.options.write
+                        || r.options.append
+                        || r.options.truncate
+                        || r.options.create)
+                {
+                    resolve_field!(r.path, FsVerb::Read, false);
+                }
+                Ok(())
+            }
+            "chmod" | "chown" | "utimes" => {
+                resolve_field!(r.path, FsVerb::Metadata, false);
+                Ok(())
+            }
+            "truncate" => {
+                resolve_field!(r.path, FsVerb::Write, false);
+                self.check_fs(FsVerb::Metadata, &r.path, op)
+            }
+            "rm" | "emptyDir" => {
+                resolve_field!(r.path, FsVerb::Remove, true);
+                if r.options.recursive || op == "emptyDir" {
+                    let root = r.path.clone();
+                    self.prewalk_tree(
+                        &root,
+                        None,
+                        op,
+                        &|backend, child, _is_dir| {
+                            backend.check_fs(FsVerb::Remove, &child.to_string_lossy(), op)
+                        },
+                        &|_, _, _| Ok(()),
+                    )?;
+                }
+                Ok(())
+            }
+            "rename" | "move" => {
+                resolve_field!(r.path, FsVerb::Read, true);
+                let src = r.path.clone();
+                resolve_field!(r.to, FsVerb::Write, true);
+                let dest = r.to.clone();
+                self.check_fs(FsVerb::Remove, &src, op)?;
+                self.check_fs(FsVerb::Remove, &dest, op)?;
+                // Both `move` and `rename` of a directory pre-authorize
+                // every descendant before any mutation.
+                self.prewalk_tree(
+                    &src,
+                    Some(&dest),
+                    op,
+                    &|backend, child, _is_dir| {
+                        backend.check_fs(FsVerb::Read, &child.to_string_lossy(), op)?;
+                        backend.check_fs(FsVerb::Remove, &child.to_string_lossy(), op)
+                    },
+                    &|backend, child, _is_dir| {
+                        backend.check_fs(FsVerb::Write, &child.to_string_lossy(), op)
+                    },
+                )?;
+                self.ensure_directory_rename_atomic(&src)?;
+                Ok(())
+            }
+            "copyFile" => {
+                resolve_field!(r.path, FsVerb::Read, false);
+                resolve_field!(r.to, FsVerb::Write, false);
+                if r.options.overwrite {
+                    self.check_fs(FsVerb::Remove, &r.to, op)?;
+                }
+                Ok(())
+            }
+            "cp" => {
+                resolve_field!(r.path, FsVerb::Read, false);
+                resolve_field!(r.to, FsVerb::Write, false);
+                let src = r.path.clone();
+                let dest = r.to.clone();
+                self.prewalk_tree(
+                    &src,
+                    Some(&dest),
+                    op,
+                    &|backend, child, is_dir| {
+                        if is_dir {
+                            backend.check_fs(FsVerb::List, &child.to_string_lossy(), op)?;
+                        }
+                        backend.check_fs(FsVerb::Read, &child.to_string_lossy(), op)
+                    },
+                    &|backend, child, _is_dir| {
+                        backend.check_fs(FsVerb::Write, &child.to_string_lossy(), op)
+                    },
+                )
+            }
+            "link" | "ensureLink" => {
+                resolve_field!(r.path, FsVerb::Read, false);
+                self.check_fs(FsVerb::Link, &r.path, op)?;
+                resolve_field!(r.to, FsVerb::Link, false);
+                Ok(())
+            }
+            "symlink" | "ensureSymlink" => {
+                resolve_field!(r.to, FsVerb::Link, false);
+                if self.unrestricted_fast_path.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let target = r.path.clone();
+                let parent = PathBuf::from(&r.to)
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let target_abs = if std::path::Path::new(&target).is_absolute() {
+                    target.clone()
+                } else {
+                    parent.join(&target).to_string_lossy().into_owned()
+                };
+                let resolved_target = crate::perm_state::resolve_checked_host_path(
+                    &parent,
+                    &target_abs,
+                    FsVerb::Read,
+                    false,
+                    op,
+                )
+                .map_err(|denied| FsError::PolicyDenied {
+                    verb: denied.verb.name(),
+                })?;
+                let target_str = resolved_target.to_string_lossy().into_owned();
+                self.check_fs(FsVerb::Read, &target_str, op)?;
+                self.check_fs(FsVerb::Link, &target_str, op)?;
+                Ok(())
+            }
+            _ => {
+                if self.unrestricted_fast_path.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(FsError::unsupported("filesystem operation"))
+                }
+            }
         }
     }
     pub(super) fn close_all(&self) {
@@ -81,6 +531,10 @@ impl Drop for FsState {
 struct FileToken {
     table: Arc<FileResourceTable>,
     id: FileHandleId,
+    /// Authorized path/mode captured at open for retained-handle rechecks.
+    path: String,
+    read: bool,
+    write: bool,
 }
 impl Drop for FileToken {
     fn drop(&mut self) {
@@ -473,7 +927,12 @@ enum Output {
     Info(FsFileInfo),
     Entries(Vec<DirEntry>),
     Walk(Vec<WalkEntry>),
-    Token(FileHandleId),
+    Token {
+        id: FileHandleId,
+        path: String,
+        read: bool,
+        write: bool,
+    },
 }
 
 fn read_staged(
@@ -483,10 +942,19 @@ fn read_staged(
     cancel: &AtomicBool,
     budget: &mut Budget,
 ) -> NativeResult<Output> {
-    let id = state.table.open(path, OpenHandleOptions::default())?;
+    let id = if state.unrestricted_fast_path.load(Ordering::Acquire) {
+        state.table.open(path, OpenHandleOptions::default())?
+    } else {
+        state
+            .table
+            .open_checked_nofollow(path, OpenHandleOptions::default())?
+    };
     let _guard = FileToken {
         table: state.table.clone(),
         id,
+        path: path.to_owned(),
+        read: true,
+        write: false,
     };
     let mut lease = state.table.acquire(id)?;
     // FS-05: the open is non-blocking (Unix); now reject any non-regular
@@ -550,12 +1018,16 @@ fn check(cancel: &AtomicBool) -> NativeResult<()> {
 fn execute(
     state: &Arc<FsState>,
     op: &str,
-    r: Request,
+    mut r: Request,
     cancel: &AtomicBool,
     budget: &mut Budget,
     allow_fifo: bool,
 ) -> NativeResult<Output> {
     check(cancel)?;
+    // Runtime permission gate: a denial returns before any file or
+    // directory is opened, read, stated, listed, created, truncated,
+    // renamed, or removed.
+    state.check_op(op, &mut r)?;
     let o = r.options;
     let p = &r.path;
     let to = &r.to;
@@ -587,75 +1059,125 @@ fn execute(
             // still gets the sole exclusive lane. The flag is a `Cell` so the
             // two closures do not both need `&mut Budget`.
             let is_fifo = Cell::new(false);
-            let bytes = read_file_cancellable_with_fifo_guard(
-                p,
-                ReadOptions {
-                    max_bytes: o.max_bytes,
-                },
-                Some(cancel),
-                true,
-                || {
-                    is_fifo.set(true);
-                    FifoPermit::try_acquire(state)
-                },
-                |delta| {
-                    if is_fifo.get() {
-                        budget.grow_read_fifo(delta)
-                    } else {
-                        budget.grow_read(delta)
-                    }
-                },
-            )?;
+            let bytes = if state.unrestricted_fast_path.load(Ordering::Acquire) {
+                read_file_cancellable_with_fifo_guard(
+                    p,
+                    ReadOptions {
+                        max_bytes: o.max_bytes,
+                    },
+                    Some(cancel),
+                    true,
+                    || {
+                        is_fifo.set(true);
+                        FifoPermit::try_acquire(state)
+                    },
+                    |delta| {
+                        if is_fifo.get() {
+                            budget.grow_read_fifo(delta)
+                        } else {
+                            budget.grow_read(delta)
+                        }
+                    },
+                )?
+            } else {
+                read_file_checked_nofollow_cancellable_with_fifo_guard(
+                    p,
+                    ReadOptions {
+                        max_bytes: o.max_bytes,
+                    },
+                    Some(cancel),
+                    true,
+                    || {
+                        is_fifo.set(true);
+                        FifoPermit::try_acquire(state)
+                    },
+                    |delta| {
+                        if is_fifo.get() {
+                            budget.grow_read_fifo(delta)
+                        } else {
+                            budget.grow_read(delta)
+                        }
+                    },
+                )?
+            };
             Output::Bytes(bytes)
         }
         "readFile" | "readTextFile" => read_staged(state, p, o.max_bytes, cancel, budget)?,
         "writeFile" | "writeTextFile" => {
-            write_file_cancellable(
-                p,
-                &r.data,
-                WriteFileOptions {
-                    create: o.create,
-                    create_new: o.create_new,
-                    append: o.append,
-                    mode: o.mode,
-                    max_bytes: o.max_bytes,
-                },
-                Some(cancel),
-            )?;
+            let write_options = WriteFileOptions {
+                create: o.create,
+                create_new: o.create_new,
+                append: o.append,
+                mode: o.mode,
+                max_bytes: o.max_bytes,
+            };
+            if state.unrestricted_fast_path.load(Ordering::Acquire) {
+                write_file_cancellable(p, &r.data, write_options, Some(cancel))?;
+            } else {
+                write_file_checked_nofollow_cancellable(p, &r.data, write_options, Some(cancel))?;
+            }
             Output::Void
         }
         "writeFileAtomic" => {
-            write_file_atomic_cancellable(
-                p,
-                &r.data,
-                AtomicFileOptions {
-                    sync: o.sync,
-                    overwrite: o.overwrite,
-                    mode: o.mode,
-                },
-                Some(cancel),
-            )?;
+            let atomic_options = AtomicFileOptions {
+                sync: o.sync,
+                overwrite: o.overwrite,
+                mode: o.mode,
+            };
+            if state.unrestricted_fast_path.load(Ordering::Acquire) {
+                write_file_atomic_cancellable(p, &r.data, atomic_options, Some(cancel))?;
+            } else {
+                write_file_atomic_checked_nofollow(
+                    std::path::Path::new(p),
+                    &r.data,
+                    atomic_options,
+                )?;
+            }
             Output::Void
         }
-        "stat" => Output::Info(stat_rich(p)?),
-        "lstat" => Output::Info(lstat_rich(p)?),
-        "isDir" => Output::Bool(isdir(p)?),
-        "isFile" => Output::Bool(isfile(p)?),
+        "stat" => Output::Info(if state.unrestricted_fast_path.load(Ordering::Acquire) {
+            stat_rich(p)?
+        } else {
+            stat_checked_nofollow_rich(std::path::Path::new(p), true)?
+        }),
+        "lstat" => Output::Info(if state.unrestricted_fast_path.load(Ordering::Acquire) {
+            lstat_rich(p)?
+        } else {
+            stat_checked_nofollow_rich(std::path::Path::new(p), false)?
+        }),
+        "isDir" => Output::Bool(if state.unrestricted_fast_path.load(Ordering::Acquire) {
+            isdir(p)?
+        } else {
+            stat_checked_nofollow(std::path::Path::new(p), false)?.is_directory
+        }),
+        "isFile" => Output::Bool(if state.unrestricted_fast_path.load(Ordering::Acquire) {
+            isfile(p)?
+        } else {
+            stat_checked_nofollow(std::path::Path::new(p), false)?.is_file
+        }),
         "realpath" => Output::Text(path_string(realpath(p)?)?),
-        "readlink" => Output::Text(readlink(p)?),
+        "readlink" => Output::Text(if state.unrestricted_fast_path.load(Ordering::Acquire) {
+            readlink(p)?
+        } else {
+            readlink_checked_nofollow(std::path::Path::new(p))?
+                .to_string_lossy()
+                .into_owned()
+        }),
         "open" | "create" => {
-            let id = state.table.open(
-                p,
-                OpenHandleOptions {
-                    read: o.read,
-                    write: o.write,
-                    append: o.append,
-                    truncate: o.truncate,
-                    create: o.create,
-                    create_new: o.create_new,
-                    mode: o.mode,
-                },
-            )?;
+            let open_options = OpenHandleOptions {
+                read: o.read,
+                write: o.write,
+                append: o.append,
+                truncate: o.truncate,
+                create: o.create,
+                create_new: o.create_new,
+                mode: o.mode,
+            };
+            let id = if state.unrestricted_fast_path.load(Ordering::Acquire) {
+                state.table.open(p, open_options)?
+            } else {
+                state.table.open_checked_nofollow(p, open_options)?
+            };
             if r.stream_open
                 && let Some(mode) = o.mode
                 && let Err(error) = state.table.set_mode(id, mode)
@@ -663,34 +1185,63 @@ fn execute(
                 let _ = state.table.finalize(id);
                 return Err(error);
             }
-            Output::Token(id)
+            Output::Token {
+                id,
+                path: r.path.clone(),
+                read: o.read,
+                write: o.write || o.append,
+            }
         }
         "directoryOpen" => {
+            let granted_read = state
+                .check_fs_resolved(
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    p,
+                    op,
+                    false,
+                )
+                .is_ok();
             // Reserve the cursor slot before enumeration, and store at most the
             // caller's bound. The extra probe is never materialized.
             let slot = state.table.reserve()?;
             let id = state.next_cursor.fetch_add(1, Ordering::Relaxed);
             let mut entries = VecDeque::new();
-            let iter = std::fs::read_dir(p).map_err(io_error)?;
-            for entry in iter {
+            // Checked mode enumerates the pinned no-follow descriptor;
+            // the fast path keeps the streaming std listing.
+            let listing: Vec<DirEntry> = if state.unrestricted_fast_path.load(Ordering::Acquire) {
+                let mut listed = Vec::new();
+                for entry in std::fs::read_dir(p).map_err(io_error)? {
+                    check(cancel)?;
+                    let entry = entry.map_err(io_error)?;
+                    let name =
+                        entry
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| FsError::InvalidUtf8 {
+                                reason: "Invalid filename",
+                            })?;
+                    let ty = entry.file_type().map_err(io_error)?;
+                    listed.push(DirEntry {
+                        name,
+                        is_file: ty.is_file(),
+                        is_directory: ty.is_dir(),
+                        is_symlink: ty.is_symlink(),
+                    });
+                }
+                listed
+            } else {
+                read_dir_checked_nofollow(std::path::Path::new(p))?
+            };
+            for entry in listing {
                 check(cancel)?;
-                let entry = entry.map_err(io_error)?;
                 if entries.len() >= r.limit.min(65536) {
                     return Err(too_large());
                 }
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| FsError::InvalidUtf8 {
-                        reason: "Invalid filename",
-                    })?;
-                let ty = entry.file_type().map_err(io_error)?;
-                entries.push_back(DirEntry {
-                    name,
-                    is_file: ty.is_file(),
-                    is_directory: ty.is_dir(),
-                    is_symlink: ty.is_symlink(),
-                });
+                let child = std::path::Path::new(p).join(&entry.name);
+                if !state.entry_visible(&child.to_string_lossy(), entry.is_directory, op) {
+                    continue;
+                }
+                entries.push_back(entry);
             }
             state
                 .cursors
@@ -700,25 +1251,56 @@ fn execute(
                     id,
                     DirectoryCursor {
                         entries,
+                        path: r.path.clone(),
+                        granted_read,
                         _slot: slot,
                     },
                 );
             Output::Number(id as f64)
         }
         "directoryRead" => {
+            // Recheck the authorized directory path on every read so a
+            // revocation after open denies subsequent batches.
+            let (cursor_path, granted_read) = {
+                let cursors = state.cursors.lock().unwrap_or_else(|e| e.into_inner());
+                let cursor = cursors.get(&r.cursor).ok_or(FsError::BadResource)?;
+                (cursor.path.clone(), cursor.granted_read)
+            };
+            state.check_fs_resolved(
+                vaeljs_module_policy::permissions::FsVerb::List,
+                &cursor_path,
+                op,
+                true,
+            )?;
+            if granted_read {
+                state.check_fs(
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &cursor_path,
+                    op,
+                )?;
+            }
             let mut cursors = state.cursors.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = &mut cursors
-                .get_mut(&r.cursor)
-                .ok_or(FsError::BadResource)?
-                .entries;
-            if r.limit == 0 && !entries.is_empty() {
+            let cursor = cursors.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
+            if r.limit == 0 && !cursor.entries.is_empty() {
                 return Err(too_large());
             }
-            Output::Entries(
-                entries
-                    .drain(..entries.len().min(r.limit).min(256))
-                    .collect(),
-            )
+            // Re-filter at read time so entries denied after open (by
+            // revocation) are never disclosed from the materialized cursor.
+            let mut visible = VecDeque::new();
+            let mut pending = std::mem::take(&mut cursor.entries);
+            while let Some(entry) = pending.pop_front() {
+                let child = std::path::Path::new(&cursor.path).join(&entry.name);
+                if state.entry_visible(&child.to_string_lossy(), entry.is_directory, op) {
+                    visible.push_back(entry);
+                }
+            }
+            cursor.entries = pending;
+            let count = visible.len().min(r.limit).min(256);
+            let drained: Vec<DirEntry> = visible.drain(..count).collect();
+            // Remaining visible entries stay buffered for the next batch;
+            // denied entries were dropped during filtering above.
+            cursor.entries = visible;
+            Output::Entries(drained)
         }
         "directoryClose" => {
             state
@@ -730,16 +1312,34 @@ fn execute(
         }
         "walkOpen" => {
             let slot = state.table.reserve()?;
+            let fast = state.unrestricted_fast_path.load(Ordering::Acquire);
             let options = NativeWalkOptions {
                 max_depth: o.max_depth,
                 max_entries: 65_536,
-                follow_symlinks: o.follow_symlinks,
+                follow_symlinks: fast && o.follow_symlinks,
                 canonicalize: o.canonicalize,
                 include_files: o.include_files,
                 include_dirs: o.include_dirs,
                 include_symlinks: o.include_symlinks,
             };
-            let walk = NativeWalk::new(p, options)?;
+            let granted_read = state
+                .check_fs_resolved(
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    p,
+                    op,
+                    false,
+                )
+                .is_ok();
+            // Checked mode materializes eagerly from the retained
+            // pinned root stack; never hand a pathname to NativeWalk.
+            let source = if fast {
+                WalkSource::Native(Box::new(NativeWalk::new(p, options)?))
+            } else {
+                WalkSource::Pinned {
+                    entries: walk_checked_nofollow(std::path::Path::new(p), &options)?.into(),
+                    last_dir: None,
+                }
+            };
             let cursor = state.next_walk.fetch_add(1, Ordering::Relaxed).max(1);
             state
                 .walks
@@ -748,36 +1348,117 @@ fn execute(
                 .insert(
                     cursor,
                     WalkCursor {
-                        walk,
+                        source,
                         pending_error: None,
+                        path: r.path.clone(),
+                        granted_read,
                         _slot: slot,
                     },
                 );
             Output::Number(cursor as f64)
         }
         "walkSkip" => {
+            let (cursor_path, granted_read) = {
+                let walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+                let cursor = walks.get(&r.cursor).ok_or(FsError::BadResource)?;
+                (cursor.path.clone(), cursor.granted_read)
+            };
+            state.check_fs_resolved(
+                vaeljs_module_policy::permissions::FsVerb::List,
+                &cursor_path,
+                op,
+                true,
+            )?;
+            if granted_read {
+                state.check_fs(
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &cursor_path,
+                    op,
+                )?;
+            }
             let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
             let cursor = walks.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
-            cursor.walk.skip_descendants();
+            match &mut cursor.source {
+                WalkSource::Native(walk) => walk.skip_descendants(),
+                WalkSource::Pinned { entries, last_dir } => {
+                    if let Some(dir) = last_dir.take() {
+                        while entries
+                            .front()
+                            .is_some_and(|entry| is_descendant_path(&entry.path, &dir))
+                        {
+                            entries.pop_front();
+                        }
+                    }
+                }
+            }
             Output::Void
         }
         "walkRead" => {
+            let (cursor_path, granted_read) = {
+                let walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
+                let cursor = walks.get(&r.cursor).ok_or(FsError::BadResource)?;
+                (cursor.path.clone(), cursor.granted_read)
+            };
+            state.check_fs_resolved(
+                vaeljs_module_policy::permissions::FsVerb::List,
+                &cursor_path,
+                op,
+                true,
+            )?;
+            if granted_read {
+                state.check_fs(
+                    vaeljs_module_policy::permissions::FsVerb::Read,
+                    &cursor_path,
+                    op,
+                )?;
+            }
             let mut walks = state.walks.lock().unwrap_or_else(|e| e.into_inner());
             let cursor = walks.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
             if let Some(error) = cursor.pending_error.take() {
                 return Err(error);
             }
-            let batch = cursor.walk.next_batch(r.limit.min(256));
             let mut entries = Vec::new();
-            for item in batch {
-                match item {
-                    Ok(entry) => entries.push(entry),
-                    Err(error) => {
-                        if entries.is_empty() {
-                            return Err(error.cause);
+            match &mut cursor.source {
+                WalkSource::Native(walk) => {
+                    let batch = walk.next_batch(r.limit.min(256));
+                    for item in batch {
+                        match item {
+                            Ok(entry) => {
+                                if !state.entry_visible(&entry.path, entry.is_directory, op) {
+                                    continue;
+                                }
+                                entries.push(entry)
+                            }
+                            Err(error) => {
+                                if entries.is_empty() {
+                                    return Err(error.cause);
+                                }
+                                cursor.pending_error = Some(error.cause);
+                                break;
+                            }
                         }
-                        cursor.pending_error = Some(error.cause);
-                        break;
+                    }
+                }
+                WalkSource::Pinned {
+                    entries: pinned,
+                    last_dir,
+                } => {
+                    let limit = r.limit.min(256);
+                    while entries.len() < limit {
+                        let Some(entry) = pinned.pop_front() else {
+                            break;
+                        };
+                        if !state.entry_visible(&entry.path, entry.is_directory, op) {
+                            continue;
+                        }
+                        if entry.is_directory {
+                            *last_dir = Some(entry.path.clone());
+                        }
+                        let is_directory = entry.is_directory;
+                        entries.push(entry);
+                        if is_directory {
+                            break;
+                        }
                     }
                 }
             }
@@ -800,60 +1481,173 @@ fn execute(
             .unwrap_or(Output::Null),
         "umask" => Output::Number(umask(state.process, r.mask)? as f64),
         "mktemp" | "mkdtemp" => {
-            let opts = MakeTempOptions {
+            let fast = state.unrestricted_fast_path.load(Ordering::Acquire);
+            let mut opts = MakeTempOptions {
                 dir: o.dir,
                 prefix: o.prefix,
                 suffix: o.suffix,
             };
-            Output::Text(path_string(if op == "mktemp" {
-                mktemp(opts)?
+            if !fast && opts.dir.is_none() && !p.is_empty() {
+                opts.dir = Some(PathBuf::from(p));
+            }
+            Output::Text(path_string(if fast {
+                if op == "mktemp" {
+                    mktemp(opts)?
+                } else {
+                    mkdtemp(opts)?
+                }
+            } else if op == "mktemp" {
+                mktemp_checked_nofollow(opts)?
             } else {
-                mkdtemp(opts)?
+                mkdtemp_checked_nofollow(opts)?
             })?)
         }
         _ => {
+            let fast = state.unrestricted_fast_path.load(Ordering::Acquire);
+            let path = std::path::Path::new(p);
+            let dest = std::path::Path::new(to);
             match op {
-                "chmod" => chmod(p, r.mode)?,
-                "chown" => chown(p, r.uid, r.gid)?,
-                "truncate" => truncate(p, r.len)?,
-                "utimes" => utime(p, r.atime, r.mtime)?,
-                "rm" => rm(
-                    p,
-                    RemoveOptions {
+                "chmod" => {
+                    if fast {
+                        chmod(p, r.mode)?;
+                    } else {
+                        chmod_checked_nofollow(path, r.mode, true)?;
+                    }
+                }
+                "chown" => {
+                    if fast {
+                        chown(p, r.uid, r.gid)?;
+                    } else {
+                        chown_checked_nofollow(path, r.uid, r.gid, true)?;
+                    }
+                }
+                "truncate" => {
+                    if fast {
+                        truncate(p, r.len)?;
+                    } else {
+                        truncate_checked_nofollow(path, r.len)?;
+                    }
+                }
+                "utimes" => {
+                    if fast {
+                        utime(p, r.atime, r.mtime)?;
+                    } else {
+                        utimes_checked_nofollow(path, r.atime, r.mtime, true)?;
+                    }
+                }
+                "rm" => {
+                    let remove_options = RemoveOptions {
                         recursive: o.recursive,
-                    },
-                )?,
-                "mkdir" => mkdir_with_mode(p, o.recursive, o.mode)?,
-                "rename" => rename(p, to)?,
-                "copyFile" => copy_file_with_options(
-                    p,
-                    to,
-                    CopyOptions {
+                    };
+                    if fast {
+                        rm(p, remove_options)?;
+                    } else {
+                        let mut authorize = state.checked_authorize(op);
+                        remove_checked_nofollow_authorized(path, remove_options, &mut authorize)?;
+                    }
+                }
+                "mkdir" => {
+                    if fast {
+                        mkdir_with_mode(p, o.recursive, o.mode)?;
+                    } else {
+                        mkdir_checked_nofollow(path, o.recursive, o.mode)?;
+                    }
+                }
+                "rename" => {
+                    if fast {
+                        rename(p, to)?;
+                    } else {
+                        rename_checked_nofollow(path, dest)?;
+                    }
+                }
+                "copyFile" => {
+                    let copy_options = CopyOptions {
                         overwrite: o.overwrite,
-                    },
-                )?,
-                "cp" => copy_entry(
-                    p,
-                    to,
-                    CopyTreeOptions {
+                    };
+                    if fast {
+                        copy_file_with_options(p, to, copy_options)?;
+                    } else {
+                        copy_file_checked_nofollow(path, dest, copy_options)?;
+                    }
+                }
+                "cp" => {
+                    let tree_options = CopyTreeOptions {
                         overwrite: o.overwrite,
                         preserve_timestamps: o.preserve_timestamps,
-                    },
-                )?,
-                "move" => move_entry(
-                    p,
-                    to,
-                    MoveOptions {
+                    };
+                    if fast {
+                        copy_entry(p, to, tree_options)?;
+                    } else {
+                        let mut authorize = state.checked_authorize(op);
+                        copy_entry_checked_nofollow_authorized(
+                            path,
+                            dest,
+                            tree_options,
+                            &mut authorize,
+                        )?;
+                    }
+                }
+                "move" => {
+                    let move_options = MoveOptions {
                         overwrite: o.overwrite,
-                    },
-                )?,
-                "link" => link(p, to)?,
-                "symlink" => symlink_with_options(p, to, o.kind)?,
-                "ensureLink" => ensure_link(p, to)?,
-                "ensureSymlink" => ensure_symlink(p, to)?,
-                "ensureDir" => ensure_dir(p)?,
-                "ensureFile" => ensure_file(p)?,
-                "emptyDir" => empty_dir(p)?,
+                    };
+                    if fast {
+                        move_entry(p, to, move_options)?;
+                    } else {
+                        let mut authorize = state.checked_authorize(op);
+                        move_checked_nofollow_authorized(path, dest, move_options, &mut authorize)?;
+                    }
+                }
+                "link" => {
+                    if fast {
+                        link(p, to)?;
+                    } else {
+                        link_checked_nofollow(path, dest)?;
+                    }
+                }
+                "symlink" => {
+                    if fast {
+                        symlink_with_options(p, to, o.kind)?;
+                    } else {
+                        symlink_checked_nofollow(path, dest, o.kind)?;
+                    }
+                }
+                "ensureLink" => {
+                    if fast {
+                        ensure_link(p, to)?;
+                    } else {
+                        ensure_link_checked_nofollow(path, dest)?;
+                    }
+                }
+                "ensureSymlink" => {
+                    if fast {
+                        ensure_symlink(p, to)?;
+                    } else {
+                        ensure_symlink_checked_nofollow(path, dest)?;
+                    }
+                }
+                "ensureDir" => {
+                    if fast {
+                        ensure_dir(p)?;
+                    } else {
+                        ensure_dir_checked_nofollow(path)?;
+                    }
+                }
+                "ensureFile" => {
+                    if fast {
+                        ensure_file(p)?;
+                    } else {
+                        ensure_file_checked_nofollow(path)?;
+                    }
+                }
+                "emptyDir" => {
+                    if fast {
+                        empty_dir(p)?;
+                    } else {
+                        let mut authorize = state.checked_authorize(op);
+                        empty_dir_checked_nofollow_authorized(path, &mut authorize)?;
+                    }
+                }
                 _ => return Err(FsError::unsupported("filesystem operation")),
             }
             Output::Void
@@ -963,11 +1757,19 @@ fn output<'js>(ctx: &Ctx<'js>, state: &FsState, value: Output) -> Result<Value<'
         Output::Text(s) => s.into_js(ctx),
         Output::Bytes(b) => Ok(rquickjs::TypedArray::new(ctx.clone(), b)?.into_value()),
         Output::Info(m) => Ok(info(ctx, m)?.into_value()),
-        Output::Token(id) => Ok(Class::instance(
+        Output::Token {
+            id,
+            path,
+            read,
+            write,
+        } => Ok(Class::instance(
             ctx.clone(),
             FileToken {
                 table: state.table.clone(),
                 id,
+                path,
+                read,
+                write,
             },
         )?
         .into_value()),
@@ -1126,6 +1928,11 @@ fn resource_sync<'js>(
         state.table.close(token.id).map_err(|e| throw(&ctx, e))?;
         return Ok(Value::new_undefined(ctx));
     }
+    // Retained handles are rechecked against the live engine on every
+    // operation other than close.
+    state
+        .check_handle(&token.path, token.read, token.write, &op)
+        .map_err(|e| throw(&ctx, e))?;
     let lease = state.table.acquire(token.id).map_err(|e| throw(&ctx, e))?;
     let (request, _budget) = snapshot(&ctx, &state, &op, request)?;
     let result = resource(lease, &op, request, &AtomicBool::new(false), false)
@@ -1141,6 +1948,12 @@ fn resource_async<'js>(
 ) -> Result<Value<'js>> {
     let state = state(&ctx)?;
     // Acquire on the engine thread, never after the worker has been queued.
+    {
+        let borrowed = token.borrow();
+        state
+            .check_handle(&borrowed.path, borrowed.read, borrowed.write, &op)
+            .map_err(|e| throw(&ctx, e))?;
+    }
     let lease = state
         .table
         .acquire(token.borrow().id)
@@ -1208,6 +2021,9 @@ mod tests {
         let guard = FileToken {
             table: state.table.clone(),
             id,
+            path: path.to_string_lossy().into_owned(),
+            read: true,
+            write: false,
         };
         let lease = state.table.acquire(id).unwrap();
         drop(guard);
@@ -1228,6 +2044,10 @@ mod tests {
     fn directory_cursor_zero_limit_overflow_eof_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(FsState::new(false));
+        state.set_permissions(
+            Arc::new(vaeljs_module_policy::permissions::PermissionEngine::allow_all()),
+            dir.path().to_path_buf(),
+        );
         let cancel = AtomicBool::new(false);
         let run = |op, request| {
             let mut budget = Budget::reserve(&state, 0, false)?;

@@ -79,6 +79,26 @@ fn ok_result<'js>(ctx: &Ctx<'js>, value: impl rquickjs::IntoJs<'js>) -> Result<O
     Ok(obj)
 }
 
+fn err_permission<'js>(ctx: &Ctx<'js>, verb: &str) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    define_prop(&obj, "ok", false)?;
+    define_prop(&obj, "code", "VAEL_PERMISSION_DENIED")?;
+    define_prop(&obj, "message", format!("Permission denied: {verb}"))?;
+    Ok(obj)
+}
+
+/// Host-file archive backends fail closed in checked mode (bytes ops over
+/// already-read buffers remain available). Missing state also fails closed
+/// via the snapshot fallback.
+fn archive_host_file_denied<'js>(ctx: &Ctx<'js>, verb: &str) -> Result<Option<Object<'js>>> {
+    let snap = crate::perm_state::snapshot(ctx);
+    if snap.fast_path {
+        return Ok(None);
+    }
+    err_permission(ctx, verb).map(Some)
+}
+
 fn err_result<'js>(ctx: &Ctx<'js>, err: &ArchiveError) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     set_null_proto(ctx, &obj)?;
@@ -756,6 +776,15 @@ fn host_detect_format<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Valu
     let val = &args.0[0];
     let detected = if val.is_string() {
         let path_str = read_strict_string(&ctx, val, "input must be a string or Uint8Array")?;
+        if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
+            let _ = obj;
+            return Err(crate::native::throw_coded_error(
+                &ctx,
+                None,
+                "VAEL_PERMISSION_DENIED",
+                "Permission denied: fs:read",
+            ));
+        }
         detect_format_from_path(Path::new(&path_str))
     } else {
         with_uint8_array_bytes(&ctx, val, "input must be a string or Uint8Array", |bytes| {
@@ -1013,6 +1042,9 @@ fn host_list_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
             "listSync takes one or two arguments",
         ));
     }
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
+        return Ok(obj);
+    }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
         Ok(v) => v,
@@ -1031,6 +1063,9 @@ fn host_list<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             &ctx,
             "list takes one or two arguments",
         ));
+    }
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
+        return resolved_outcome_promise(&ctx, obj);
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
@@ -1055,6 +1090,9 @@ fn host_read_entry_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
         ));
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
+        return Ok(obj);
+    }
     let entry_path = read_strict_string(&ctx, &args.0[1], "entryPath must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(2))? {
         Ok(v) => v,
@@ -1078,6 +1116,9 @@ fn host_read_entry<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         ));
     }
     let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:read")? {
+        return resolved_outcome_promise(&ctx, obj);
+    }
     let entry_path = read_strict_string(&ctx, &args.0[1], "entryPath must be a string")?;
     let (format, limits) = match parse_unpack_options(&ctx, args.0.get(2))? {
         Ok(v) => v,
@@ -1110,6 +1151,9 @@ fn host_extract_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
         Err(err) => return err_result(&ctx, &err),
     };
 
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+        return Ok(obj);
+    }
     match extract_file(Path::new(&archive_path), Path::new(&dest_dir), &options) {
         Ok(res) => {
             let js_res = extract_result_to_js(&ctx, res)?;
@@ -1135,6 +1179,9 @@ fn host_extract<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
             return resolved_outcome_promise(&ctx, obj);
         }
     };
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+        return resolved_outcome_promise(&ctx, obj);
+    }
     spawn_archive_op(
         &ctx,
         move || extract_file(Path::new(&archive_path), Path::new(&dest_dir), &options),
@@ -1304,6 +1351,9 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         Err(err) => return err_result(&ctx, &err),
     };
 
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+        return Ok(obj);
+    }
     match create_file(Path::new(&dest_path), &sources, &opts) {
         Ok(res) => {
             let js_res = create_result_to_js(&ctx, &dest_path, res)?;
@@ -1321,6 +1371,9 @@ fn host_create<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>>
             return resolved_outcome_promise(&ctx, obj);
         }
     };
+    if let Some(obj) = archive_host_file_denied(&ctx, "fs:write")? {
+        return resolved_outcome_promise(&ctx, obj);
+    }
     let dest_for_worker = dest_path.clone();
     spawn_archive_op(
         &ctx,

@@ -680,6 +680,7 @@ fn user_groups_async_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Va
     )
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn user_is_elevated_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "isElevated takes no arguments"));
@@ -1533,6 +1534,7 @@ fn read_proc_query<'js>(
     Ok((query, case_sensitive))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn throw_proc_error(ctx: &Ctx<'_>, err: &os_core::ProcError) -> rquickjs::Error {
     match err {
         os_core::ProcError::InvalidInput(msg) => Exception::throw_type(ctx, msg),

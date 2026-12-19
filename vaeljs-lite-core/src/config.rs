@@ -62,7 +62,12 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
     #[allow(unused_mut, reason = "ports are feature-gated")]
     let mut runtime = vaeljs_std::config::ConfigRuntime::process();
     let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
-        return runtime;
+        // Missing permission state fails closed to an empty environment.
+        return if crate::perm_state::snapshot(ctx).fast_path {
+            runtime
+        } else {
+            vaeljs_std::config::ConfigRuntime::with_env(Vec::new())
+        };
     };
     #[allow(unused_mut, reason = "virtual-fs detection is feature-gated")]
     let mut isolated_env = state.is_worker || state.in_virtual_fs;
@@ -103,7 +108,69 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
         let snapshot = vfs.borrow().snapshot();
         runtime.files = Some(Arc::new(snapshot));
     }
+    if !state.permission_fast_path {
+        // Checked mode: filter the captured environment through
+        // `env:read` (fail closed per key).
+        let snap = crate::perm_state::PermSnapshot {
+            engine: std::sync::Arc::clone(&state.permissions),
+            cwd: state.permission_cwd.clone(),
+            fast_path: false,
+        };
+        #[allow(unused_mut)]
+        let mut entries = runtime.env.clone().unwrap_or_default();
+        if runtime.env.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                entries = vaeljs_std::env::process::to_object().into_iter().collect();
+            }
+        }
+        runtime.env = Some(
+            entries
+                .into_iter()
+                .filter(|(key, _)| {
+                    crate::perm_state::check_env_snapshot(
+                        &snap,
+                        vaeljs_module_policy::permissions::EnvVerb::Read,
+                        key,
+                        "vael:config",
+                        "load",
+                    )
+                    .is_ok()
+                })
+                .collect(),
+        );
+    }
     runtime
+}
+
+/// Whether the JSON load descriptor references any host-file source.
+fn config_input_has_host_file_source(input: &str) -> bool {
+    // Fail closed: an unparseable descriptor is treated as a host-file
+    // source so checked mode denies it instead of loading blind.
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) else {
+        return true;
+    };
+    let Some(sources) = parsed.get("sources").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    sources.iter().any(|source| {
+        let Some(obj) = source.as_object() else {
+            return false;
+        };
+        if obj.contains_key("path") {
+            return true;
+        }
+        matches!(
+            obj.get("kind").and_then(|v| v.as_str()),
+            Some("json" | "jsonc" | "yaml" | "toml" | "dotenv" | "keepass" | "file")
+        )
+    })
+}
+
+const CONFIG_PERMISSION_DENIED_ENVELOPE: &str = "{\"ok\":false,\"code\":\"VAEL_PERMISSION_DENIED\",\"message\":\"Permission denied: vael:config host-file sources are not mediated in checked mode\"}";
+
+fn config_checked_host_file_denied(ctx: &Ctx<'_>, input: &str) -> bool {
+    !crate::perm_state::snapshot(ctx).fast_path && config_input_has_host_file_source(input)
 }
 
 fn host_load<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
@@ -111,6 +178,9 @@ fn host_load<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
         return Ok("{\"ok\":false,\"code\":\"VAEL_CONFIG_INVALID_OPTION\",\"message\":\"config load input must be a string\"}".to_owned());
     };
     let text = input.to_string()?;
+    if config_checked_host_file_denied(&ctx, &text) {
+        return Ok(CONFIG_PERMISSION_DENIED_ENVELOPE.to_owned());
+    }
     let runtime = capture_runtime(&ctx);
     Ok(vaeljs_std::config::load_envelope_with_runtime(
         &text, &runtime,
@@ -129,6 +199,12 @@ fn host_load_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         return Ok(promise.into_value());
     };
     let text = input.to_string()?;
+    if config_checked_host_file_denied(&ctx, &text) {
+        let (promise, resolve, _reject) = Promise::new(&ctx)?;
+        let msg = JsString::from_str(ctx.clone(), CONFIG_PERMISSION_DENIED_ENVELOPE)?.into_value();
+        resolve.call::<_, ()>((msg,))?;
+        return Ok(promise.into_value());
+    }
     let runtime = capture_runtime(&ctx);
     #[cfg(target_arch = "wasm32")]
     {

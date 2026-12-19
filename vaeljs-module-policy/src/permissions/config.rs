@@ -227,9 +227,15 @@ pub enum ManifestPermissionMode {
     /// none, while an omitted `allow` imposes no ceiling and adds only denies.
     #[default]
     CeilingOnly,
-    /// Manifest `allow` rules grant permissions for local project runs, except
-    /// an explicit empty `allow: []` still caps at none. Denies from the CLI,
-    /// environment, and manifest always override.
+    /// Manifest `allow` rules grant permissions for local project runs when
+    /// the launcher supplied no positive allow rules of its own. When
+    /// explicit launcher allow rules are present (CLI `--allow-*`,
+    /// `VAELJS_ALLOW_*`, or `--allow-all`, unless the launcher rules are
+    /// pure denies), manifest allows intersect with the explicit ceiling
+    /// and can never widen it. Multiple manifest layers always intersect
+    /// (a workspace member can never widen the root). An explicit empty
+    /// `allow: []` still caps at none. Denies from the CLI, environment,
+    /// and manifest always override.
     ActiveLocal,
 }
 
@@ -312,9 +318,15 @@ pub struct ResolvedLauncherPermissions {
 /// - [`ManifestPermissionMode::CeilingOnly`]: every explicit manifest `allow`
 ///   layer strictly intersects the effective grants (`allow: []` caps at none),
 ///   while an omitted `allow` adds only manifest denies.
-/// - [`ManifestPermissionMode::ActiveLocal`]: manifest `allow` rules grant for
-///   local project runs, except an explicit empty `allow: []` caps at none;
-///   every deny from the CLI, environment, or manifest still overrides.
+/// - [`ManifestPermissionMode::ActiveLocal`]: when the launcher supplied no
+///   positive allow rules (CLI `--allow-*`, `VAELJS_ALLOW_*`, or
+///   `--allow-all`), manifest `allow` rules grant for local project runs,
+///   intersected against launcher denies. When explicit launcher allow
+///   rules are present, manifest allows intersect with the explicit ceiling
+///   instead of widening it. Multiple manifest layers always intersect
+///   (a workspace member can never widen the workspace root), and an
+///   explicit empty `allow: []` caps at none; every deny from the CLI,
+///   environment, or manifest still overrides.
 ///
 /// # Errors
 ///
@@ -350,19 +362,43 @@ pub fn compose_cli_permissions(
                 }
             }
             ManifestPermissionMode::ActiveLocal => {
-                let mut capped_at_none = false;
+                // Explicit launcher allows (CLI `--allow-*` /
+                // `VAELJS_ALLOW_*` / `--allow-all`) form a ceiling that
+                // manifest allows can only narrow, never widen. A launcher
+                // layer carrying only denies is not an allow ceiling, so
+                // active manifest allows still grant underneath it.
+                let explicit_has_allow = base.has_allow();
+                let mut manifest_allows: Vec<PermissionLayer> = Vec::new();
                 for manifest_layer in manifest_layers {
                     base = base.union_with(&manifest_layer.deny)?;
                     if let Some(allow) = manifest_layer.allow {
-                        if allow.is_empty() {
-                            capped_at_none = true;
-                        } else {
-                            base = base.union_with(&allow)?;
-                        }
+                        manifest_allows.push(allow);
                     }
                 }
-                if capped_at_none {
-                    ceilings.push(PermissionLayer::closed());
+                if explicit_has_allow {
+                    ceilings.push(base);
+                    ceilings.extend(manifest_allows);
+                    // The explicit ceiling (plus every merged deny) is a
+                    // frozen layer; the local identity layer adds no grant
+                    // of its own, so the effective grant is exactly the
+                    // intersection of launcher and manifest allows.
+                    let local = PermissionLayer::identity();
+                    let policy = PermissionPolicy::from_layers(ceilings, local)?;
+                    let policy_path = cli_policy.or(env_config.policy_path);
+                    return Ok(ResolvedLauncherPermissions {
+                        policy,
+                        policy_path,
+                        only_explicit,
+                    });
+                }
+                if !manifest_allows.is_empty() {
+                    // No explicit launcher allow: the manifest layers grant,
+                    // intersected with each other (every layer is a ceiling,
+                    // so a workspace member can never widen the root) and
+                    // with every launcher/manifest deny merged into the
+                    // identity local layer.
+                    ceilings.extend(manifest_allows);
+                    base = PermissionLayer::identity().union_with(&base)?;
                 }
             }
         }

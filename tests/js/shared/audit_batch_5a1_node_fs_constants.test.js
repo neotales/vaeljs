@@ -590,6 +590,7 @@ test("NCONST-05/06/07/08/09/10/15: node:constants completeness and values", () =
     if (isLinux) {
         const keys = Object.keys(constants);
         assert.strictEquals(keys.length, 240, `keys=${keys.length}`);
+        assert.strictEquals(constants.O_ACCMODE, undefined);
         assert.strictEquals(constants.EWOULDBLOCK, 11);
         assert.strictEquals(constants.EADDRINUSE, 98);
         assert.strictEquals(constants.ECONNREFUSED, 111);
