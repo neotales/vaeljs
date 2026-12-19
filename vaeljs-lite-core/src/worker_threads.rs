@@ -5273,9 +5273,11 @@ mod tests {
                     return "spawned";
                 } catch (error) { return error && error.code ? error.code : String(error); }
             };
-            // Parameterized padding depth: 140 frames fits the default
-            // 1 MiB debug C stack on every OS; 250 does not (see the
-            // 2 MiB-stack run in the host test below).
+            // Parameterized padding depth: 140 frames may already
+            // overflow the default 1 MiB debug C stack on macOS/
+            // Windows before spawnFn runs (see main140 below); the
+            // 250-frame run uses an explicitly sized thread and a
+            // 4 MiB stack (see the host test below).
             exports.spawnViaPaddedReflectApplyN = (spawnFn, count) => {
                 try {
                     let a = [spawnFn, null, []];
@@ -5357,9 +5359,12 @@ mod tests {
             "#,
         )
         .expect("write main mjs");
-        // Default 1 MiB stack: 140 nested Reflect.apply frames still
-        // fits the debug C stack on macOS/Windows/Linux and must stay
-        // denied (past MAX_STACK_FRAMES = 128).
+        // Default 1 MiB stack: 140 nested Reflect.apply frames are
+        // past MAX_STACK_FRAMES = 128 and must never spawn. On Linux
+        // they reach the spawn and stay denied; on macOS/Windows
+        // debug builds QuickJS may reject the recursion with a
+        // RangeError before `new Worker` can execute -- either way
+        // the spawn must not happen (`viaPadded140 !== "spawned"`).
         let main140 = dir.path().join("main140.mjs");
         std::fs::write(
             &main140,
@@ -5369,9 +5374,14 @@ mod tests {
             const requireFn = createRequire(import.meta.url);
             const helper = requireFn("./helper.cjs");
             if (helper.value !== 42) throw new Error("helper.cjs did not load");
-            const trampolineSpawn = () => new Worker("1 + 1", { eval: true });
+            let reachedSpawn = false;
+            const trampolineSpawn = () => { reachedSpawn = true; return new Worker("1 + 1", { eval: true }); };
             const viaPadded140 = helper.spawnViaPaddedReflectApplyN(trampolineSpawn, 140);
-            if (viaPadded140 !== "ERR_ACCESS_DENIED") {
+            if (reachedSpawn) {
+                if (viaPadded140 !== "ERR_ACCESS_DENIED") {
+                    throw new Error("140-frame padded Reflect.apply spawn not denied: " + viaPadded140);
+                }
+            } else if (!String(viaPadded140).startsWith("RangeError:")) {
                 throw new Error("140-frame padded Reflect.apply spawn not denied: " + viaPadded140);
             }
             "#,
@@ -5390,20 +5400,33 @@ mod tests {
         drop(runtime140);
         // 250 nested Reflect.apply C frames overflow the default
         // 1 MiB debug C stack on macOS/Windows before reaching the
-        // spawn; run the full scenario under a 2 MiB stack (still
-        // <= 8 MiB, so the extended probe runs) to exercise all 250
-        // real frames on every OS.
-        let mut runtime = crate::Runtime::with_options(
-            crate::RuntimeOptions::new()
-                .with_local_cjs_root(dir.path())
-                .with_node_compat(true)
-                .with_worker_host(true)
-                .with_max_stack_size(2 * 1024 * 1024),
-        )
-        .expect("esm+cjs runtime");
-        runtime
-            .run_file(&main)
-            .expect("ESM spawns after confined CJS load must succeed");
+        // spawn, and default OS test threads have smaller stacks
+        // there than on Linux. Run the full scenario on an explicit
+        // 8 MiB-stack thread with a 4 MiB max stack size (still
+        // <= 8 MiB, so the extended probe runs) so all 250 real
+        // frames actually execute `new Worker` and stay denied on
+        // Linux, macOS, and Windows alike.
+        let local_root = dir.path().to_owned();
+        let handle = std::thread::Builder::new()
+            .name("wt-confined-250".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut runtime = crate::Runtime::with_options(
+                    crate::RuntimeOptions::new()
+                        .with_local_cjs_root(local_root)
+                        .with_node_compat(true)
+                        .with_worker_host(true)
+                        .with_max_stack_size(4 * 1024 * 1024),
+                )
+                .expect("esm+cjs runtime");
+                runtime
+                    .run_file(&main)
+                    .expect("ESM spawns after confined CJS load must succeed");
+            })
+            .expect("spawn wt-confined-250 thread");
+        handle
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
     }
 
     #[test]

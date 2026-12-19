@@ -1114,9 +1114,25 @@ test("R2-M4/L1 control escaping in errors/help/filenames; completer honors allow
             const helpOut = h.text().slice(marker);
             vaelAssert.ok(!helpOut.includes("\x1b"), "raw ESC must not reach help output");
             vaelAssert.ok(helpOut.includes("\\x1B"), helpOut);
+            // U+202E is valid in filenames on POSIX and NTFS, so the
+            // save succeeds on every platform; only its reporting
+            // must escape the raw bidi control.
+            const bidiSaveMarker = h.text().length;
+            h.input.write(`.save ${join(dir, "bad\u202ename.txt")}\n`);
+            await waitFor(() => h.text().slice(bidiSaveMarker).includes("Session saved to:"), "bidi save output");
+            const bidiSaveOut = h.text().slice(bidiSaveMarker);
+            vaelAssert.ok(!bidiSaveOut.includes("\u202e"), "raw U+202E must not reach save output");
+            vaelAssert.ok(bidiSaveOut.includes("\\u202E"), bidiSaveOut);
+            // \x1b (0x1B) is illegal in NTFS filenames (0x00..0x1F),
+            // so on Windows the save fails instead of succeeding;
+            // either path must escape the raw ESC in its reporting.
             const saveMarker = h.text().length;
             h.input.write(`.save ${join(dir, "bad\x1bname.txt")}\n`);
-            await waitFor(() => h.text().slice(saveMarker).includes("Session saved to:"), "save output");
+            if (process.platform === "win32") {
+                await waitFor(() => h.text().slice(saveMarker).includes("Failed to save:"), "save output");
+            } else {
+                await waitFor(() => h.text().slice(saveMarker).includes("Session saved to:"), "save output");
+            }
             const saveOut = h.text().slice(saveMarker);
             vaelAssert.ok(!saveOut.includes("\x1b"), "raw ESC must not reach save output");
             vaelAssert.ok(saveOut.includes("\\x1B"), saveOut);
