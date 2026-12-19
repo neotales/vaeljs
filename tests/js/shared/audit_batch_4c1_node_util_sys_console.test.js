@@ -460,7 +460,9 @@ test("NUTIL-16/NCONS-09: custom hooks cannot recurse forever; deep and DAG input
     let deep = { v: 1 };
     for (let i = 0; i < 300; i += 1) deep = { n: deep };
     const deepText = inspect(deep, { depth: null });
-    assert.ok(deepText.length > 1000, deepText.length);
+    assert.ok(!deepText.includes("<Inspection threw"), deepText);
+    if (Vael.engine === "vael-lite") assert.ok(deepText.includes("[Object]"), deepText);
+    assert.ok(deepText.length > (Vael.engine === "vael-lite" ? 400 : 1000), deepText.length);
 
     let dag = { v: 1 };
     for (let i = 0; i < 14; i += 1) dag = { a: dag, b: dag };

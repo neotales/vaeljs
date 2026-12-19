@@ -498,18 +498,31 @@
                 const onConnected = (socketId) => {
                     setNetSocketToken(this, null);
                     if (this.destroyed) {
-                        host.netSocketDestroy(socketId);
+                        try {
+                            host.netSocketDestroy(socketId);
+                        } catch {
+                            // Socket may already be closed host-side.
+                        }
                         return;
                     }
                     setNetSocketId(this, socketId);
                     if (this._unrefed) host.netSocketUnref?.(socketId);
                     this.connecting = false;
-                    this._refreshAddresses();
-                    if (this._noDelay !== undefined) {
-                        host.netSocketSetNoDelay(socketId, Boolean(this._noDelay));
-                    }
-                    if (this._keepAlive) {
-                        host.netSocketSetKeepAlive(socketId, true, this._keepAliveInitialDelay);
+                    try {
+                        this._refreshAddresses();
+                        if (this._noDelay !== undefined) {
+                            host.netSocketSetNoDelay(socketId, Boolean(this._noDelay));
+                        }
+                        if (this._keepAlive) {
+                            host.netSocketSetKeepAlive(socketId, true, this._keepAliveInitialDelay);
+                        }
+                    } catch (setupErr) {
+                        if (setupErr && setupErr.code === "ERR_STREAM_DESTROYED") {
+                            this.destroy();
+                        } else {
+                            onFailed(setupErr);
+                        }
+                        return;
                     }
                     const waiters = this._connectWaiters;
                     this._connectWaiters = [];
@@ -1063,13 +1076,23 @@
                 netAttachPromise(host.netServerAccept(serverId),
                     bindAsyncContinuation((socketId) => {
                         if (socketId === null || this._closing || this._listenToken !== listenToken) {
-                            if (socketId !== null) host.netSocketDestroy(socketId);
+                            if (socketId !== null) {
+                                try {
+                                    host.netSocketDestroy(socketId);
+                                } catch {
+                                    // Socket may already be closed host-side.
+                                }
+                            }
                             this._maybeEmitClose(listenToken);
                             return;
                         }
                         if (this.maxConnections !== undefined && this.maxConnections !== null
                             && netSetSize(this._connections) >= this.maxConnections) {
-                            host.netSocketDestroy(socketId);
+                            try {
+                                host.netSocketDestroy(socketId);
+                            } catch {
+                                // Socket may already be closed host-side.
+                            }
                             this._acceptLoop(listenToken);
                             return;
                         }
@@ -1082,9 +1105,22 @@
                         });
                         setNetSocketId(sock, socketId);
                         sock.pending = false;
-                        sock._refreshAddresses();
-                        if (this._noDelay !== undefined) sock.setNoDelay(Boolean(this._noDelay));
-                        if (this._keepAlive) sock.setKeepAlive(true, this._keepAliveInitialDelay);
+                        try {
+                            sock._refreshAddresses();
+                            if (this._noDelay !== undefined) {
+                                sock.setNoDelay(Boolean(this._noDelay));
+                            }
+                            if (this._keepAlive) {
+                                sock.setKeepAlive(true, this._keepAliveInitialDelay);
+                            }
+                        } catch (setupErr) {
+                            sock.destroy();
+                            this._acceptLoop(listenToken);
+                            if (!(setupErr && setupErr.code === "ERR_STREAM_DESTROYED")) {
+                                this.emit("error", setupErr);
+                            }
+                            return;
+                        }
                         netSetAdd(this._connections, sock);
                         sock.once("close", () => {
                             netSetDelete(this._connections, sock);

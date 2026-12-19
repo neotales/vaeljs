@@ -1823,7 +1823,7 @@
     // Lite (QuickJS) frames are far more expensive than V8's, so the
     // hard recursion budget is engine-aware: past it, inspect degrades
     // to placeholders instead of overflowing the engine stack (NUTIL-16).
-    const INSPECT_MAX_DEPTH_HARD = typeof isV8 !== "undefined" && isV8 ? 1000 : 32;
+    const INSPECT_MAX_DEPTH_HARD = typeof isV8 !== "undefined" && isV8 ? 1000 : 20;
 
     function inspectIsBidiControl(code) {
         return code === 0x061c || code === 0x200e || code === 0x200f

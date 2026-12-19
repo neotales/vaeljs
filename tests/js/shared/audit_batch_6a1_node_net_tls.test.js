@@ -127,6 +127,18 @@ hGiVodqBMgtyzXkkzFZlEfgS5NjgMLbsEJgovS1QexsMIumT9enWAylCMYYh9fmJ
 const PASSPHRASE = "testpass";
 const IS_WINDOWS = process.platform === "win32";
 
+const EXPECTED_TEARDOWN_CODES = new Set([
+    "ECONNRESET", "EPIPE", "ERR_STREAM_DESTROYED", "ECONNABORTED", "ECANCELED", "EOF",
+]);
+function ignoreTeardownError(sock) {
+    sock.on("error", (err) => {
+        const code = err && typeof err === "object" ? err.code : undefined;
+        if (!EXPECTED_TEARDOWN_CODES.has(code)) {
+            throw err;
+        }
+    });
+}
+
 function listen(server, ...args) {
     return new Promise((resolve, reject) => {
         server.once("error", reject);
@@ -289,7 +301,7 @@ test("NNET-01 pending dials are capped and destroy() cancels them", async () => 
     if (before >= 0 && after >= 0) {
         assert.ok(after <= before + 96, `fd count grew from ${before} to ${after} after destroy`);
     }
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const probe = net.connect(server.address().port, "127.0.0.1");
     await once(probe, "connect");
@@ -338,7 +350,7 @@ test("NNET-05 destroy() settles writes blocked on a non-draining peer", async ()
 });
 
 test("NNET-17 writes queued while connecting settle on destroy", async () => {
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const sock = net.connect(server.address().port, "127.0.0.1");
     let callbackErr = "not-called";
@@ -350,7 +362,7 @@ test("NNET-17 writes queued while connecting settle on destroy", async () => {
 });
 
 test("NNET-09/22 Happy Eyeballs attempt tracking and custom lookup", async () => {
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const client = net.connect({ port: server.address().port, host: "localhost" });
     await once(client, "connect");
@@ -376,7 +388,7 @@ test("NNET-09/22 Happy Eyeballs attempt tracking and custom lookup", async () =>
 });
 
 test("NNET-10 localAddress binding fails closed when unbindable", async () => {
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const port = server.address().port;
     const bad = net.connect({ port, host: "127.0.0.1", localAddress: "192.0.2.77" });
@@ -390,7 +402,7 @@ test("NNET-10 localAddress binding fails closed when unbindable", async () => {
 });
 
 test("NNET-11 default listen bind", async () => {
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0);
     const addr = server.address();
     assert.ok(addr && (addr.address === "::" || addr.address === "0.0.0.0"), `unexpected default bind ${JSON.stringify(addr)}`);
@@ -407,7 +419,7 @@ test("NNET-11 default listen bind", async () => {
 // silently returning inside the test body.
 let ipv6BindErrorCode = null;
 try {
-    const probe = net.createServer((sock) => sock.end("ok"));
+    const probe = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(probe, { port: 0, host: "::", ipv6Only: true });
     await closeServer(probe);
 } catch (err) {
@@ -422,7 +434,7 @@ registerIpv6Test("NNET-11 ipv6Only excludes IPv4", async () => {
     // REV-8: bind the IPv6 wildcard with ipv6Only so an IPv4 connect
     // to 127.0.0.1 is genuinely refused (binding ::1 would also refuse
     // v4 but would not prove the dual-stack socket excludes v4).
-    const v6Server = net.createServer((sock) => sock.end("ok"));
+    const v6Server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(v6Server, { port: 0, host: "::", ipv6Only: true });
     assert.strictEquals(v6Server.address().family, "IPv6");
     const v4Again = net.connect(v6Server.address().port, "127.0.0.1");
@@ -455,7 +467,7 @@ test("NNET-12/15 Unix sockets work, unlink on close, and re-listen (both engines
     client.destroy();
     await closeServer(server);
     assert.strictEquals(fs.existsSync(sockPath), false, "stale unix socket file must be unlinked");
-    const server2 = net.createServer((sock) => sock.end("again"));
+    const server2 = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("again"); });
     await listen(server2, sockPath);
     await closeServer(server2);
     assert.strictEquals(fs.existsSync(sockPath), false);
@@ -497,6 +509,7 @@ test("NNET-19 writes larger than the 16 MiB host cap are chunked", async () => {
 test("NNET-03/22 keepalive, fd rejection, listen signal, highWaterMark", async () => {
     throwsCode(() => new net.Socket({ fd: 1 }), "ERR_NOT_IMPLEMENTED");
     const server = net.createServer({ highWaterMark: 1024 }, (sock) => {
+        ignoreTeardownError(sock);
         assert.strictEquals(sock.readableHighWaterMark ?? sock.writableHighWaterMark, 1024);
         sock.setKeepAlive(true, 1000).setNoDelay(true);
         sock.end("ok");
@@ -522,7 +535,7 @@ test("NNET-22 listen() with readableAll/writableAll Unix permissions", async () 
     if (IS_WINDOWS) return;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-6a1p-"));
     const sockPath = path.join(dir, "perm.sock");
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, { path: sockPath, readableAll: true, writableAll: true });
     const mode = fs.statSync(sockPath).mode;
     assert.ok((mode & 0o444) === 0o444, `expected world-readable socket, mode=${mode.toString(8)}`);
@@ -725,7 +738,7 @@ test("NTLS-20/21 secureContext threading, validation, SNICallback, encrypted key
     await withTlsPair({ secureContext: ctx, ca: undefined }, {}, async (client) => {
         assert.strictEquals(client.authorized, true);
     });
-    const server = tls.createServer({ ca: CERT });
+    const server = tls.createServer({ ca: CERT }, (sock) => { ignoreTeardownError(sock); });
     server.setSecureContext({ cert: CERT, key: KEY });
     await listen(server, 0, "127.0.0.1");
     const client = tls.connect({
@@ -738,7 +751,7 @@ test("NTLS-20/21 secureContext threading, validation, SNICallback, encrypted key
     client.destroy();
     await closeServer(server);
 
-    const encServer = tls.createServer({ cert: CERT, key: ENC_KEY, passphrase: PASSPHRASE });
+    const encServer = tls.createServer({ cert: CERT, key: ENC_KEY, passphrase: PASSPHRASE }, (sock) => { ignoreTeardownError(sock); });
     await listen(encServer, 0, "127.0.0.1");
     const encClient = tls.connect({
         host: "127.0.0.1",
@@ -768,7 +781,7 @@ test("NTLS-20/21 secureContext threading, validation, SNICallback, encrypted key
 });
 
 test("NTLS-20 addContext registration and post-listen rejection", async () => {
-    const server = tls.createServer({ cert: CERT, key: KEY });
+    const server = tls.createServer({ cert: CERT, key: KEY }, (sock) => { ignoreTeardownError(sock); });
     server.addContext("localhost", { cert: CERT, key: KEY });
     await listen(server, 0, "127.0.0.1");
     throwsCode(
@@ -868,7 +881,7 @@ test("NTLS-25 TLSSocket setTimeout and connect timeout option fire", async () =>
         client.setTimeout(80);
         await timedOut;
     });
-    const plain = net.createServer((sock) => sock.resume());
+    const plain = net.createServer((sock) => { ignoreTeardownError(sock); sock.resume(); });
     await listen(plain, 0, "127.0.0.1");
     const client = tls.connect({
         host: "127.0.0.1",
@@ -1083,7 +1096,7 @@ test("R2-H4 Promise.prototype.then poisoning cannot forge socket ids", async () 
 });
 
 test("R2-M2 polluted Object.prototype cannot inject net/tls options", async () => {
-    const server = net.createServer((sock) => sock.end("ok"));
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const port = server.address().port;
     Object.prototype.path = "/tmp/vael-6a1-polluted.sock";
@@ -1109,7 +1122,7 @@ test("R2-M2 polluted Object.prototype cannot inject net/tls options", async () =
 
 test("R2-REV1 custom lookup all:true falls back and destroy-before-lookup never dials", async () => {
     const connections = [];
-    const server = net.createServer((sock) => { connections.push(sock); sock.end("ok"); });
+    const server = net.createServer((sock) => { ignoreTeardownError(sock); connections.push(sock); sock.end("ok"); });
     await listen(server, 0, "127.0.0.1");
     const port = server.address().port;
     const client = net.connect({
@@ -1743,10 +1756,10 @@ test("R5-M1 Object.prototype.rejectUnauthorized=false does not disable tls.conne
 });
 
 test("R5-M1 Object.prototype setters on key/passphrase/host/port are never invoked", async () => {
-    const plain = net.createServer((sock) => sock.end("ok"));
+    const plain = net.createServer((sock) => { ignoreTeardownError(sock); sock.end("ok"); });
     await listen(plain, 0, "127.0.0.1");
     const plainPort = plain.address().port;
-    const server = tls.createServer({ cert: CERT, key: KEY });
+    const server = tls.createServer({ cert: CERT, key: KEY }, (sock) => { ignoreTeardownError(sock); });
     await listen(server, 0, "127.0.0.1");
     const tlsPort = server.address().port;
     const keys = ["key", "passphrase", "host", "port", "rejectUnauthorized", "ca", "ticketKeys"];
@@ -1795,7 +1808,7 @@ test("R5-M1 Object.prototype setters on key/passphrase/host/port are never invok
 });
 
 test("R5-M2 poisoning Map.prototype.set does not intercept server.addContext", async () => {
-    const server = tls.createServer({ cert: CERT, key: KEY });
+    const server = tls.createServer({ cert: CERT, key: KEY }, (sock) => { ignoreTeardownError(sock); });
     const origSet = Map.prototype.set;
     let poisonCalls = 0;
     try {
@@ -1819,7 +1832,7 @@ test("R5-M2 poisoning Map.prototype.set does not intercept server.addContext", a
 });
 
 test("R5-M2 RegExp replace/match and Array iterator poisons do not break encrypted-key decrypt or getPeerCertificate().raw", async () => {
-    const server = tls.createServer({ cert: CERT, key: KEY });
+    const server = tls.createServer({ cert: CERT, key: KEY }, (sock) => { ignoreTeardownError(sock); });
     await listen(server, 0, "127.0.0.1");
     const client = tls.connect({
         host: "127.0.0.1",
@@ -1860,4 +1873,115 @@ test("R5-M2 RegExp replace/match and Array iterator poisons do not break encrypt
     assert.ok(rawLength > 0, "getPeerCertificate().raw must carry the peer cert bytes");
     client.destroy();
     await closeServer(server);
+});
+
+test("R2 setup-error onConnected: ERR_STREAM_DESTROYED destroys silently, other errors emit error", async () => {
+    const origRefresh = net.Socket.prototype._refreshAddresses;
+    assert.strictEquals(typeof origRefresh, "function");
+    const runClientCase = async (makeErr) => {
+        let serverSocket = null;
+        const server = net.createServer((sock) => {
+            sock.on("error", () => {});
+            serverSocket = sock;
+            sock.end("ok");
+        });
+        await listen(server, 0, "127.0.0.1");
+        const events = { connect: 0, errors: [], close: 0 };
+        let client = null;
+        let thrown = false;
+        try {
+            net.Socket.prototype._refreshAddresses = function () {
+                if (this === client && !thrown) { thrown = true; throw makeErr(); }
+                return origRefresh.call(this);
+            };
+            client = net.connect(server.address().port, "127.0.0.1");
+            client.on("connect", () => { events.connect++; });
+            client.on("error", (err) => { events.errors.push(err); });
+            client.on("close", () => { events.close++; });
+            for (let i = 0; i < 80 && events.close === 0; i++) await delay(25);
+            assert.ok(thrown, "onConnected setup wrapper must throw once");
+            assert.ok(events.close > 0, "client must close after setup error");
+            assert.strictEquals(client.destroyed, true);
+            return events;
+        } finally {
+            net.Socket.prototype._refreshAddresses = origRefresh;
+            if (client) client.destroy();
+            if (serverSocket) serverSocket.destroy();
+            await closeServer(server);
+        }
+    };
+    const destroyedEvents = await runClientCase(
+        () => Object.assign(new Error("closed"), { code: "ERR_STREAM_DESTROYED" }),
+    );
+    assert.strictEquals(destroyedEvents.connect, 0);
+    assert.strictEquals(destroyedEvents.errors.length, 0);
+    const boomEvents = await runClientCase(() => new Error("boom-setup"));
+    assert.strictEquals(boomEvents.connect, 0);
+    assert.strictEquals(boomEvents.errors.length, 1);
+    assert.strictEquals(boomEvents.errors[0].message, "boom-setup");
+});
+
+test("R2 setup-error _acceptLoop: ERR_STREAM_DESTROYED is silent, other errors emit server error, server keeps accepting", async () => {
+    const origRefresh = net.Socket.prototype._refreshAddresses;
+    assert.strictEquals(typeof origRefresh, "function");
+    const runServerCase = async (makeErr) => {
+        const connections = [];
+        const errors = [];
+        const server = net.createServer();
+        server.on("connection", (sock) => {
+            sock.on("error", () => {});
+            connections.push(sock);
+            sock.end("ok");
+        });
+        server.on("error", (err) => { errors.push(err); });
+        await listen(server, 0, "127.0.0.1");
+        const port = server.address().port;
+        const clientSockets = new Set();
+        let thrown = false;
+        const connectClient = () => {
+            const c = net.connect(port, "127.0.0.1");
+            clientSockets.add(c);
+            c.on("error", () => {});
+            c.on("data", () => {});
+            return c;
+        };
+        let first = null;
+        let second = null;
+        try {
+            net.Socket.prototype._refreshAddresses = function () {
+                if (!clientSockets.has(this) && !thrown) { thrown = true; throw makeErr(); }
+                return origRefresh.call(this);
+            };
+            first = connectClient();
+            for (let i = 0; i < 80 && !thrown; i++) await delay(25);
+            assert.ok(thrown, "_acceptLoop setup wrapper must throw once");
+            await delay(150);
+            const snapshot = { connections: connections.length, errors: errors.slice() };
+            net.Socket.prototype._refreshAddresses = origRefresh;
+            second = connectClient();
+            const body = once(second, "data");
+            await once(second, "connect");
+            for (let i = 0; i < 80 && connections.length < 1; i++) await delay(25);
+            assert.strictEquals(connections.length, 1, "server must accept a subsequent normal connection");
+            assert.strictEquals((await body)[0].toString(), "ok");
+            second.destroy();
+            first.destroy();
+            return snapshot;
+        } finally {
+            net.Socket.prototype._refreshAddresses = origRefresh;
+            if (second) second.destroy();
+            if (first) first.destroy();
+            for (const sock of connections) sock.destroy();
+            await closeServer(server);
+        }
+    };
+    const destroyedSnapshot = await runServerCase(
+        () => Object.assign(new Error("closed"), { code: "ERR_STREAM_DESTROYED" }),
+    );
+    assert.strictEquals(destroyedSnapshot.connections, 0);
+    assert.strictEquals(destroyedSnapshot.errors.length, 0);
+    const boomSnapshot = await runServerCase(() => new Error("boom-setup"));
+    assert.strictEquals(boomSnapshot.connections, 0);
+    assert.strictEquals(boomSnapshot.errors.length, 1);
+    assert.strictEquals(boomSnapshot.errors[0].message, "boom-setup");
 });
