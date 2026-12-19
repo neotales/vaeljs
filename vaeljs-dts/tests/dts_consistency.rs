@@ -1048,6 +1048,7 @@ fn declared_exports_match_expected_exports_one_to_one_for_both_profiles() {
 fn globals_and_index_match_profile_surfaces() {
     let expected_web_globals = [
         "ReadableStream",
+        "ReadableStreamBYOBRequest",
         "ReadableStreamDefaultController",
         "ReadableStreamDefaultReader",
         "WritableStream",
@@ -1069,6 +1070,7 @@ fn globals_and_index_match_profile_surfaces() {
         "btoa",
         "URL",
         "URLSearchParams",
+        "URLPattern",
         "Blob",
         "File",
         "FormData",

@@ -23,6 +23,7 @@ const ABSENT_WITHOUT_NODE_COMPAT: &[&str] = &[
     "global",
     "performance",
     "ReadableStream",
+    "ReadableStreamBYOBRequest",
     "File",
     "FormData",
     "Headers",
@@ -46,6 +47,7 @@ const NODE_ONLY_ABSENT_BY_DEFAULT: &[&str] = &[
 const WEB_PRESENT_BY_DEFAULT: &[&str] = &[
     "URL",
     "URLSearchParams",
+    "URLPattern",
     "TextEncoder",
     "TextDecoder",
     "atob",
@@ -73,6 +75,7 @@ const WEB_PRESENT_BY_DEFAULT: &[&str] = &[
     "PerformanceMeasure",
     "PerformanceObserver",
     "ReadableStream",
+    "ReadableStreamBYOBRequest",
     "ReadableStreamDefaultController",
     "ReadableStreamDefaultReader",
     "WritableStream",

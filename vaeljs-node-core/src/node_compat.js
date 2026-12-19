@@ -3623,7 +3623,7 @@
     // -------------------------------------------------------------------------
     // node:url
     // -------------------------------------------------------------------------
-    const { URL, URLSearchParams } = web.url;
+    const { URL, URLSearchParams, URLPattern } = web.url;
 
     // SEC-R4-L2: now that `URL` is initialized, capture its brand
     // getters (see the TDZ note at their `null` declarations above).
@@ -3689,6 +3689,7 @@
         pathToFileURL,
         URL,
         URLSearchParams,
+        URLPattern,
     };
 
     // -------------------------------------------------------------------------

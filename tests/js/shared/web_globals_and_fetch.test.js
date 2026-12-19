@@ -7,6 +7,7 @@ import { Worker, MessageChannel as WtMessageChannel, MessagePort as WtMessagePor
 test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by default", () => {
     const present = [
         "ReadableStream",
+        "ReadableStreamBYOBRequest",
         "ReadableStreamDefaultController",
         "ReadableStreamDefaultReader",
         "WritableStream",
@@ -26,6 +27,7 @@ test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by defau
         "btoa",
         "URL",
         "URLSearchParams",
+        "URLPattern",
         "Blob",
         "File",
         "FormData",

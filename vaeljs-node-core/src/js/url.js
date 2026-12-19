@@ -850,6 +850,7 @@
         return base.resolveObject(relative);
     }
 
+    urlMod.URLPattern = web !== null && web !== undefined && web.url ? web.url.URLPattern : undefined;
     urlMod.parse = parseUrl;
     urlMod.format = formatUrl;
     urlMod.resolve = resolveUrl;

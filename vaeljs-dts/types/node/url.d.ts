@@ -4,9 +4,11 @@
  * Available in both `vjs` and `vjs-lite` runtimes. Enabled by default unless
  * `--no-node-compat` is passed.
  *
- * Residual non-goal (NURL-18): the WHATWG `URLPattern` global is intentionally
- * not provided by either runtime; there is no stub or partial implementation.
- * Use `URL`/`URLSearchParams` and the helpers in this module instead.
+ * The WHATWG `URLPattern` global (formerly residual non-goal NURL-18) is
+ * provided by both runtimes and re-exported from this module with the same
+ * constructor identity as `globalThis.URLPattern`. Matching uses a bounded
+ * linear-time engine: user pattern groups are never compiled with the host
+ * regular-expression engine, and lookaround/backreference groups are rejected.
  *
  * @example
  * ```ts
@@ -475,6 +477,199 @@ declare module "node:url" {
   }
 
   /**
+   * Options accepted by `new URLPattern(...)`.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface URLPatternOptions {
+    /** Match pathname, search, and hash components case-insensitively. @since 0.0.0-alpha.24 */
+    ignoreCase?: boolean;
+  }
+
+  /**
+   * Component patterns or base for `new URLPattern(...)`, `test(...)`, and `exec(...)`.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface URLPatternInit {
+    /** Protocol/scheme pattern, such as `"https"` or `"http{s}?"`. @since 0.0.0-alpha.24 */
+    protocol?: string;
+    /** Username pattern. @since 0.0.0-alpha.24 */
+    username?: string;
+    /** Password pattern. @since 0.0.0-alpha.24 */
+    password?: string;
+    /** Hostname pattern. @since 0.0.0-alpha.24 */
+    hostname?: string;
+    /** Port pattern. @since 0.0.0-alpha.24 */
+    port?: string;
+    /** Pathname pattern. @since 0.0.0-alpha.24 */
+    pathname?: string;
+    /** Search pattern, with or without a leading `"?"`. @since 0.0.0-alpha.24 */
+    search?: string;
+    /** Hash pattern, with or without a leading `"#"`. @since 0.0.0-alpha.24 */
+    hash?: string;
+    /** Base URL supplying static component values for omitted parts. @since 0.0.0-alpha.24 */
+    baseURL?: string;
+  }
+
+  /**
+   * Input accepted by the `URLPattern` constructor, `test()`, and `exec()`.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export type URLPatternInput = string | URLPatternInit;
+
+  /**
+   * Per-component match result returned by `URLPattern.exec()`.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface URLPatternComponentResult {
+    /** Canonical input component that matched. @since 0.0.0-alpha.24 */
+    input: string;
+    /** Captured groups by name or numeric index; unmatched optional groups are `undefined`. @since 0.0.0-alpha.24 */
+    groups: Record<string, string | undefined>;
+  }
+
+  /**
+   * Result returned by `URLPattern.exec()` on a successful match.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export interface URLPatternResult {
+    /** Inputs passed to `exec()`: `[input]` or `[input, baseURL]`. @since 0.0.0-alpha.24 */
+    inputs: URLPatternInput[];
+    /** Protocol component result. @since 0.0.0-alpha.24 */
+    protocol: URLPatternComponentResult;
+    /** Username component result. @since 0.0.0-alpha.24 */
+    username: URLPatternComponentResult;
+    /** Password component result. @since 0.0.0-alpha.24 */
+    password: URLPatternComponentResult;
+    /** Hostname component result. @since 0.0.0-alpha.24 */
+    hostname: URLPatternComponentResult;
+    /** Port component result. @since 0.0.0-alpha.24 */
+    port: URLPatternComponentResult;
+    /** Pathname component result. @since 0.0.0-alpha.24 */
+    pathname: URLPatternComponentResult;
+    /** Search component result. @since 0.0.0-alpha.24 */
+    search: URLPatternComponentResult;
+    /** Hash component result. @since 0.0.0-alpha.24 */
+    hash: URLPatternComponentResult;
+  }
+
+  /**
+   * WHATWG `URLPattern` matcher for URL strings and component patterns.
+   *
+   * The same constructor is installed as `globalThis.URLPattern`. Matching
+   * is performed by a bounded linear-time engine (no backtracking over
+   * user-supplied groups), so adversarial patterns cannot cause
+   * catastrophic regular-expression runtimes.
+   *
+   * Custom group patterns use a deliberate ReDoS-safe subset: lookarounds
+   * (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`), backreferences
+   * (`\1`, `\k<...>`), and Unicode property escapes (`\p{...}`) are
+   * intentionally rejected with `TypeError` to guarantee linear-time
+   * Thompson NFA execution across V8, Lite, and Wasm.
+   *
+   * @example
+   * ```ts
+   * import { URLPattern } from "node:url";
+   *
+   * const pattern = new URLPattern({ hostname: "example.com", pathname: "/books/:id" });
+   * console.log(pattern.test("https://example.com/books/42")); // true
+   * console.log(pattern.exec("https://example.com/books/42")?.pathname.groups.id); // "42"
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export class URLPattern {
+    /**
+     * Construct a `URLPattern` from a pattern string and a base URL, with optional options.
+     *
+     * @example
+     * ```ts
+     * import { URLPattern } from "node:url";
+     *
+     * const pattern = new URLPattern("https://example.com/books/:id");
+     * console.log(pattern.pathname); // "/books/:id"
+     * ```
+     * @param input Pattern string (an init object is rejected in this overload).
+     * @param baseURL Base URL used to resolve a relative pattern string.
+     * @param options Matching options such as `{ ignoreCase: true }`.
+     * @throws {TypeError} when called without `new`, when a base URL is combined with an init object, or when a component pattern is invalid.
+     * @since 0.0.0-alpha.24
+     */
+    constructor(input: string, baseURL: string, options?: URLPatternOptions);
+    /**
+     * Construct a `URLPattern` from an init object or pattern string plus options.
+     *
+     * @example
+     * ```ts
+     * import { URLPattern } from "node:url";
+     *
+     * const pattern = new URLPattern({ pathname: "/books/:id" }, { ignoreCase: true });
+     * console.log(pattern.test({ pathname: "/BOOKS/42" })); // true
+     * ```
+     * @param input Pattern string, init object, or omitted for an all-wildcard pattern.
+     * @param options Matching options such as `{ ignoreCase: true }`.
+     * @throws {TypeError} when called without `new` or when a component pattern is invalid.
+     * @since 0.0.0-alpha.24
+     */
+    constructor(input?: URLPatternInput, options?: URLPatternOptions);
+    /** Normalized protocol pattern string. @since 0.0.0-alpha.24 */
+    readonly protocol: string;
+    /** Normalized username pattern string. @since 0.0.0-alpha.24 */
+    readonly username: string;
+    /** Normalized password pattern string. @since 0.0.0-alpha.24 */
+    readonly password: string;
+    /** Normalized hostname pattern string. @since 0.0.0-alpha.24 */
+    readonly hostname: string;
+    /** Normalized port pattern string. @since 0.0.0-alpha.24 */
+    readonly port: string;
+    /** Normalized pathname pattern string. @since 0.0.0-alpha.24 */
+    readonly pathname: string;
+    /** Normalized search pattern string. @since 0.0.0-alpha.24 */
+    readonly search: string;
+    /** Normalized hash pattern string. @since 0.0.0-alpha.24 */
+    readonly hash: string;
+    /** Whether any component contains a custom regular-expression group. @since 0.0.0-alpha.24 */
+    readonly hasRegExpGroups: boolean;
+    /**
+     * Test whether `input` matches this pattern.
+     *
+     * @example
+     * ```ts
+     * import { URLPattern } from "node:url";
+     *
+     * const pattern = new URLPattern({ pathname: "/books/:id" });
+     * console.log(pattern.test("https://example.com/books/42")); // true
+     * ```
+     * @param input URL string or component values; defaults to `{}`.
+     * @param baseURL Optional base URL for a relative string input.
+     * @returns `true` when every component matches.
+     * @throws {TypeError} when a base URL is combined with an object input.
+     * @since 0.0.0-alpha.24
+     */
+    test(input?: URLPatternInput, baseURL?: string): boolean;
+    /**
+     * Match `input` against this pattern, returning capture groups on success.
+     *
+     * @example
+     * ```ts
+     * import { URLPattern } from "node:url";
+     *
+     * const pattern = new URLPattern({ pathname: "/books/:id" });
+     * console.log(pattern.exec("https://example.com/books/42")?.pathname.groups.id); // "42"
+     * ```
+     * @param input URL string or component values; defaults to `{}`.
+     * @param baseURL Optional base URL for a relative string input.
+     * @returns Match result, or `null` when the input does not match or cannot be parsed.
+     * @throws {TypeError} when a base URL is combined with an object input.
+     * @since 0.0.0-alpha.24
+     */
+    exec(input?: URLPatternInput, baseURL?: string): URLPatternResult | null;
+  }
+
+  /**
    * Convert a `file://` URL string or `URL` object to a platform filesystem path.
    *
    * Enforces strict `file:` scheme, host, NUL-byte, and percent-encoded
@@ -878,6 +1073,8 @@ declare module "node:url" {
     URL: typeof URL;
     /** Mutable URL query string parameter collection class. @since 0.0.0-alpha.0 */
     URLSearchParams: typeof URLSearchParams;
+    /** WHATWG URL pattern matcher class. @since 0.0.0-alpha.24 */
+    URLPattern: typeof URLPattern;
     /** Legacy URL parser. @since 0.0.0-alpha.12 */
     parse: typeof parse;
     /** Legacy and WHATWG URL serializer. @since 0.0.0-alpha.12 */
@@ -896,7 +1093,7 @@ declare module "node:url" {
     urlToHttpOptions: typeof urlToHttpOptions;
   };
   /**
-   * Default export object providing `{ fileURLToPath, pathToFileURL, URL, URLSearchParams, parse, format, resolve, Url }`.
+   * Default export object providing `{ fileURLToPath, pathToFileURL, URL, URLSearchParams, URLPattern, parse, format, resolve, Url }`.
    *
    * @since 0.0.0-alpha.0
    */

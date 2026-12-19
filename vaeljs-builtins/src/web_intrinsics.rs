@@ -13,6 +13,7 @@ pub const WEB_PLATFORM_JS: &str = concat!(
     include_str!("web_platform.js"),
     include_str!("web_encoding.js"),
     include_str!("web_url.js"),
+    include_str!("url_pattern.js"),
     include_str!("web_crypto.js"),
     "\n    return installWebPlatform;\n})()",
 );

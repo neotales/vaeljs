@@ -1817,14 +1817,23 @@ test("R4 BYOB: concurrent reads queue FIFO and respondWithNewView validates", as
         TypeError,
     );
     vaelAssert.strictEquals(ctrl.byobRequest.view, v1, "rejected views must not consume the pending request");
-    ctrl.byobRequest.respondWithNewView(new Uint8Array([65, 66]));
+    nodeAssert.throws(
+        () => ctrl.byobRequest.respondWithNewView(new Uint8Array([65, 66])),
+        TypeError,
+        "unrelated-buffer views must be rejected (buffer identity required)",
+    );
+    const nv1 = new Uint8Array(v1.buffer, v1.byteOffset, 2);
+    nv1.set([65, 66]);
+    ctrl.byobRequest.respondWithNewView(nv1);
     const r1 = await p1;
     vaelAssert.strictEquals(r1.done, false);
     vaelAssert.strictEquals(r1.value.length, 2);
     vaelAssert.strictEquals(v1[0], 65);
     vaelAssert.strictEquals(v1[1], 66);
     vaelAssert.strictEquals(ctrl.byobRequest.view, v2, "second pending request becomes oldest after first fulfills");
-    ctrl.byobRequest.respondWithNewView(new Uint8Array([67, 68]));
+    const nv2 = new Uint8Array(v2.buffer, v2.byteOffset, 2);
+    nv2.set([67, 68]);
+    ctrl.byobRequest.respondWithNewView(nv2);
     const r2 = await p2;
     vaelAssert.strictEquals(r2.done, false);
     vaelAssert.strictEquals(r2.value.length, 2);

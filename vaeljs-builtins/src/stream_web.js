@@ -45,6 +45,7 @@
     const streamTextEncoderEncode = streamTextEncoder !== null ? fnCallBind(streamTextEncoder.prototype.encode) : null;
     const streamTextDecoderDecode = streamTextDecoder !== null ? fnCallBind(streamTextDecoder.prototype.decode) : null;
     const streamNumberIsFinite = Number.isFinite;
+    const streamNumber = Number;
     const streamDataViewCtor = typeof DataView === "function" ? DataView : null;
     // Brand-check an ArrayBufferView via captured TypedArray/DataView slot
     // getters (never trust forged byteLength/buffer properties). Returns
@@ -189,6 +190,17 @@
     const writableWriterStates = new makeWeakMap();
     const writableSignalStates = new makeWeakMap();
     const transformControllerStates = new makeWeakMap();
+    const byobRequestState = new makeWeakMap();
+    // The byte-controller respond logic lives in the closure-private
+    // `byobControllerRespond` / `byobControllerRespondWithNewView`
+    // helpers below. The public prototype methods are strictly 1-arg
+    // and delegate with no expected-view/request-state; only a
+    // `ReadableStreamBYOBRequest` (whose state is closure-private)
+    // passes its expected view and request state, so guest code cannot
+    // forge them through the public signatures. Replacing the
+    // prototype methods from guest code therefore cannot hijack an
+    // in-flight request either.
+    let capturedReadableEnqueue = null;
     const streamSetAdd = fnCallBind(makeSet.prototype.add);
     const streamSetDelete = fnCallBind(makeSet.prototype.delete);
     const streamSetForEach = fnCallBind(makeSet.prototype.forEach);
@@ -291,13 +303,48 @@
         return head === undefined ? null : head;
     }
 
+    function getByobRequestState(request) {
+        return request !== null
+            && (typeof request === "object" || typeof request === "function")
+            ? weakMapGet(byobRequestState, request)
+            : undefined;
+    }
+
+    // Invalidate the cached `ReadableStreamBYOBRequest` for `view` (if
+    // any): its `view` becomes `null` and the controller cache drops it,
+    // so `controller.byobRequest` next mints a request for the following
+    // pending view. Called from every pending-view removal path, which
+    // covers direct `controller.respond()`/`respondWithNewView()` calls
+    // as well as reads settling through the reader.
+    function invalidateByobRequestForView(rs, view) {
+        if (!rs) return;
+        const cached = rs.byobCachedRequest;
+        if (!cached || rs.byobCachedView !== view) return;
+        const state = getByobRequestState(cached);
+        if (state) state.view = null;
+        rs.byobCachedRequest = null;
+        rs.byobCachedView = null;
+    }
+
+    function invalidateAllByobRequests(rs) {
+        if (!rs) return;
+        const cached = rs.byobCachedRequest;
+        if (!cached) return;
+        const state = getByobRequestState(cached);
+        if (state) state.view = null;
+        rs.byobCachedRequest = null;
+        rs.byobCachedView = null;
+    }
+
     function byobRemovePending(rs, view) {
         if (!rs || !rs.byobPendingViews) return;
+        invalidateByobRequestForView(rs, view);
         fifoRemoveValue(rs.byobPendingViews, view);
     }
 
     function byobClearPending(rs) {
         if (!rs || !rs.byobPendingViews) return;
+        invalidateAllByobRequests(rs);
         fifoClear(rs.byobPendingViews);
     }
 
@@ -873,79 +920,205 @@
         }
     }
 
-    class ReadableByteStreamController extends ReadableStreamDefaultController {
-        get byobRequest() {
-            const s = getReadableControllerState(this);
-            if (!s || !s.readerState) return null;
-            const pending = byobOldestPending(s.readerState);
-            if (!pending) return null;
-            const ctrl = this;
-            return {
-                view: pending,
-                respond(bytesWritten) { return ctrl.respond(bytesWritten); },
-                respondWithNewView(view) { return ctrl.respondWithNewView(view); },
-            };
+    class ReadableStreamBYOBRequest {
+        constructor(controller, view, token) {
+            if (token !== kStreamConstruct) {
+                throw new makeTypeError("Illegal constructor");
+            }
+            weakMapSet(byobRequestState, this, { __proto__: null, controller, view });
+        }
+
+        get view() {
+            const state = getByobRequestState(this);
+            if (!state) throw new makeTypeError("Illegal invocation");
+            return state.view;
         }
 
         respond(bytesWritten) {
-            const n = Number(bytesWritten);
-            if (!streamNumberIsFinite(n) || n < 0 || mathTrunc(n) !== n) {
-                throw new makeTypeError("respond() requires a non-negative integer byte count");
+            const state = getByobRequestState(this);
+            if (!state) throw new makeTypeError("Illegal invocation");
+            const expectedView = state.view;
+            if (expectedView === null) {
+                throw new makeTypeError("BYOB request has already been responded to");
             }
-            const s = getReadableControllerState(this);
-            const pending = s && s.readerState ? byobOldestPending(s.readerState) : null;
-            if (!pending) {
-                throw new makeTypeError("respond() called with no outstanding BYOB request");
-            }
-            const info = brandCheckView(pending);
-            if (info === null) {
-                throw new makeTypeError("BYOB view is detached or out of bounds");
-            }
-            if (n > info.byteLength) {
-                throw new makeRangeError("respond() byte count exceeds the BYOB request size");
-            }
-            byobRemovePending(s.readerState, pending);
-            if (s.readRequests.length > 0) {
-                const req = fifoShift(s.readRequests);
-                const chunk = n > 0 ? new streamUint8Array(info.buffer, info.byteOffset, n) : new streamUint8Array(0);
-                req.resolve({ value: chunk, done: false });
-                s.callPullIfNeeded();
-                return;
-            }
-            // No queued read request (respond raced ahead of read registration):
-            // enqueue the filled bytes so the pending BYOB read fulfills.
-            if (n > 0) {
-                this.enqueue(new streamUint8Array(info.buffer, info.byteOffset, n));
-            }
+            // The byte-controller helper coerces bytesWritten first, then
+            // re-verifies expectedView against both this request state and
+            // the pending queue before clearing state.view and settling.
+            byobControllerRespond(state.controller, bytesWritten, expectedView, state);
         }
 
         respondWithNewView(view) {
-            const s = getReadableControllerState(this);
-            const pending = s && s.readerState ? byobOldestPending(s.readerState) : null;
-            if (!s || !s.readerState || !pending) {
-                throw new makeTypeError("respondWithNewView() called with no outstanding BYOB request");
+            const state = getByobRequestState(this);
+            if (!state) throw new makeTypeError("Illegal invocation");
+            const expectedView = state.view;
+            if (expectedView === null) {
+                throw new makeTypeError("BYOB request has already been responded to");
             }
-            const pendingInfo = brandCheckView(pending);
-            if (pendingInfo === null) {
-                throw new makeTypeError("BYOB view is detached or out of bounds");
-            }
-            const viewInfo = brandCheckView(view);
-            if (viewInfo === null) {
-                throw new makeTypeError("respondWithNewView() requires an ArrayBufferView");
-            }
-            if (viewInfo.byteLength === 0) {
-                throw new makeTypeError("respondWithNewView() requires a non-empty ArrayBufferView");
-            }
-            if (viewInfo.byteLength > pendingInfo.byteLength) {
-                throw new makeTypeError("respondWithNewView() view exceeds the BYOB request size");
-            }
-            if (viewInfo.byteOffset !== pendingInfo.byteOffset) {
-                throw new makeTypeError("respondWithNewView() view byteOffset must match the BYOB request");
-            }
-            byobRemovePending(s.readerState, pending);
-            this.enqueue(view);
+            byobControllerRespondWithNewView(state.controller, view, expectedView, state);
         }
     }
+
+    streamDefineProperty(ReadableStreamBYOBRequest.prototype, Symbol.toStringTag, {
+        __proto__: null,
+        value: "ReadableStreamBYOBRequest",
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
+
+    // Closure-private respond helpers: `expectedView`/`requestState`
+    // are only ever supplied by `ReadableStreamBYOBRequest` from its
+    // WeakMap-held state. The public 1-arg prototype methods below
+    // delegate with both undefined.
+    function byobControllerRespond(ctrl, bytesWritten, expectedViewArg, requestStateArg) {
+        const s = getReadableControllerState(ctrl);
+        if (!s || !s.readerState) {
+            throw new makeTypeError("respond() called with no outstanding BYOB request");
+        }
+        const rs = s.readerState;
+        const expectedView = expectedViewArg !== undefined ? expectedViewArg : byobOldestPending(rs);
+        // Coerce FIRST with the boot-captured Number: a re-entrant
+        // valueOf() may already have consumed expectedView (settling
+        // this request and clearing its view), in which case the
+        // re-verification below throws instead of consuming the next
+        // pending view.
+        const n = streamNumber(bytesWritten);
+        if (!streamNumberIsFinite(n) || n < 0 || mathTrunc(n) !== n) {
+            throw new makeTypeError("respond() requires a non-negative integer byte count");
+        }
+        if (expectedView === null || expectedView === undefined
+            || byobOldestPending(rs) !== expectedView
+            || (requestStateArg && requestStateArg.view !== expectedView)) {
+            throw new makeTypeError("BYOB request has already been responded to");
+        }
+        const info = brandCheckView(expectedView);
+        if (info === null) {
+            throw new makeTypeError("BYOB view is detached or out of bounds");
+        }
+        if (n > info.byteLength) {
+            throw new makeRangeError("respond() byte count exceeds the BYOB request size");
+        }
+        if (n === 0) {
+            if (s.state !== "closed") {
+                throw new makeTypeError("respond(0) is only valid on a closed byte stream");
+            }
+            byobRemovePending(rs, expectedView);
+            if (requestStateArg) requestStateArg.view = null;
+            if (s.readRequests.length > 0) {
+                const closedReq = fifoShift(s.readRequests);
+                closedReq.resolve({ value: new streamUint8Array(0), done: true });
+                s.callPullIfNeeded();
+            }
+            return;
+        }
+        if (s.state !== "readable") {
+            throw new makeTypeError("Cannot respond on a closed BYOB stream");
+        }
+        const hasReadRequest = s.readRequests.length > 0;
+        if (!hasReadRequest && s.closeRequested) {
+            throw new makeTypeError("Cannot respond on a closed BYOB stream");
+        }
+        byobRemovePending(rs, expectedView);
+        if (requestStateArg) requestStateArg.view = null;
+        const chunk = new streamUint8Array(info.buffer, info.byteOffset, n);
+        if (hasReadRequest) {
+            const req = fifoShift(s.readRequests);
+            req.resolve({ value: chunk, done: false });
+            s.callPullIfNeeded();
+            return;
+        }
+        // No queued read request (respond raced ahead of read registration):
+        // enqueue the filled bytes so the pending BYOB read fulfills.
+        capturedReadableEnqueue(ctrl, chunk);
+    }
+
+    function byobControllerRespondWithNewView(ctrl, view, expectedViewArg, requestStateArg) {
+        const s = getReadableControllerState(ctrl);
+        if (!s || !s.readerState) {
+            throw new makeTypeError("respondWithNewView() called with no outstanding BYOB request");
+        }
+        const rs = s.readerState;
+        const expectedView = expectedViewArg !== undefined ? expectedViewArg : byobOldestPending(rs);
+        if (expectedView === null || expectedView === undefined || byobOldestPending(rs) !== expectedView) {
+            throw new makeTypeError("respondWithNewView() called with no outstanding BYOB request");
+        }
+        const pendingInfo = brandCheckView(expectedView);
+        if (pendingInfo === null) {
+            throw new makeTypeError("BYOB view is detached or out of bounds");
+        }
+        const viewInfo = brandCheckView(view);
+        if (viewInfo === null) {
+            throw new makeTypeError("respondWithNewView() requires an ArrayBufferView");
+        }
+        if (viewInfo.byteLength === 0) {
+            throw new makeTypeError("respondWithNewView() requires a non-empty ArrayBufferView");
+        }
+        if (viewInfo.byteLength > pendingInfo.byteLength) {
+            throw new makeTypeError("respondWithNewView() view exceeds the BYOB request size");
+        }
+        if (viewInfo.byteOffset !== pendingInfo.byteOffset) {
+            throw new makeTypeError("respondWithNewView() view byteOffset must match the BYOB request");
+        }
+        if (viewInfo.buffer !== pendingInfo.buffer) {
+            throw new makeTypeError("respondWithNewView() view must be backed by the BYOB request buffer");
+        }
+        if (s.state !== "readable" || s.closeRequested) {
+            throw new makeTypeError("Cannot respond on a closed BYOB stream");
+        }
+        // Snapshot a fixed-length copy of exactly the responded bytes
+        // before settling: a resizable ArrayBuffer growing (or a
+        // length-tracking view over it) between respondWithNewView()
+        // and read delivery can never exceed pendingInfo.byteLength.
+        let snapshot;
+        try {
+            const srcView = new streamUint8Array(viewInfo.buffer, viewInfo.byteOffset, viewInfo.byteLength);
+            snapshot = new streamUint8Array(viewInfo.byteLength);
+            if (viewInfo.byteLength > 0) typedArraySet(snapshot, srcView, 0);
+        } catch {
+            throw new makeTypeError("respondWithNewView() requires an ArrayBufferView");
+        }
+        if (byobOldestPending(rs) !== expectedView
+            || (requestStateArg && requestStateArg.view !== expectedView)) {
+            throw new makeTypeError("BYOB request has already been responded to");
+        }
+        byobRemovePending(rs, expectedView);
+        if (requestStateArg) requestStateArg.view = null;
+        capturedReadableEnqueue(ctrl, snapshot);
+    }
+
+    class ReadableByteStreamController extends ReadableStreamDefaultController {
+        get byobRequest() {
+            const s = getReadableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            if (!s.readerState) return null;
+            const pending = byobOldestPending(s.readerState);
+            if (!pending) return null;
+            const rs = s.readerState;
+            const cached = rs.byobCachedRequest;
+            if (cached) {
+                if (rs.byobCachedView === pending) {
+                    const cachedState = getByobRequestState(cached);
+                    if (cachedState && cachedState.view === pending) return cached;
+                }
+                // Stale cache entry for a settled/superseded request.
+                invalidateAllByobRequests(rs);
+            }
+            const request = new ReadableStreamBYOBRequest(this, pending, kStreamConstruct);
+            rs.byobCachedRequest = request;
+            rs.byobCachedView = pending;
+            return request;
+        }
+
+        respond(bytesWritten) {
+            byobControllerRespond(this, bytesWritten, undefined, undefined);
+        }
+
+        respondWithNewView(view) {
+            byobControllerRespondWithNewView(this, view, undefined, undefined);
+        }
+    }
+
+    capturedReadableEnqueue = fnCallBind(ReadableStreamDefaultController.prototype.enqueue);
 
     class ReadableStream {
         constructor(underlyingSource = undefined, strategy = undefined) {
@@ -992,6 +1165,27 @@
                     }
                     if ((rem && rem.byteLength > 0) || this.queue.length > 0) {
                         this.closeRequested = true;
+                        return;
+                    }
+                    // WHATWG/Node.js byte-stream close with an outstanding
+                    // BYOB request: mark the stream closed (so
+                    // `reader.closed` settles and `respond(0)` validates)
+                    // but PRESERVE the active pending request -- do not
+                    // clear it and do not settle its read request. The
+                    // source's `req.respond(0)` then resolves the pending
+                    // read with `{ value: Uint8Array(0), done: true }`,
+                    // while `respond(n > 0)` throws without consuming it.
+                    // A detached/shrunk-to-zero pending view is not
+                    // preserved: normal close settles its read so the
+                    // BYOB loop can reject it as out of bounds. With no
+                    // pending request, close completes immediately below.
+                    const pendingView = this.readerState ? byobOldestPending(this.readerState) : null;
+                    const pendingInfo = pendingView ? brandCheckView(pendingView) : null;
+                    if (pendingInfo !== null && pendingInfo.byteLength > 0) {
+                        this.state = "closed";
+                        if (this.readerState) {
+                            this.readerState.resolveClosed(undefined);
+                        }
                         return;
                     }
                     this.state = "closed";
@@ -2795,6 +2989,7 @@
         ReadableStream,
         ReadableByteStreamController,
         ReadableStreamBYOBReader,
+        ReadableStreamBYOBRequest,
         WritableStreamDefaultController,
         WritableStreamDefaultWriter,
         WritableStream,

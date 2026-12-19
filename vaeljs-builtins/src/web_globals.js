@@ -262,6 +262,7 @@ function installWebGlobals(nodeModules) {
 
     const streamWebMod = readModule("node:stream/web");
     installExport(streamWebMod, "ReadableStream", false);
+    installExport(streamWebMod, "ReadableStreamBYOBRequest", false);
     installExport(streamWebMod, "ReadableStreamDefaultController", false);
     installExport(streamWebMod, "ReadableStreamDefaultReader", false);
     installExport(streamWebMod, "WritableStream", false);
@@ -275,6 +276,10 @@ function installWebGlobals(nodeModules) {
     installExport(streamWebMod, "DecompressionStream", false);
     installExport(streamWebMod, "ByteLengthQueuingStrategy", false);
     installExport(streamWebMod, "CountQueuingStrategy", false);
+    // `URLPattern` is natively installed by the web-platform layer (like
+    // the WHATWG URL constructors); re-exporting the `node:url` binding
+    // here keeps the node-compat tier's global identical to the module.
+    installExport(readModule("node:url"), "URLPattern", false);
 
     if (typeof globalThis.queueMicrotask !== "function") {
         defineGlobal(

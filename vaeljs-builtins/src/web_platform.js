@@ -112,10 +112,12 @@
         let bindObjectUrlHooks;
         if (host.urlParse && host.urlUpdate) {
             const createdUrl = createUrl(host.urlParse, host.urlUpdate);
+            const createdUrlPattern = createUrlPattern(createdUrl.URL);
             url = objectFreeze({
                 __proto__: null,
                 URL: createdUrl.URL,
                 URLSearchParams: createdUrl.URLSearchParams,
+                URLPattern: createdUrlPattern.URLPattern,
             });
             getSearchParamsEntries = createdUrl.getSearchParamsEntries;
             // Private object-URL registry hooks: only the trusted
@@ -125,6 +127,7 @@
             bindObjectUrlHooks = createdUrl.bindObjectUrlHooks;
             defineGlobal("URL", url.URL);
             defineGlobal("URLSearchParams", url.URLSearchParams);
+            defineGlobal("URLPattern", url.URLPattern);
         }
 
         return {

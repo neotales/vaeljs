@@ -27,6 +27,7 @@ const NAMES = [
     ...(timersAvailable ? TIMER_NAMES : []),
     "URL",
     "URLSearchParams",
+    "URLPattern",
     "TextEncoder",
     "TextDecoder",
     "crypto",
@@ -36,6 +37,7 @@ const NAMES = [
     "PerformanceMeasure",
     "PerformanceObserver",
     "ReadableStream",
+    "ReadableStreamBYOBRequest",
     "ReadableStreamDefaultController",
     "ReadableStreamDefaultReader",
     "WritableStream",
@@ -88,6 +90,7 @@ if (globalThis.btoa !== bufferNs.btoa) throw new Error("btoa identity");
 if (globalThis.process !== processNs.default) throw new Error("process identity");
 if (globalThis.URL !== urlNs.URL) throw new Error("URL identity");
 if (globalThis.URLSearchParams !== urlNs.URLSearchParams) throw new Error("URLSearchParams identity");
+if (globalThis.URLPattern !== urlNs.URLPattern) throw new Error("URLPattern identity");
 if (globalThis.TextEncoder !== utilNs.TextEncoder) throw new Error("TextEncoder identity");
 if (globalThis.TextDecoder !== utilNs.TextDecoder) throw new Error("TextDecoder identity");
 if (globalThis.crypto !== cryptoNs.webcrypto) throw new Error("crypto identity");
@@ -109,6 +112,7 @@ if (timersAvailable) {
 if (globalThis.performance !== perfNs.performance) throw new Error("performance identity");
 if (globalThis.PerformanceEntry !== perfNs.PerformanceEntry) throw new Error("PerformanceEntry identity");
 if (globalThis.ReadableStream !== webNs.ReadableStream) throw new Error("ReadableStream identity");
+if (globalThis.ReadableStreamBYOBRequest !== webNs.ReadableStreamBYOBRequest) throw new Error("ReadableStreamBYOBRequest identity");
 
 const enumerable = new Set([
     "global",

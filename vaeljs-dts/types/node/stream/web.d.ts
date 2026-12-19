@@ -318,6 +318,67 @@ declare module "node:stream/web" {
   }
 
   /**
+   * Pending BYOB read request exposed as `ReadableByteStreamController.byobRequest`.
+   *
+   * Instances are minted by the stream implementation while a BYOB read is
+   * outstanding; direct construction throws. The same instance is returned
+   * by repeated `byobRequest` reads until it is responded to.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "node:stream/web";
+   *
+   * const stream = new ReadableStream<Uint8Array>({
+   *   type: "bytes",
+   *   pull(controller) {
+   *     const request = (controller as unknown as { byobRequest?: { view: Uint8Array | null; respond(n: number): void } | null }).byobRequest;
+   *     if (request?.view) {
+   *       request.view.set([65]);
+   *       request.respond(1);
+   *     }
+   *   },
+   * });
+   * console.log(stream.locked); // false
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export class ReadableStreamBYOBRequest {
+    /** Instances are minted only by the stream implementation. @since 0.0.0-alpha.24 */
+    private constructor();
+    /**
+     * Destination view of the pending request, or `null` once the request
+     * has been responded to or invalidated.
+     *
+     * @since 0.0.0-alpha.24
+     */
+    readonly view: ArrayBufferView | null;
+    /**
+     * Report that `bytesWritten` bytes were fulfilled into {@link view}.
+     *
+     * @example
+     * ```ts
+     * request.respond(4);
+     * ```
+     * @param bytesWritten Number of bytes written into the view.
+     * @throws {TypeError} when the request was already responded to or invalidated.
+     * @since 0.0.0-alpha.24
+     */
+    respond(bytesWritten: number): void;
+    /**
+     * Respond to the request with a new view over the filled bytes.
+     *
+     * @example
+     * ```ts
+     * request.respondWithNewView(new Uint8Array([65]));
+     * ```
+     * @param view View holding the fulfilled bytes.
+     * @throws {TypeError} when the request was already responded to or invalidated.
+     * @since 0.0.0-alpha.24
+     */
+    respondWithNewView(view: ArrayBufferView): void;
+  }
+
+  /**
    * Controller for byte streams (`new ReadableStream({ type: "bytes" })`).
    *
    * @example
@@ -334,8 +395,8 @@ declare module "node:stream/web" {
    * @since 0.0.0-alpha.23
    */
   export class ReadableByteStreamController extends ReadableStreamDefaultController<Uint8Array> {
-    /** Pending BYOB read request, or `null` when none is active. @since 0.0.0-alpha.23 */
-    readonly byobRequest: unknown;
+    /** Pending BYOB read request, or `null` when none is active. @since 0.0.0-alpha.24 */
+    readonly byobRequest: ReadableStreamBYOBRequest | null;
     /**
      * Report that `bytesWritten` bytes were fulfilled from a BYOB request.
      *
@@ -1051,6 +1112,8 @@ declare module "node:stream/web" {
     CountQueuingStrategy: typeof CountQueuingStrategy;
     /** BYOB reader class for byte streams. @since 0.0.0-alpha.23 */
     ReadableStreamBYOBReader: typeof ReadableStreamBYOBReader;
+    /** Pending BYOB read request class. @since 0.0.0-alpha.24 */
+    ReadableStreamBYOBRequest: typeof ReadableStreamBYOBRequest;
     /** Byte-stream controller class. @since 0.0.0-alpha.23 */
     ReadableByteStreamController: typeof ReadableByteStreamController;
     /** UTF-8 encoding transform stream. @since 0.0.0-alpha.23 */

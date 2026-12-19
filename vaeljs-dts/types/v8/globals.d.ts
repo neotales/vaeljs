@@ -563,6 +563,40 @@ interface ReadableStreamDefaultReaderConstructor {
   readonly prototype: ReadableStreamDefaultReader;
 }
 
+
+/** Pending BYOB read request returned by `ReadableByteStreamController.byobRequest`. @since 0.0.0-alpha.24 */
+interface ReadableStreamBYOBRequest {
+  /** Destination view of the pending request, or `null` once responded to. @since 0.0.0-alpha.24 */
+  readonly view: ArrayBufferView | null;
+  /**
+   * Report that `bytesWritten` bytes were fulfilled into `view`.
+   *
+   * @example
+   * ```ts
+   * request.respond(4);
+   * ```
+   * @throws {TypeError} when the request was already responded to or invalidated.
+   * @since 0.0.0-alpha.24
+   */
+  respond(bytesWritten: number): void;
+  /**
+   * Respond with a new view over the filled bytes.
+   *
+   * @example
+   * ```ts
+   * request.respondWithNewView(new Uint8Array([65]));
+   * ```
+   * @throws {TypeError} when the request was already responded to or invalidated.
+   * @since 0.0.0-alpha.24
+   */
+  respondWithNewView(view: ArrayBufferView): void;
+}
+
+/** Constructor interface for `ReadableStreamBYOBRequest` (not directly constructible). @since 0.0.0-alpha.24 */
+interface ReadableStreamBYOBRequestConstructor {
+  readonly prototype: ReadableStreamBYOBRequest;
+}
+
 /** WHATWG `ReadableStream` instance. @since 0.0.0-alpha.14 */
 interface ReadableStream<R = any> {
   /** True when a reader is currently locked to this stream. @since 0.0.0-alpha.14 */
@@ -1644,6 +1678,154 @@ interface URLConstructor {
    * @since 0.0.0-alpha.19
    */
   revokeObjectURL(url: string): void;
+}
+
+
+/** Options accepted by `new URLPattern(...)`. @since 0.0.0-alpha.24 */
+interface URLPatternOptions {
+  /** Match pathname, search, and hash components case-insensitively. @since 0.0.0-alpha.24 */
+  ignoreCase?: boolean;
+}
+
+/** Component patterns or base for `new URLPattern(...)`, `test(...)`, and `exec(...)`. @since 0.0.0-alpha.24 */
+interface URLPatternInit {
+  /** Protocol/scheme pattern, such as `"https"` or `"http{s}?"`. @since 0.0.0-alpha.24 */
+  protocol?: string;
+  /** Username pattern. @since 0.0.0-alpha.24 */
+  username?: string;
+  /** Password pattern. @since 0.0.0-alpha.24 */
+  password?: string;
+  /** Hostname pattern. @since 0.0.0-alpha.24 */
+  hostname?: string;
+  /** Port pattern. @since 0.0.0-alpha.24 */
+  port?: string;
+  /** Pathname pattern. @since 0.0.0-alpha.24 */
+  pathname?: string;
+  /** Search pattern, with or without a leading `"?"`. @since 0.0.0-alpha.24 */
+  search?: string;
+  /** Hash pattern, with or without a leading `"#"`. @since 0.0.0-alpha.24 */
+  hash?: string;
+  /** Base URL supplying static component values for omitted parts. @since 0.0.0-alpha.24 */
+  baseURL?: string;
+}
+
+/** Input accepted by the `URLPattern` constructor, `test()`, and `exec()`. @since 0.0.0-alpha.24 */
+type URLPatternInput = string | URLPatternInit;
+
+/** Per-component match result returned by `URLPattern.exec()`. @since 0.0.0-alpha.24 */
+interface URLPatternComponentResult {
+  /** Canonical input component that matched. @since 0.0.0-alpha.24 */
+  readonly input: string;
+  /** Captured groups by name or numeric index; unmatched optional groups are `undefined`. @since 0.0.0-alpha.24 */
+  readonly groups: Record<string, string | undefined>;
+}
+
+/** Result returned by `URLPattern.exec()` on a successful match. @since 0.0.0-alpha.24 */
+interface URLPatternResult {
+  /** Inputs passed to `exec()`: `[input]` or `[input, baseURL]`. @since 0.0.0-alpha.24 */
+  readonly inputs: URLPatternInput[];
+  /** Protocol component result. @since 0.0.0-alpha.24 */
+  readonly protocol: URLPatternComponentResult;
+  /** Username component result. @since 0.0.0-alpha.24 */
+  readonly username: URLPatternComponentResult;
+  /** Password component result. @since 0.0.0-alpha.24 */
+  readonly password: URLPatternComponentResult;
+  /** Hostname component result. @since 0.0.0-alpha.24 */
+  readonly hostname: URLPatternComponentResult;
+  /** Port component result. @since 0.0.0-alpha.24 */
+  readonly port: URLPatternComponentResult;
+  /** Pathname component result. @since 0.0.0-alpha.24 */
+  readonly pathname: URLPatternComponentResult;
+  /** Search component result. @since 0.0.0-alpha.24 */
+  readonly search: URLPatternComponentResult;
+  /** Hash component result. @since 0.0.0-alpha.24 */
+  readonly hash: URLPatternComponentResult;
+}
+
+/**
+ * WHATWG `URLPattern` instance matching URL components against pattern strings.
+ *
+ * Custom group patterns use a deliberate ReDoS-safe subset: lookarounds
+ * (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`), backreferences
+ * (`\1`, `\k<...>`), and Unicode property escapes (`\p{...}`) are
+ * intentionally rejected with `TypeError` to guarantee linear-time
+ * Thompson NFA execution across V8, Lite, and Wasm.
+ *
+ * @since 0.0.0-alpha.24
+ */
+interface URLPattern {
+  /** Normalized protocol pattern string. @since 0.0.0-alpha.24 */
+  readonly protocol: string;
+  /** Normalized username pattern string. @since 0.0.0-alpha.24 */
+  readonly username: string;
+  /** Normalized password pattern string. @since 0.0.0-alpha.24 */
+  readonly password: string;
+  /** Normalized hostname pattern string. @since 0.0.0-alpha.24 */
+  readonly hostname: string;
+  /** Normalized port pattern string. @since 0.0.0-alpha.24 */
+  readonly port: string;
+  /** Normalized pathname pattern string. @since 0.0.0-alpha.24 */
+  readonly pathname: string;
+  /** Normalized search pattern string. @since 0.0.0-alpha.24 */
+  readonly search: string;
+  /** Normalized hash pattern string. @since 0.0.0-alpha.24 */
+  readonly hash: string;
+  /** Whether any component contains a custom regular-expression group. @since 0.0.0-alpha.24 */
+  readonly hasRegExpGroups: boolean;
+  /**
+   * Test whether `input` matches this pattern.
+   *
+   * @example
+   * ```ts
+   * const pattern = new URLPattern({ pathname: "/books/:id" });
+   * console.log(pattern.test({ pathname: "/books/42" })); // true
+   * ```
+   * @param input URL string or component values; defaults to `{}`.
+   * @param baseURL Optional base URL for a relative string input.
+   * @since 0.0.0-alpha.24
+   */
+  test(input?: URLPatternInput, baseURL?: string): boolean;
+  /**
+   * Match `input` against this pattern, returning capture groups on success.
+   *
+   * @example
+   * ```ts
+   * const pattern = new URLPattern({ pathname: "/books/:id" });
+   * console.log(pattern.exec({ pathname: "/books/42" })?.pathname.groups.id); // "42"
+   * ```
+   * @param input URL string or component values; defaults to `{}`.
+   * @param baseURL Optional base URL for a relative string input.
+   * @returns Match result, or `null` when the input does not match or cannot be parsed.
+   * @since 0.0.0-alpha.24
+   */
+  exec(input?: URLPatternInput, baseURL?: string): URLPatternResult | null;
+}
+
+/** Constructor interface for `URLPattern`. @since 0.0.0-alpha.24 */
+interface URLPatternConstructor {
+  /**
+   * Construct a `URLPattern` from a pattern string and optional base URL.
+   *
+   * @example
+   * ```ts
+   * const pattern = new URLPattern("https://example.com/books/:id");
+   * console.log(pattern.pathname); // "/books/:id"
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  new (input: string, baseURL: string, options?: URLPatternOptions): URLPattern;
+  /**
+   * Construct a `URLPattern` from an init object or pattern string plus options.
+   *
+   * @example
+   * ```ts
+   * const pattern = new URLPattern({ pathname: "/books/:id" }, { ignoreCase: true });
+   * console.log(pattern.test({ pathname: "/BOOKS/42" })); // true
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  new (input?: URLPatternInput, options?: URLPatternOptions): URLPattern;
+  readonly prototype: URLPattern;
 }
 
 /** Options accepted by `new Blob(sources, options)`. @since 0.0.0-alpha.14 */
@@ -3673,6 +3855,8 @@ declare const ReadableStream: ReadableStreamConstructor;
 declare const ReadableStreamDefaultController: ReadableStreamDefaultControllerConstructor;
 /** Web Streams reader constructor for `ReadableStreamDefaultReader`. @since 0.0.0-alpha.14 */
 declare const ReadableStreamDefaultReader: ReadableStreamDefaultReaderConstructor;
+/** Pending BYOB read request constructor. @since 0.0.0-alpha.24 */
+declare const ReadableStreamBYOBRequest: ReadableStreamBYOBRequestConstructor;
 /** Web Streams constructor for `WritableStream`. @since 0.0.0-alpha.14 */
 declare const WritableStream: WritableStreamConstructor;
 /** Web Streams controller constructor for `WritableStreamDefaultController`. @since 0.0.0-alpha.14 */
@@ -3736,6 +3920,8 @@ declare function btoa(data: string): string;
 declare const URL: URLConstructor;
 /** WHATWG `URLSearchParams` constructor. @since 0.0.0-alpha.14 */
 declare const URLSearchParams: URLSearchParamsConstructor;
+/** WHATWG `URLPattern` constructor. @since 0.0.0-alpha.24 */
+declare const URLPattern: URLPatternConstructor;
 /** Immutable `Blob` constructor. @since 0.0.0-alpha.14 */
 declare const Blob: BlobConstructor;
 /** Named `File` constructor extending `Blob`. @since 0.0.0-alpha.14 */
