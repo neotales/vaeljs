@@ -1,4 +1,35 @@
-use std::path::Path;
+/// Canonical tempdir root with any Windows verbatim (`\\?\`) prefix
+/// stripped. Canonicalizing expands 8.3 short components in the
+/// temp root (for example `RUNNER~1` on Windows CI runners) and
+/// symlinked roots (for example `/var` -> `/private/var` on macOS)
+/// before the path anchors permission selectors or guest `ROOT`
+/// strings; guest-supplied selectors keep their short-name rejection.
+fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+    let Some(text) = canonical.to_str() else {
+        return canonical;
+    };
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return PathBuf::from(format!("{unc}{rest}"));
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            {
+                return PathBuf::from(rest);
+            }
+            return canonical;
+        }
+    }
+    canonical
+}
+
+use std::path::{Path, PathBuf};
 
 use vaeljs_manifest::{EntryDiscovery, Error, MANIFEST_FILE_NAME, Manifest};
 use vaeljs_module_policy::permissions::{Effect, PermissionDomain, Verb};
@@ -451,7 +482,7 @@ fn resolve_accepts_verbatim_canonical_base() {
 #[test]
 fn entry_discovery_cache_key_isolates_skip_permissions() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let root = temp.path().join("ws");
+    let root = canonical_temp_root(&temp).join("ws");
     let member = root.join("packages").join("a");
     std::fs::create_dir_all(&member).expect("member dir");
     std::fs::write(

@@ -2598,7 +2598,7 @@ mod tests {
     #[test]
     fn symlink_leaf_and_ancestor_are_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         std::fs::write(root.join("real.txt"), b"data").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
@@ -2669,7 +2669,7 @@ mod tests {
     #[test]
     fn checked_at_mutations_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         let file = root.join("a.txt");
         std::fs::write(&file, b"x").unwrap();
         // rename through pinned parents.
@@ -2727,7 +2727,7 @@ mod tests {
     #[test]
     fn checked_tree_copy_move_remove_and_atomic_write() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         let src = root.join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/file.txt"), b"payload").unwrap();
@@ -2795,7 +2795,7 @@ mod tests {
     #[test]
     fn move_checked_directory_onto_itself_preserves_contents() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         let sub = root.join("sub");
         std::fs::create_dir_all(sub.join("nested")).unwrap();
         std::fs::write(sub.join("nested/file.txt"), b"keep-me").unwrap();
@@ -2824,7 +2824,9 @@ mod tests {
     #[test]
     fn copy_checked_onto_itself_never_truncates_source() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("self.txt");
+        let file = std::fs::canonicalize(dir.path())
+            .expect("canonical tempdir")
+            .join("self.txt");
         std::fs::write(&file, b"preserve-me").unwrap();
         let result = copy_file_checked_nofollow(
             &file,
@@ -2845,7 +2847,7 @@ mod tests {
     #[test]
     fn checked_link_symlink_temp_and_walk_helpers_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         let src = root.join("src.txt");
         std::fs::write(&src, b"linked").unwrap();
         // Hard link through pinned parents; same inode on both names.
@@ -2872,7 +2874,7 @@ mod tests {
         })
         .expect("checked mktemp");
         assert!(tmp_file.is_file());
-        assert_eq!(tmp_file.parent(), Some(root));
+        assert_eq!(tmp_file.parent(), Some(root.as_path()));
         let tmp_name = tmp_file.file_name().expect("tmp name").to_string_lossy();
         assert!(
             tmp_name.starts_with("tmp-") && tmp_name.ends_with(".txt"),
@@ -2890,7 +2892,7 @@ mod tests {
             mkstemp_prefix_checked_nofollow(&root.join("pfx-")).expect("checked mkstemp prefix");
         drop(stem_file);
         assert!(stem_path.is_file());
-        assert_eq!(stem_path.parent(), Some(root));
+        assert_eq!(stem_path.parent(), Some(root.as_path()));
         assert!(
             stem_path
                 .file_name()
@@ -2903,7 +2905,7 @@ mod tests {
         assert!(pdir.is_dir());
         // Checked walk materializes from the pinned root stack.
         let entries =
-            walk_checked_nofollow(root, &super::super::walk::NativeWalkOptions::default())
+            walk_checked_nofollow(&root, &super::super::walk::NativeWalkOptions::default())
                 .expect("checked walk");
         assert!(entries.iter().any(|e| {
             e.is_directory && e.name == "src.txt"
@@ -2926,7 +2928,7 @@ mod tests {
     #[test]
     fn checked_operations_fail_closed_on_windows() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
         std::fs::write(root.join("real.txt"), b"data").unwrap();
         let assert_denied = |err: FsError, expected_verb: &str| {
             assert_eq!(err.code(), crate::fs::FsErrorCode::PolicyDenied);
@@ -2958,16 +2960,16 @@ mod tests {
             "fs:read",
         );
         assert_denied(
-            read_dir_checked_nofollow(root).expect_err("read_dir must fail closed"),
+            read_dir_checked_nofollow(&root).expect_err("read_dir must fail closed"),
             "fs:list",
         );
         assert_denied(
-            read_dir_recursive_checked_nofollow(root)
+            read_dir_recursive_checked_nofollow(&root)
                 .expect_err("recursive read_dir must fail closed"),
             "fs:list",
         );
         assert_denied(
-            walk_checked_nofollow(root, &super::super::walk::NativeWalkOptions::default())
+            walk_checked_nofollow(&root, &super::super::walk::NativeWalkOptions::default())
                 .expect_err("walk must fail closed"),
             "fs:list",
         );

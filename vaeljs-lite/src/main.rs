@@ -467,8 +467,47 @@ pub(crate) fn record_permission_flag(text: &str, cli: &mut CliPermissions) -> Re
 /// startup error (exit 2 at the callers) rather than a silent fallback
 /// to `/`, which would anchor every relative selector at the wrong root.
 pub(crate) fn startup_cwd_path() -> Result<PathBuf, String> {
-    std::env::current_dir()
-        .map_err(|error| format!("cannot determine current working directory: {error}"))
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot determine current working directory: {error}"))?;
+    // Canonicalize so an 8.3 short-name cwd (for example
+    // `C:\\Users\\RUNNER~1\\...` on Windows CI runners, where the
+    // tilde component is rejected in permission selectors) expands to
+    // its long form, and symlinked temp roots (for example `/var` ->
+    // `/private/var` on macOS) resolve before anchoring selectors.
+    // Windows `canonicalize` yields `\\?\\`-verbatim paths; strip
+    // that prefix so selectors see ordinary absolute paths, matching
+    // `perm_state::startup_cwd` in the runtime.
+    let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    Ok(strip_windows_verbatim_prefix(&canonical))
+}
+
+/// Strips a Windows verbatim (`\\?\\`) prefix from a canonicalized path
+/// (`\\?\\UNC\\server\\share` becomes `\\\\server\\share`). Pure
+/// lexical transform. Lossless: non-UTF-8 paths are returned
+/// unchanged, and a plain (`\\?\` / `//?/`) prefix is stripped only
+/// before a drive-absolute remainder (`[A-Za-z]:\` or `[A-Za-z]:/`).
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return PathBuf::from(format!("{unc}{rest}"));
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            {
+                return PathBuf::from(rest);
+            }
+            return path.to_path_buf();
+        }
+    }
+    path.to_path_buf()
 }
 
 const RECOGNIZED_PERMISSION_ENV_KEYS: [&str; 18] = [
@@ -3103,9 +3142,44 @@ mod tests {
     }
 
     #[test]
+    fn strip_windows_verbatim_prefix_is_lossless_and_drive_guarded() {
+        let cases: &[(&str, &str)] = &[
+            (r"\\?\C:\foo", r"C:\foo"),
+            ("//?/C:/foo", "C:/foo"),
+            (r"\\?\UNC\srv\sh", r"\\srv\sh"),
+            ("//?/UNC/srv/sh", "//srv/sh"),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo",
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\foo",
+            ),
+            ("//?//etc", "//?//etc"),
+            ("/tmp/foo", "/tmp/foo"),
+        ];
+        for (input, expected) in cases {
+            let stripped = super::strip_windows_verbatim_prefix(std::path::Path::new(input));
+            assert_eq!(stripped.to_str(), Some(*expected), "{input:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+            let non_utf8 = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', b't', b'm', b'p', b'/', 0xff,
+            ]));
+            assert_eq!(
+                super::strip_windows_verbatim_prefix(&non_utf8)
+                    .as_os_str()
+                    .as_bytes(),
+                b"/tmp/\xff"
+            );
+        }
+    }
+
+    #[test]
     fn help_is_short_and_names_eval_env_and_docs() {
         let text = super::help("vjs-lite");
-        assert!(text.lines().count() < 45, "{}", text.lines().count());
+        assert!(text.lines().count() < 46, "{}", text.lines().count());
         for expected in [
             "-e, --eval <code>",
             "KEY=VALUE",

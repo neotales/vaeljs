@@ -6,12 +6,43 @@
 //! both drive the same guest scripts against a scoped
 //! `PermissionEngine` built through the public embedder API.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use vaeljs_lite_core::permissions::{
     PermissionEngine, PermissionPolicy, parse_cli_permission_flag,
 };
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
+
+/// Canonical tempdir root with any Windows verbatim (`\\?\`) prefix
+/// stripped. Canonicalizing expands 8.3 short components in the
+/// temp root (for example `RUNNER~1` on Windows CI runners) and
+/// symlinked roots (for example `/var` -> `/private/var` on macOS)
+/// before the path anchors permission selectors or guest `ROOT`
+/// strings; guest-supplied selectors keep their short-name rejection.
+fn canonical_temp_root(dir: &tempfile::TempDir) -> PathBuf {
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+    let Some(text) = canonical.to_str() else {
+        return canonical;
+    };
+    for (verbatim, unc) in [(r"\\?\UNC\", r"\\"), ("//?/UNC/", "//")] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            return PathBuf::from(format!("{unc}{rest}"));
+        }
+    }
+    for verbatim in [r"\\?\", "//?/"] {
+        if let Some(rest) = text.strip_prefix(verbatim) {
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            {
+                return PathBuf::from(rest);
+            }
+            return canonical;
+        }
+    }
+    canonical
+}
 
 fn scoped_engine(flags: &[String], base: &Path) -> PermissionEngine {
     let mut policy = PermissionPolicy::deny_all();
@@ -227,7 +258,7 @@ console.log("permissions acceptance script passed");
 #[test]
 fn env_and_fs_enforcement_paired_with_revoke() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in")).unwrap();
     std::fs::create_dir_all(root.join("out")).unwrap();
     std::fs::create_dir_all(root.join("secret")).unwrap();
@@ -249,7 +280,7 @@ fn env_and_fs_enforcement_paired_with_revoke() {
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
         .replace("__CHECKED_FS_OK__", checked_fs_ok());
-    run_scoped(&source, &tree_flags(root), root);
+    run_scoped(&source, &tree_flags(&root), &root);
     // Denied writes must never have created, truncated, or mutated files.
     assert!(
         !root.join("secret/new.txt").exists(),
@@ -294,7 +325,7 @@ fn seal_and_lock_semantics() {
         if (asyncCode !== "VAEL_PERMISSIONS_SEALED") throw new Error("async sealed revoke: " + asyncCode);
         "#,
         &flags,
-        dir.path(),
+        &canonical_temp_root(&dir),
     );
 }
 
@@ -317,7 +348,7 @@ fn default_runtime_is_sealed_allow_all_fast_path() {
             "#
     .replace(
         "__ROOT__",
-        &serde_json::to_string(dir.path().to_str().expect("utf8 temp path")).expect("path json"),
+        &serde_json::to_string(canonical_temp_root(&dir).to_str().expect("utf8 temp path")).expect("path json"),
     );
     runtime
         .run_source("permissions-default.js", &source)
@@ -364,7 +395,7 @@ fn worker_inherits_parent_engine_and_parent_revoke_narrows_child() {
         await worker.terminate();
         "#,
         &flags,
-        dir.path(),
+        &canonical_temp_root(&dir),
     );
 }
 
@@ -372,7 +403,7 @@ fn worker_inherits_parent_engine_and_parent_revoke_narrows_child() {
 #[test]
 fn anchored_symlink_dotdot_chdir_and_retained_handles() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in/sub")).unwrap();
     std::fs::create_dir_all(root.join("secret")).unwrap();
     std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
@@ -453,13 +484,13 @@ nfs.closeSync(fd);
         "__ROOT__",
         &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
     );
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
 }
 
 #[test]
 fn env_convenience_list_defineproperty_and_unwired_modules_fail_closed() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in")).unwrap();
     std::fs::create_dir_all(root.join("secret")).unwrap();
     std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
@@ -508,7 +539,7 @@ mem.close();
         "__ROOT__",
         &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
     );
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
     assert!(
         !root.join("secret/db.sqlite").exists(),
         "denied sqlite open created a file"
@@ -548,7 +579,7 @@ fn descriptor_parity_pollution_undefined_symbol_surrogate_and_null_prototype() {
         throwsInvalid(() => p.querySync({ domain: "env", verb: "read", target: "key:\uD800" }), "lone surrogate");
         "#,
         &flags,
-        dir.path(),
+        &canonical_temp_root(&dir),
     );
 }
 
@@ -695,7 +726,7 @@ console.log("unwired backends + recursive prewalk acceptance passed");
 #[test]
 fn unwired_backends_and_recursive_ops_fail_closed() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in/tree")).unwrap();
     std::fs::create_dir_all(root.join("in/migrations")).unwrap();
     std::fs::create_dir_all(root.join("out")).unwrap();
@@ -730,7 +761,7 @@ fn unwired_backends_and_recursive_ops_fail_closed() {
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
         .replace("__CHECKED_FS_OK__", checked_fs_ok());
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
     assert!(
         root.join("in/tree/secret.txt").exists(),
         "denied recursive op removed the denied child"
@@ -771,14 +802,14 @@ fn env_read_only_without_list_resolves_direct_key() {
         assert(threw && threw.code === "ERR_ACCESS_DENIED", "keys without list throws: " + (threw && threw.code));
         "#,
         &flags,
-        dir.path(),
+        &canonical_temp_root(&dir),
     );
 }
 
 #[test]
 fn watchfile_denial_surfaces_and_stops_polling() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in")).unwrap();
     std::fs::create_dir_all(root.join("secret")).unwrap();
     std::fs::write(root.join("in/a.txt"), "hello\n").unwrap();
@@ -851,7 +882,7 @@ if (CHECKED_FS_OK) {
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
         .replace("__CHECKED_FS_OK__", checked_fs_ok());
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
 }
 
 #[cfg(unix)]
@@ -876,7 +907,7 @@ fn root_stat_sync_and_async_in_checked_mode() {
         assert(Array.isArray(asyncNames), "node promises root readdir async lists");
         "#,
         &flags,
-        dir.path(),
+        &canonical_temp_root(&dir),
     );
 }
 
@@ -889,7 +920,7 @@ fn root_stat_sync_and_async_in_checked_mode() {
 #[test]
 fn checked_mutations_pinned_round_trip() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in/tree")).unwrap();
     std::fs::create_dir_all(root.join("out")).unwrap();
     std::fs::write(root.join("in/tree/child.txt"), "child\n").unwrap();
@@ -938,13 +969,13 @@ assert(nfs.existsSync(ROOT + "/out/moved.txt"), "vael move checked");
         "__ROOT__",
         &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
     );
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
 }
 
 #[test]
 fn numeric_open_modes_dir_read_channels_and_env_defineproperty() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = canonical_temp_root(&dir);
     std::fs::create_dir_all(root.join("in")).unwrap();
     std::fs::create_dir_all(root.join("readonly")).unwrap();
     std::fs::create_dir_all(root.join("writeonly")).unwrap();
@@ -1068,7 +1099,7 @@ assert(vaelGet("VAEL_PERM_DEFINE_OK") === undefined, "env key deleted");
             &serde_json::to_string(root.to_str().expect("utf8 temp path")).expect("path json"),
         )
         .replace("__CHECKED_FS_OK__", checked_fs_ok());
-    run_scoped(&source, &flags, root);
+    run_scoped(&source, &flags, &root);
     // SAFETY: same disjoint test key; remove the guest-written value.
     unsafe { std::env::remove_var("VAEL_PERM_DEFINE_OK") };
 }

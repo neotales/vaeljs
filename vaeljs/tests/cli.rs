@@ -8534,6 +8534,7 @@ fn run_in_project(project: &Project, args: &[&str], envs: &[(&str, &str)]) -> Ou
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn permission_flags_scope_env_and_fs_from_cwd() {
     let project = permission_project();
     let output = run_in_project(
@@ -8587,6 +8588,7 @@ fn permission_flags_scope_env_and_fs_from_cwd() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn only_explicit_ignores_env_and_manifest_permissions() {
     let project = permission_project();
     project.write(
@@ -8611,6 +8613,7 @@ fn only_explicit_ignores_env_and_manifest_permissions() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn cli_deny_overrides_manifest_allow() {
     let project = permission_project();
     project.write(
@@ -8633,6 +8636,7 @@ fn cli_deny_overrides_manifest_allow() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn manifest_permissions_apply_without_cli_flags() {
     let project = permission_project();
     project.write(
@@ -8692,6 +8696,7 @@ fn permission_flags_rejected_on_add() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn permission_env_var_scopes_run() {
     let project = permission_project();
     let output = run_in_project(
@@ -8718,6 +8723,7 @@ fn permission_env_var_scopes_run() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn default_unrestricted_invocation_unaffected() {
     let project = permission_project();
     let output = run_in_project(
@@ -8734,6 +8740,7 @@ fn default_unrestricted_invocation_unaffected() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn explicit_allow_intersects_manifest_and_never_widens_it() {
     let project = permission_project();
     project.write(
@@ -8757,6 +8764,7 @@ fn explicit_allow_intersects_manifest_and_never_widens_it() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn workspace_member_cannot_widen_root_permissions() {
     let project = permission_project();
     project.write(
@@ -8785,6 +8793,7 @@ fn workspace_member_cannot_widen_root_permissions() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn only_explicit_ignores_malformed_manifest_permissions() {
     let project = permission_project();
     project.write(
@@ -8809,7 +8818,11 @@ fn only_explicit_ignores_malformed_manifest_permissions() {
 
 #[test]
 fn policy_scripts_fail_closed_at_startup() {
+    // Zero-import script: startup rejection happens before execution, so
+    // this case must run even under `--no-default-features`, where the
+    // probe script's `vael:os/env`/`node:fs` imports are unavailable.
     let project = permission_project();
+    project.write("main.js", "console.log(\"ok\");\n");
     for args in [
         &["--policy=policy.js", "main.js"][..],
         &["--policy", "main.js"][..],
@@ -8829,6 +8842,12 @@ fn policy_scripts_fail_closed_at_startup() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn policy_only_explicit_ignores_policy_env() {
+    let project = permission_project();
     // `--only-explicit` ignores `VAELJS_POLICY` entirely.
     let output = run_in_project(
         &project,

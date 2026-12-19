@@ -15,11 +15,29 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use deno_core::OpState;
+#[cfg(feature = "node-compat")]
+use vaeljs_module_policy::permissions::CanonicalVfsPath;
+#[cfg(feature = "node-compat")]
+use vaeljs_module_policy::permissions::SysVerb;
 use vaeljs_module_policy::permissions::{
-    CanonicalPath, CanonicalVfsPath, EnvPurpose, EnvStore, EnvVerb, FileRole, FsVerb, Mode,
-    Namespace, PermissionDenied, PermissionDetail, PermissionDomain, PermissionEngine,
-    PermissionError, PermissionEvent, PermissionState, Phase, SysVerb, Verb,
+    CanonicalPath, FileRole, FsVerb, Mode, Namespace, PermissionDenied, PermissionDetail,
+    PermissionEngine, PermissionEvent, Phase, Verb,
 };
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-config",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
+use vaeljs_module_policy::permissions::{EnvPurpose, EnvStore, EnvVerb};
+#[cfg(any(feature = "vael-env", feature = "node-compat"))]
+use vaeljs_module_policy::permissions::{PermissionDomain, PermissionError, PermissionState};
 
 /// Per-isolate permission state installed in `OpState` at assembly time.
 pub(crate) struct PermissionRuntimeState {
@@ -110,6 +128,18 @@ fn event(origin: &str, operation: &str, detail: PermissionDetail) -> PermissionE
 
 /// Checks one environment effect. Callers must skip this entirely when the
 /// runtime state reports the unrestricted fast path.
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-config",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics",
+    feature = "vael-s3",
+    all(feature = "vael-otel", not(target_arch = "wasm32"))
+))]
 pub(crate) fn check_env(
     engine: &PermissionEngine,
     verb: EnvVerb,
@@ -218,6 +248,7 @@ pub(crate) fn check_fs_host_checked(
 
 /// Checks one system-resource effect (for example `chdir` as
 /// `SysVerb::Control` on resource `cwd`, action `chdir`).
+#[cfg(feature = "node-compat")]
 pub(crate) fn check_sys(
     engine: &PermissionEngine,
     verb: SysVerb,
@@ -242,6 +273,7 @@ pub(crate) fn check_sys(
 
 /// Queries the aggregate `env:list` state (no selector) used to decide
 /// whether enumeration must fail closed with a denial.
+#[cfg(any(feature = "vael-env", feature = "node-compat"))]
 pub(crate) fn env_list_state(
     engine: &PermissionEngine,
     base: &Path,
@@ -261,6 +293,7 @@ pub(crate) fn env_list_state(
 /// empty candidate universe defers to the aggregate state alone, so a
 /// genuinely empty environment with a list grant still enumerates to
 /// an empty result instead of throwing.
+#[cfg(any(feature = "vael-env", feature = "node-compat"))]
 pub(crate) fn env_list_gate_denied(
     engine: &PermissionEngine,
     base: &Path,
@@ -281,6 +314,7 @@ pub(crate) fn env_list_gate_denied(
 
 /// Checks one virtual-filesystem effect. `path` must be an absolute `/`
 /// VFS path (relative spellings are rooted at `/` for the check).
+#[cfg(feature = "node-compat")]
 pub(crate) fn check_fs_virtual(
     engine: &PermissionEngine,
     verb: FsVerb,
@@ -316,6 +350,7 @@ pub(crate) fn check_fs_virtual(
 /// Checks one npm-virtual-filesystem effect. A leading `/` (and the
 /// `/__vael_npm__/` routing prefix used by the node facade) is stripped
 /// before the canonical npm id is formed.
+#[cfg(feature = "node-compat")]
 pub(crate) fn check_fs_npm(
     engine: &PermissionEngine,
     verb: FsVerb,

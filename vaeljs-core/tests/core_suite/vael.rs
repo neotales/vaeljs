@@ -230,7 +230,7 @@ if (descriptor.enumerable !== false) throw new Error("Vael is enumerable");
 if (descriptor.configurable !== false) throw new Error("Vael is configurable");
 if (Object.isFrozen(Vael) !== true) throw new Error("Vael is not frozen");
 if (typeof Vael.getBuiltInModule !== "function") throw new Error("missing getBuiltInModule");
-if (Object.keys(Vael).sort().join(",") !== "engine,getBuiltInModule,getBuiltInModulesList") {
+if (Object.keys(Vael).sort().join(",") !== "engine,getBuiltInModule,getBuiltInModulesList,permissions") {
     throw new Error(`unexpected Vael keys: ${Object.keys(Vael).sort().join(",")}`);
 }
 

@@ -3960,11 +3960,13 @@ fn perm_project() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn perm_contains_line(out: &str, expected: &str) -> bool {
     out.lines().any(|line| line == expected)
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn permission_flags_scope_env_and_fs_from_cwd() {
     let dir = perm_project();
     let output = perm_run_in(
@@ -4027,6 +4029,7 @@ fn permission_flags_scope_env_and_fs_from_cwd() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn only_explicit_ignores_env_and_manifest_permissions() {
     let dir = perm_project();
     write(
@@ -4052,6 +4055,7 @@ fn only_explicit_ignores_env_and_manifest_permissions() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn cli_deny_overrides_manifest_allow() {
     let dir = perm_project();
     write(
@@ -4097,6 +4101,7 @@ fn permission_flags_rejected_on_add() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn permission_env_var_scopes_run() {
     let dir = perm_project();
     let output = perm_run_in(
@@ -4125,6 +4130,7 @@ fn permission_env_var_scopes_run() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn default_unrestricted_invocation_unaffected() {
     let dir = perm_project();
     let output = perm_run_in(
@@ -4141,6 +4147,7 @@ fn default_unrestricted_invocation_unaffected() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn explicit_allow_intersects_manifest_and_never_widens_it() {
     let dir = perm_project();
     write(
@@ -4166,6 +4173,7 @@ fn explicit_allow_intersects_manifest_and_never_widens_it() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn workspace_member_cannot_widen_root_permissions() {
     let dir = perm_project();
     write(
@@ -4197,6 +4205,7 @@ fn workspace_member_cannot_widen_root_permissions() {
 }
 
 #[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
 fn only_explicit_ignores_malformed_manifest_permissions() {
     let dir = perm_project();
     write(
@@ -4217,7 +4226,11 @@ fn only_explicit_ignores_malformed_manifest_permissions() {
 
 #[test]
 fn policy_scripts_fail_closed_at_startup() {
+    // Zero-import script: startup rejection happens before execution, so
+    // this case must run even under `--no-default-features`, where the
+    // probe script's `vael:os/env`/`node:fs` imports are unavailable.
     let dir = perm_project();
+    write(&dir, "main.js", "console.log(\"ok\");\n");
     for args in [
         &["--policy=policy.js", "main.js"][..],
         &["--policy", "main.js"][..],
@@ -4237,6 +4250,12 @@ fn policy_scripts_fail_closed_at_startup() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn policy_only_explicit_ignores_policy_env() {
+    let dir = perm_project();
     let output = perm_run_in(
         &dir,
         &["--only-explicit", "--allow-env=read@glob:APP_*", "main.js"],
@@ -4252,7 +4271,12 @@ fn policy_scripts_fail_closed_at_startup() {
 
 #[test]
 fn positive_native_env_rules_fail_closed() {
+    // Zero-import script: native-rule rejection happens at startup,
+    // before execution, and the `--only-explicit` follow-up only
+    // asserts success, so this case must run even under
+    // `--no-default-features`.
     let dir = perm_project();
+    write(&dir, "main.js", "console.log(\"ok\");\n");
     for envs in [
         &[("VAELJS_ALLOW_NATIVE", "1")][..],
         &[("VAELJS_PERMISSIONS", "--allow-native=load")][..],
