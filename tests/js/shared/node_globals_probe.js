@@ -63,6 +63,7 @@ const NAMES = [
     "SubtleCrypto",
     "CryptoKey",
     "structuredClone",
+    "WebSocket",
 ];
 
 for (const name of NAMES) {

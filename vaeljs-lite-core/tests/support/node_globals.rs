@@ -45,6 +45,7 @@ const ABSENT_WITHOUT_NODE_COMPAT: &[&str] = &[
     "fetch",
     "structuredClone",
     "queueMicrotask",
+    "WebSocket",
 ];
 
 const NODE_ONLY_ABSENT_BY_DEFAULT: &[&str] = &[
@@ -98,6 +99,7 @@ const WEB_PRESENT_NON_TIMER: &[&str] = &[
     "Request",
     "Response",
     "fetch",
+    "WebSocket",
 ];
 
 fn assert_default_layer(source_prefix: &str) -> String {

@@ -114,6 +114,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/web_fetch.js"),
             "\n",
+            include_str!("js/web_websocket.js"),
+            "\n",
             "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
             "const dgramEmit = fnCallBind(EventEmitter.prototype.emit);\n",
             "const dgramOn = fnCallBind(EventEmitter.prototype.on);\n",
@@ -189,23 +191,25 @@ macro_rules! build_node_compat_factory {
     // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
     // `String.prototype.startsWith` could otherwise let guest state widen or
     // substitute the lookup.
-    {
-        const hasOwnIntrinsic = Object.hasOwn;
-        const startsWithIntrinsic = String.prototype.startsWith;
-        const reflectApplyIntrinsic = Reflect.apply;
-        processMod.getBuiltinModule = function getBuiltinModule(specifier) {
-            if (typeof specifier !== "string") return undefined;
-            const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
-            if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
-            const key = prefixed ? specifier : "node:" + specifier;
-            if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
-            if (isBlockedNodeBuiltin(key)) return undefined;
-            if (isBuiltinBlocked(key)) return undefined;
-            if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
-            if (key === "node:sys") warnNodeSysDeprecated();
-            return result[key];
-        };
+    const hasOwnIntrinsic = Object.hasOwn;
+    const startsWithIntrinsic = String.prototype.startsWith;
+    // Hoisted factory-scope declaration (matching the core factory): the
+    // WebSocket installer captures this exact binding at factory boot, so
+    // a later guest overwrite of the mutable `process.getBuiltinModule`
+    // can never substitute the internal `node:net`/`node:tls` lookup.
+    function getBuiltinModuleFn(specifier) {
+        if (typeof specifier !== "string") return undefined;
+        const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
+        if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
+        const key = prefixed ? specifier : "node:" + specifier;
+        if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+        if (isBlockedNodeBuiltin(key)) return undefined;
+        if (isBuiltinBlocked(key)) return undefined;
+        if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
+        if (key === "node:sys") warnNodeSysDeprecated();
+        return result[key];
     }
+    processMod.getBuiltinModule = getBuiltinModuleFn;
     {
         const webGlobalsBag = Object.freeze({
             File: webFetchExports.File,
@@ -215,6 +219,7 @@ macro_rules! build_node_compat_factory {
             Response: webFetchExports.Response,
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
+            bindWebSocket: webSocketExports.bindWebSocket,
             eventTargetListenersHolder: vaelEventTargetListenersHolder,
             messageEventHolder: vaelMessageEventHolder,
             isMessagePortBrand: _channels.isMessagePortBrand,
@@ -483,6 +488,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     include_str!("js/async_hooks.js"),
     "\n",
     include_str!("js/web_fetch.js"),
+    "\n",
+    include_str!("js/web_websocket.js"),
     "\n",
     include_str!("js/channels.js"),
     "\n",
@@ -875,6 +882,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
+        bindWebSocket: webSocketExports.bindWebSocket,
             eventTargetListenersHolder: vaelEventTargetListenersHolder,
             messageEventHolder: vaelMessageEventHolder,
             isMessagePortBrand: _channels.isMessagePortBrand,
@@ -2012,6 +2020,7 @@ mod tests {
             "MessageChannel",
             "MessagePort",
             "BroadcastChannel",
+            "WebSocket",
             "queueMicrotask",
             "structuredClone",
             "defineProperty",

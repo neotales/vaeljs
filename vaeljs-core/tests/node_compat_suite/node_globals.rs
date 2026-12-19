@@ -32,6 +32,7 @@ const ABSENT_WITHOUT_NODE_COMPAT: &[&str] = &[
     "fetch",
     "structuredClone",
     "queueMicrotask",
+    "WebSocket",
     "Deno",
 ];
 
@@ -91,6 +92,7 @@ const WEB_PRESENT_BY_DEFAULT: &[&str] = &[
     "Request",
     "Response",
     "fetch",
+    "WebSocket",
 ];
 
 fn assert_default_layer(source_prefix: &str) -> String {

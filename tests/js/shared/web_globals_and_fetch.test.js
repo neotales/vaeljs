@@ -55,6 +55,7 @@ test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by defau
         "MessageChannel",
         "MessagePort",
         "BroadcastChannel",
+        "WebSocket",
     ];
     for (const name of present) {
         assert.notEqual(globalThis[name], undefined, `missing globalThis.${name}`);

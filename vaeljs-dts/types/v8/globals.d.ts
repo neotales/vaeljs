@@ -2339,6 +2339,88 @@ interface CloseEventConstructor {
   readonly prototype: CloseEvent;
 }
 
+/** WHATWG / WinterTC `WebSocket` client connection. @since 0.0.0-alpha.24 */
+interface WebSocket extends EventTarget {
+  /**
+   * Serialized WebSocket URL (`ws:` or `wss:`).
+   *
+   * @example
+   * ```ts
+   * const socket = new WebSocket("ws://127.0.0.1:8080/chat");
+   * console.log(socket.url);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  readonly url: string;
+  /** Connection state (`CONNECTING`, `OPEN`, `CLOSING`, or `CLOSED`). @since 0.0.0-alpha.24 */
+  readonly readyState: number;
+  /** Bytes queued via `send()` but not yet flushed to the socket. @since 0.0.0-alpha.24 */
+  readonly bufferedAmount: number;
+  /** Negotiated extensions (always `""`; no permessage-deflate is offered). @since 0.0.0-alpha.24 */
+  readonly extensions: string;
+  /** Server-negotiated subprotocol (`""` until the handshake selects one). @since 0.0.0-alpha.24 */
+  readonly protocol: string;
+  /**
+   * Binary message representation: `"blob"` (default) or `"arraybuffer"`.
+   * Assigning any other value is silently ignored.
+   * @since 0.0.0-alpha.24
+   */
+  binaryType: "blob" | "arraybuffer";
+  /** `open` event handler. @since 0.0.0-alpha.24 */
+  onopen: ((this: WebSocket, ev: Event) => any) | null;
+  /** `message` event handler. @since 0.0.0-alpha.24 */
+  onmessage: ((this: WebSocket, ev: MessageEvent) => any) | null;
+  /** `error` event handler. @since 0.0.0-alpha.24 */
+  onerror: ((this: WebSocket, ev: ErrorEvent) => any) | null;
+  /** `close` event handler. @since 0.0.0-alpha.24 */
+  onclose: ((this: WebSocket, ev: CloseEvent) => any) | null;
+  /**
+   * Send a text or binary message. Throws `InvalidStateError` while
+   * `CONNECTING`; client frames are always masked per RFC 6455.
+   *
+   * @example
+   * ```ts
+   * socket.send("hello");
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  send(data: string | Blob | ArrayBuffer | ArrayBufferView): void;
+  /**
+   * Begin the closing handshake. `code` must be `1000` or `3000..=4999`
+   * and `reason` must encode to at most 123 UTF-8 bytes.
+   *
+   * @example
+   * ```ts
+   * socket.close(1000, "done");
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  close(code?: number, reason?: string): void;
+  readonly CONNECTING: 0;
+  readonly OPEN: 1;
+  readonly CLOSING: 2;
+  readonly CLOSED: 3;
+}
+
+/** Constructor interface for `WebSocket`. @since 0.0.0-alpha.24 */
+interface WebSocketConstructor {
+  /**
+   * Construct a new `WebSocket` and start its RFC 6455 handshake.
+   *
+   * @example
+   * ```ts
+   * const socket = new WebSocket("ws://127.0.0.1:8080/chat", ["chat"]);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  new (url: string | URL, protocols?: string | string[]): WebSocket;
+  readonly prototype: WebSocket;
+  readonly CONNECTING: 0;
+  readonly OPEN: 1;
+  readonly CLOSING: 2;
+  readonly CLOSED: 3;
+}
+
 /** Event listener function or object implementing `handleEvent()`. @since 0.0.0-alpha.14 */
 type EventListener = ((evt: Event) => void) | { handleEvent(object: Event): void };
 
@@ -3953,6 +4035,8 @@ declare const MessageChannel: MessageChannelConstructor;
 declare const MessagePort: MessagePortConstructor;
 /** Standard `BroadcastChannel` constructor. @since 0.0.0-alpha.14 */
 declare const BroadcastChannel: BroadcastChannelConstructor;
+/** WHATWG / WinterTC `WebSocket` constructor. @since 0.0.0-alpha.24 */
+declare const WebSocket: WebSocketConstructor;
 
 /**
  * Deep-clone a JavaScript value using the structured clone algorithm.

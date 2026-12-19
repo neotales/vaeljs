@@ -1079,6 +1079,7 @@ fn globals_and_index_match_profile_surfaces() {
         "ErrorEvent",
         "CloseEvent",
         "MessageEvent",
+        "WebSocket",
         "EventTarget",
         "CompressionStream",
         "DecompressionStream",

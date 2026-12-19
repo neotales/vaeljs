@@ -345,3 +345,43 @@ if (globalThis.PerformanceObserver !== undefined) {
         )
         .unwrap();
 }
+
+// SW1 (V8): blocking `node:net`/`node:tls` must fail WebSocket closed
+// through the boot-captured builtin resolver -- never through the mutable
+// `process.getBuiltinModule` property -- for both `ws://` and `wss://`.
+#[test]
+fn websocket_blocked_net_and_tls_fail_closed() {
+    for (blocked, url) in [
+        ("node:net", "ws://127.0.0.1:9/"),
+        ("node:tls", "wss://127.0.0.1:9/"),
+    ] {
+        let mut runtime = Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec![blocked.to_owned()]),
+        )
+        .unwrap();
+        let source = format!(
+            r#"
+import process from "node:process";
+if (process.getBuiltinModule("{blocked}") !== undefined) {{
+    throw new Error("blocked builtin leaked through process.getBuiltinModule");
+}}
+const ws = new WebSocket("{url}");
+let errorFired = false;
+ws.addEventListener("error", () => {{ errorFired = true; }});
+const closeEvent = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve(null), 8000);
+    ws.addEventListener("close", (event) => {{ clearTimeout(timer); resolve(event); }});
+}});
+if (closeEvent === null) throw new Error("WebSocket did not fail closed when {blocked} is blocked");
+if (closeEvent.wasClean !== false || closeEvent.code !== 1006) {{
+    throw new Error("expected abnormal close 1006, got wasClean=" + closeEvent.wasClean + " code=" + closeEvent.code);
+}}
+if (!errorFired) throw new Error("expected error event before close");
+if (ws.readyState !== WebSocket.CLOSED) throw new Error("expected CLOSED readyState");
+"#
+        );
+        runtime
+            .run_source("blocked-websocket.mjs", &source)
+            .unwrap();
+    }
+}

@@ -1876,6 +1876,28 @@ function installWebGlobals(nodeModules) {
     defineGlobal("Navigator", Navigator, false);
     defineGlobal("navigator", navigatorObject, true);
     defineGlobal("reportError", reportError, true);
+    // `WebSocket` is constructed by the node-compat factory (boot-captured
+    // `node:net` / `node:tls` / `node:crypto`) once this installer hands it
+    // the realm's `EventTarget` and event constructors; the frozen private
+    // bag carries only the one-time binder, never the class itself.
+    const bindWebSocket = readExport(webBag, "bindWebSocket");
+    let WebSocketCtor = null;
+    if (typeof bindWebSocket === "function") {
+        try {
+            WebSocketCtor = bindWebSocket({
+                __proto__: null,
+                EventTarget: EventTarget,
+                Event: Event,
+                MessageEvent: MessageEvent,
+                CloseEvent: CloseEvent,
+                ErrorEvent: ErrorEvent,
+                DOMException: DomExceptionCtor,
+            });
+        } catch (_err) {
+            WebSocketCtor = null;
+        }
+    }
+    defineGlobal("WebSocket", WebSocketCtor === null ? undefined : WebSocketCtor, false);
 
     const STRUCTURED_CLONE_MAX_DEPTH = 100;
     const STRUCTURED_CLONE_MAX_NODES = 65536;

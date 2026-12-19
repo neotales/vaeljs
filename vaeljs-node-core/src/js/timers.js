@@ -3,6 +3,13 @@
     // -------------------------------------------------------------------------
     let timersMod = null;
     let timersPromisesMod = null;
+    // Boot-captured `Timeout.prototype.unref`, assigned below at class
+    // definition time (before any guest code can run) for internal
+    // consumers such as the WebSocket implementation. Capturing the
+    // bound method here -- rather than reading it off a timer handle
+    // later -- keeps a guest replacement of `Timeout.prototype.unref`
+    // from hijacking those internal calls.
+    let bootTimeoutUnref = null;
 
     if (hasTimers) {
         // NTIM-02: capture the Promise constructor/intrinsics at factory
@@ -227,6 +234,8 @@
                 clearTimeoutFn(this);
             }
         }
+
+        bootTimeoutUnref = fnCallBind(Timeout.prototype.unref);
 
         class Immediate {
             constructor(callback, args) {

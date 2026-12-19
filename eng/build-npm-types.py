@@ -98,6 +98,7 @@ AMBIENT_WEB_GLOBAL_NAMES = (
     "MessagePort",
     "BroadcastChannel",
     "MessageEvent",
+    "WebSocket",
     "TextEncoderStream",
     "TextDecoderStream",
     "ErrorEvent",
