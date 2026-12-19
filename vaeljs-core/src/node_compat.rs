@@ -140,17 +140,18 @@ use crate::node_dgram::{
     NodeDgramState, op_node_dgram_address, op_node_dgram_bind, op_node_dgram_close,
     op_node_dgram_connect, op_node_dgram_create, op_node_dgram_disconnect, op_node_dgram_ip_family,
     op_node_dgram_lookup, op_node_dgram_membership, op_node_dgram_option, op_node_dgram_recv,
-    op_node_dgram_send, op_node_dgram_try_send,
+    op_node_dgram_send, op_node_dgram_source_specific_membership, op_node_dgram_try_send,
 };
 use crate::node_net_tls_dns::{
-    NodeNetState, op_node_dns_get_servers, op_node_dns_lookup, op_node_dns_lookup_service,
-    op_node_dns_udp_query, op_node_net_ip_in_range, op_node_net_ip_in_subnet, op_node_net_is_ip,
-    op_node_net_server_accept, op_node_net_server_address, op_node_net_server_close,
-    op_node_net_socket_address, op_node_net_socket_destroy, op_node_net_socket_end,
-    op_node_net_socket_read, op_node_net_socket_reset, op_node_net_socket_set_keepalive,
-    op_node_net_socket_set_nodelay, op_node_net_socket_write, op_node_net_tcp_connect,
-    op_node_net_tcp_listen, op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept,
-    op_node_tls_close, op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
+    NodeNetState, op_node_dns_cancel_query, op_node_dns_get_servers, op_node_dns_lookup,
+    op_node_dns_lookup_service, op_node_dns_udp_query, op_node_net_ip_in_range,
+    op_node_net_ip_in_subnet, op_node_net_is_ip, op_node_net_server_accept,
+    op_node_net_server_address, op_node_net_server_close, op_node_net_socket_address,
+    op_node_net_socket_destroy, op_node_net_socket_end, op_node_net_socket_read,
+    op_node_net_socket_reset, op_node_net_socket_set_keepalive, op_node_net_socket_set_nodelay,
+    op_node_net_socket_write, op_node_net_tcp_connect, op_node_net_tcp_listen,
+    op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept, op_node_tls_close,
+    op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
     op_node_tls_get_authorized, op_node_tls_get_cipher, op_node_tls_get_ephemeral_key_info,
     op_node_tls_get_own_certificate, op_node_tls_get_peer_certificate,
     op_node_tls_get_peer_certificate_chain, op_node_tls_get_protocol, op_node_tls_get_servername,
@@ -9110,6 +9111,7 @@ deno_core::extension!(
         op_node_dgram_disconnect,
         op_node_dgram_option,
         op_node_dgram_membership,
+        op_node_dgram_source_specific_membership,
         op_node_dgram_send,
         op_node_dgram_try_send,
         op_node_dgram_recv,
@@ -9160,6 +9162,7 @@ deno_core::extension!(
         op_node_dns_lookup_service,
         op_node_dns_get_servers,
         op_node_dns_udp_query,
+        op_node_dns_cancel_query,
         crate::npm_cjs::op_npm_cjs_resolve,
         crate::npm_cjs::op_npm_cjs_load,
         crate::npm_cjs::op_npm_cjs_can_create_require,
@@ -9973,6 +9976,7 @@ const DNS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("resolve4"),
     ascii_str!("resolve6"),
     ascii_str!("resolveAny"),
+    ascii_str!("resolveCaa"),
     ascii_str!("resolveCname"),
     ascii_str!("resolveMx"),
     ascii_str!("resolveNaptr"),
@@ -9980,9 +9984,61 @@ const DNS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("resolvePtr"),
     ascii_str!("resolveSoa"),
     ascii_str!("resolveSrv"),
+    ascii_str!("resolveTlsa"),
     ascii_str!("resolveTxt"),
     ascii_str!("reverse"),
     ascii_str!("promises"),
+];
+
+/// NDNS-18: the promises surface has no hint-flag constants and no
+/// `promises` self-reference (matching Node).
+const DNS_PROMISES_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Resolver"),
+    ascii_str!("BADFAMILY"),
+    ascii_str!("BADFLAGS"),
+    ascii_str!("BADHINTS"),
+    ascii_str!("BADNAME"),
+    ascii_str!("BADQUERY"),
+    ascii_str!("BADRESP"),
+    ascii_str!("BADSTR"),
+    ascii_str!("CANCELLED"),
+    ascii_str!("CONNREFUSED"),
+    ascii_str!("DESTRUCTION"),
+    ascii_str!("EOF"),
+    ascii_str!("FILE"),
+    ascii_str!("FORMERR"),
+    ascii_str!("LOADIPHLPAPI"),
+    ascii_str!("NODATA"),
+    ascii_str!("NOMEM"),
+    ascii_str!("NONAME"),
+    ascii_str!("NOTFOUND"),
+    ascii_str!("NOTIMP"),
+    ascii_str!("NOTINITIALIZED"),
+    ascii_str!("REFUSED"),
+    ascii_str!("SERVFAIL"),
+    ascii_str!("TIMEOUT"),
+    ascii_str!("ADDRGETNETWORKPARAMS"),
+    ascii_str!("getDefaultResultOrder"),
+    ascii_str!("setDefaultResultOrder"),
+    ascii_str!("getServers"),
+    ascii_str!("setServers"),
+    ascii_str!("lookup"),
+    ascii_str!("lookupService"),
+    ascii_str!("resolve"),
+    ascii_str!("resolve4"),
+    ascii_str!("resolve6"),
+    ascii_str!("resolveAny"),
+    ascii_str!("resolveCaa"),
+    ascii_str!("resolveCname"),
+    ascii_str!("resolveMx"),
+    ascii_str!("resolveNaptr"),
+    ascii_str!("resolveNs"),
+    ascii_str!("resolvePtr"),
+    ascii_str!("resolveSoa"),
+    ascii_str!("resolveSrv"),
+    ascii_str!("resolveTlsa"),
+    ascii_str!("resolveTxt"),
+    ascii_str!("reverse"),
 ];
 
 const HTTP_EXPORTS: &[FastStaticString] = &[
@@ -10584,7 +10640,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     #[cfg(feature = "node-http2")]
     ("node:http2", HTTP2_EXPORTS),
     ("node:dns", DNS_EXPORTS),
-    ("node:dns/promises", DNS_EXPORTS),
+    ("node:dns/promises", DNS_PROMISES_EXPORTS),
     ("node:tty", TTY_EXPORTS),
     ("node:readline", READLINE_EXPORTS),
     ("node:readline/promises", READLINE_PROMISES_EXPORTS),
@@ -10639,6 +10695,67 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     // helpers below must not consult tamperable live globals/prototypes.
     const __vaelHasOwn = fnCallBind(Function.prototype.call, Object.prototype.hasOwnProperty);
     const __vaelArrayIsArray = Array.isArray;
+    const __vaelObjectKeys = Object.keys;
+    const __vaelBootPromiseCtor = Promise;
+    const __vaelBootSymbolSpecies = Symbol.species;
+    const __vaelGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const __vaelBootPromiseSpeciesDescRaw = __vaelGetOwnPropertyDescriptor(__vaelBootPromiseCtor, __vaelBootSymbolSpecies);
+    const __vaelBootPromiseSpeciesDesc = __vaelBootPromiseSpeciesDescRaw ? {{ __proto__: null, get: __vaelBootPromiseSpeciesDescRaw.get, set: undefined, enumerable: __vaelBootPromiseSpeciesDescRaw.enumerable, configurable: true }} : undefined;
+    const __vaelBootPromiseProtoCtorDesc = {{ __proto__: null, value: __vaelBootPromiseCtor, writable: true, enumerable: false, configurable: true }};
+    const __vaelReflectDeleteProperty = Reflect.deleteProperty;
+    const __vaelBootTypeError = TypeError;
+    // Normalize a live descriptor into a null-prototype copy carrying
+    // only its OWN fields (boot hasOwn), so polluted Object.prototype
+    // fields (value/writable/get/...) cannot break defineProperty.
+    function __vaelNormalizePropertyDesc(desc) {{
+        if (!desc) return desc;
+        const out = {{ __proto__: null }};
+        if (__vaelHasOwn(desc, "value")) __vaelBootDefineProperty(out, "value", {{ __proto__: null, value: desc.value, writable: true, enumerable: true, configurable: true }});
+        if (__vaelHasOwn(desc, "writable")) __vaelBootDefineProperty(out, "writable", {{ __proto__: null, value: desc.writable, writable: true, enumerable: true, configurable: true }});
+        if (__vaelHasOwn(desc, "get")) __vaelBootDefineProperty(out, "get", {{ __proto__: null, value: desc.get, writable: true, enumerable: true, configurable: true }});
+        if (__vaelHasOwn(desc, "set")) __vaelBootDefineProperty(out, "set", {{ __proto__: null, value: desc.set, writable: true, enumerable: true, configurable: true }});
+        if (__vaelHasOwn(desc, "enumerable")) __vaelBootDefineProperty(out, "enumerable", {{ __proto__: null, value: desc.enumerable, writable: true, enumerable: true, configurable: true }});
+        if (__vaelHasOwn(desc, "configurable")) __vaelBootDefineProperty(out, "configurable", {{ __proto__: null, value: desc.configurable, writable: true, enumerable: true, configurable: true }});
+        return out;
+    }}
+    // The core op wrapper attaches its internal reaction synchronously
+    // inside each async op call, consulting Promise[Symbol.species]
+    // and Promise.prototype.constructor. Restore both boot descriptors
+    // for that synchronous window (and the caller's immediately after)
+    // so a poisoned species getter/subclass cannot hijack or abort
+    // internal wire operations. Fail closed before thunk() when a
+    // tampered descriptor is non-configurable (cannot be restored).
+    function callWithBootPromiseSpecies(thunk) {{
+        const savedSpeciesDesc = __vaelNormalizePropertyDesc(__vaelGetOwnPropertyDescriptor(__vaelBootPromiseCtor, __vaelBootSymbolSpecies));
+        const savedProtoCtorDesc = __vaelNormalizePropertyDesc(__vaelGetOwnPropertyDescriptor(__vaelBootPromiseCtor.prototype, "constructor"));
+        if ((savedSpeciesDesc && savedSpeciesDesc.configurable === false) || (savedProtoCtorDesc && savedProtoCtorDesc.configurable === false)) {{
+            throw new __vaelBootTypeError("Promise species/constructor descriptor is not configurable");
+        }}
+        let speciesInstalled = false;
+        let ctorInstalled = false;
+        try {{
+            if (__vaelBootPromiseSpeciesDesc) {{
+                __vaelBootDefineProperty(__vaelBootPromiseCtor, __vaelBootSymbolSpecies, __vaelBootPromiseSpeciesDesc);
+                speciesInstalled = true;
+            }}
+            __vaelBootDefineProperty(__vaelBootPromiseCtor.prototype, "constructor", __vaelBootPromiseProtoCtorDesc);
+            ctorInstalled = true;
+            return thunk();
+        }} finally {{
+            if (speciesInstalled) {{
+                try {{
+                    if (savedSpeciesDesc) __vaelBootDefineProperty(__vaelBootPromiseCtor, __vaelBootSymbolSpecies, savedSpeciesDesc);
+                    else __vaelReflectDeleteProperty(__vaelBootPromiseCtor, __vaelBootSymbolSpecies);
+                }} catch {{}}
+            }}
+            if (ctorInstalled) {{
+                try {{
+                    if (savedProtoCtorDesc) __vaelBootDefineProperty(__vaelBootPromiseCtor.prototype, "constructor", savedProtoCtorDesc);
+                    else __vaelReflectDeleteProperty(__vaelBootPromiseCtor.prototype, "constructor");
+                }} catch {{}}
+            }}
+        }}
+    }}
     const __vaelIsView = fnCallBind(Function.prototype.call, ArrayBuffer.isView);
     const __vaelUint8Array = Uint8Array;
     const __vaelBootDefineProperty = Object.defineProperty;
@@ -11585,7 +11702,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         dgramClose: ops.op_node_dgram_close,
         dgramIpFamily: ops.op_node_dgram_ip_family,
         dgramLookup: (id, name, ipv6) => {{
-            const p = ops.op_node_dgram_lookup(id, name, ipv6);
+            const p = callWithBootPromiseSpecies(() => ops.op_node_dgram_lookup(id, name, ipv6));
             return [p, p];
         }},
         dgramBind: ops.op_node_dgram_bind,
@@ -11594,15 +11711,18 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         dgramDisconnect: ops.op_node_dgram_disconnect,
         dgramOption: ops.op_node_dgram_option,
         dgramMembership: ops.op_node_dgram_membership,
+        dgramSourceSpecificMembership: ops.op_node_dgram_source_specific_membership,
         dgramRecv: (id) => {{
-            const p = ops.op_node_dgram_recv(id);
+            const p = callWithBootPromiseSpecies(() => ops.op_node_dgram_recv(id));
             return [p, p];
         }},
+        // NDGRAM-04: the JS facade already snapshots payloads into a
+        // fresh non-shared Uint8Array (and rejects shared buffers
+        // there), so no extra `rejectSab` native round-trip is needed.
         dgramSend: (id, data, name, port) => {{
-            const bytes = rejectSab(data);
-            const size = ops.op_node_dgram_try_send(id, bytes, name, port);
+            const size = ops.op_node_dgram_try_send(id, data, name, port);
             if (size >= 0) return size;
-            const p = ops.op_node_dgram_send(id, bytes, name, port);
+            const p = callWithBootPromiseSpecies(() => ops.op_node_dgram_send(id, data, name, port));
             return [p, p];
         }},
         dgramSetRef: (p, refed) => {{
@@ -11709,14 +11829,46 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         http2ServerRespond: ops.op_node_http2_server_respond,
         http2ServerInformational: ops.op_node_http2_server_informational,
         http2ServerTrailers: ops.op_node_http2_server_trailers,
-        dnsLookup: ops.op_node_dns_lookup,
-        dnsLookupService: ops.op_node_dns_lookup_service,
+        dnsCancelQuery: ops.op_node_dns_cancel_query,
+        dnsLookup: (hostname, opts) => callWithBootPromiseSpecies(() => ops.op_node_dns_lookup(hostname, opts)),
+        dnsLookupService: (address, port) => callWithBootPromiseSpecies(() => ops.op_node_dns_lookup_service(address, port)),
         dnsGetServers: ops.op_node_dns_get_servers,
-        dnsUdpQuery: async (hostname, rrtype, servers, localAddrs) => {{
-            const rows = await ops.op_node_dns_udp_query(hostname, rrtype, servers, localAddrs);
-            return Array.isArray(rows)
-                ? rows.map((r) => (r && typeof r === "object" && !Array.isArray(r) ? {{ ...r }} : r))
-                : rows;
+        dnsUdpQuery: (hostname, rrtype, servers, localAddrs, queryOpts) => {{
+            // Boot-captured intrinsics + indexed copy; never an `async`
+            // function returning a bare Array (thenable assimilation
+            // would consult a polluted Object.prototype.then). Returns
+            // a null-proto {{ rows }} envelope via the species-free
+            // reaction op instead.
+            const rowsPromise = callWithBootPromiseSpecies(
+                () => ops.op_node_dns_udp_query(hostname, rrtype, servers, localAddrs, queryOpts),
+            );
+            try {{ __vaelBootDefineProperty(rowsPromise, "constructor", {{ __proto__: null, value: undefined, writable: true, configurable: true }}); }} catch {{}}
+            return ops.op_node_util_attach_promise_reaction_derived(
+                rowsPromise,
+                (rows) => {{
+                    // The op resolves to a null-proto {{ rows }} envelope
+                    // (never a bare Array); unwrap it before copying.
+                    if (rows && typeof rows === "object" && !__vaelArrayIsArray(rows) && __vaelHasOwn(rows, "rows")) rows = rows.rows;
+                    if (!__vaelArrayIsArray(rows)) return {{ __proto__: null, rows }};
+                    const copied = [];
+                    const len = rows.length;
+                    for (let i = 0; i < len; i++) {{
+                        let value = rows[i];
+                        if (value && typeof value === "object" && !__vaelArrayIsArray(value)) {{
+                            const copy = {{}};
+                            const keys = __vaelObjectKeys(value);
+                            for (let k = 0; k < keys.length; k++) {{
+                                const key = keys[k];
+                                __vaelBootDefineProperty(copy, key, {{ __proto__: null, value: value[key], writable: true, enumerable: true, configurable: true }});
+                            }}
+                            value = copy;
+                        }}
+                        __vaelBootDefineProperty(copied, i, {{ __proto__: null, value, writable: true, enumerable: true, configurable: true }});
+                    }}
+                    return {{ __proto__: null, rows: copied }};
+                }},
+                (__vaelErr) => {{ throw __vaelErr; }},
+            );
         }},
         asyncContextHook: (hooks) => {{
             if (!hooks || typeof hooks.capture !== "function" || typeof hooks.restore !== "function") return;

@@ -1377,6 +1377,7 @@ const DNS_EXPORTS: &[&str] = &[
     "resolve4",
     "resolve6",
     "resolveAny",
+    "resolveCaa",
     "resolveCname",
     "resolveMx",
     "resolveNaptr",
@@ -1384,9 +1385,61 @@ const DNS_EXPORTS: &[&str] = &[
     "resolvePtr",
     "resolveSoa",
     "resolveSrv",
+    "resolveTlsa",
     "resolveTxt",
     "reverse",
     "promises",
+];
+
+/// NDNS-18: promises surface without hint constants or self-reference.
+#[cfg(not(target_arch = "wasm32"))]
+const DNS_PROMISES_EXPORTS: &[&str] = &[
+    "Resolver",
+    "BADFAMILY",
+    "BADFLAGS",
+    "BADHINTS",
+    "BADNAME",
+    "BADQUERY",
+    "BADRESP",
+    "BADSTR",
+    "CANCELLED",
+    "CONNREFUSED",
+    "DESTRUCTION",
+    "EOF",
+    "FILE",
+    "FORMERR",
+    "LOADIPHLPAPI",
+    "NODATA",
+    "NOMEM",
+    "NONAME",
+    "NOTFOUND",
+    "NOTIMP",
+    "NOTINITIALIZED",
+    "REFUSED",
+    "SERVFAIL",
+    "TIMEOUT",
+    "ADDRGETNETWORKPARAMS",
+    "getDefaultResultOrder",
+    "setDefaultResultOrder",
+    "getServers",
+    "setServers",
+    "lookup",
+    "lookupService",
+    "resolve",
+    "resolve4",
+    "resolve6",
+    "resolveAny",
+    "resolveCaa",
+    "resolveCname",
+    "resolveMx",
+    "resolveNaptr",
+    "resolveNs",
+    "resolvePtr",
+    "resolveSoa",
+    "resolveSrv",
+    "resolveTlsa",
+    "resolveTxt",
+    "reverse",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12748,7 +12801,7 @@ lazy_node_module_def!(NodeDnsModule, "node:dns", DNS_EXPORTS, dns);
 lazy_node_module_def!(
     NodeDnsPromisesModule,
     "node:dns/promises",
-    DNS_EXPORTS,
+    DNS_PROMISES_EXPORTS,
     dns_promises
 );
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,7 +1,8 @@
 /**
  * Node-compatible DNS name resolution and `Resolver` APIs (`node:dns`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * Available in both `vjs` and `vjs-lite` runtimes on native targets
+ * (excluded from `vjs-lite` wasm32 builds). Enabled by default
  * unless `--no-node-compat` is passed.
  *
  * @example
@@ -83,10 +84,50 @@ declare module "node:dns" {
    * @since 0.0.0-alpha.2
    */
   export interface MxRecord {
+    /** Record type, always `"MX"`. @since 0.0.0-alpha.2 */
+    type: "MX";
     /** Mail exchange preference priority. @since 0.0.0-alpha.2 */
     priority: number;
     /** Mail server hostname. @since 0.0.0-alpha.2 */
     exchange: string;
+  }
+
+  /**
+   * CAA certification-authorization record returned by `resolveCaa()`.
+   * The property tag (`issue`, `issuewild`, `iodef`, ...) is the
+   * dynamic key holding the value.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface CaaRecord {
+    /** Issuer-critical flag byte (128 = critical). @since 0.0.0-alpha.2 */
+    critical: number;
+    /** Record type, always `"CAA"`. @since 0.0.0-alpha.2 */
+    type: "CAA";
+    /** `issue` CAA property value, when present. @since 0.0.0-alpha.2 */
+    issue?: string;
+    /** `issuewild` CAA property value, when present. @since 0.0.0-alpha.2 */
+    issuewild?: string;
+    /** `iodef` CAA property value, when present. @since 0.0.0-alpha.2 */
+    iodef?: string;
+    /** Any other CAA property tag. @since 0.0.0-alpha.2 */
+    [tag: string]: string | number;
+  }
+
+  /**
+   * TLSA certificate-association record returned by `resolveTlsa()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface TlsaRecord {
+    /** Certificate usage selector. @since 0.0.0-alpha.2 */
+    certUsage: number;
+    /** Selector. @since 0.0.0-alpha.2 */
+    selector: number;
+    /** Matching type. @since 0.0.0-alpha.2 */
+    match: number;
+    /** Certificate association data. @since 0.0.0-alpha.2 */
+    data: ArrayBuffer;
   }
 
   /**
@@ -137,6 +178,8 @@ declare module "node:dns" {
    * @since 0.0.0-alpha.2
    */
   export interface SrvRecord {
+    /** Record type, always `"SRV"`. @since 0.0.0-alpha.2 */
+    type: "SRV";
     /** Priority of the target host. @since 0.0.0-alpha.2 */
     priority: number;
     /** Relative weight for records with equal priority. @since 0.0.0-alpha.2 */
@@ -159,6 +202,8 @@ declare module "node:dns" {
     | ({ type: "SOA" } & SoaRecord)
     | ({ type: "SRV" } & SrvRecord)
     | { type: "TXT"; entries: string[] }
+    | CaaRecord
+    | TlsaRecord
     | { type: "NS" | "PTR" | "CNAME"; value: string };
 
   /**
@@ -167,11 +212,11 @@ declare module "node:dns" {
    * @since 0.0.0-alpha.2
    */
   export interface ResolverOptions {
-    /** Query timeout in milliseconds (`-1` for default). @since 0.0.0-alpha.2 */
+    /** Per-attempt query timeout in milliseconds (`-1` or `0` selects the 5 s default). @since 0.0.0-alpha.2 */
     timeout?: number;
-    /** Maximum retry attempts per DNS query. @since 0.0.0-alpha.2 */
+    /** Rounds over the server list per query (default `1`); values `1..=2147483647` are accepted and capped internally at `32` rounds per query; the overall budget is `timeout x tries`, capped by `maxTimeout`. @since 0.0.0-alpha.2 */
     tries?: number;
-    /** Maximum UDP payload size in bytes. @since 0.0.0-alpha.2 */
+    /** Overall query budget cap in milliseconds (`0` or `-1` means no cap beyond `timeout x tries`). @since 0.0.0-alpha.2 */
     maxTimeout?: number;
   }
 
@@ -355,6 +400,19 @@ declare module "node:dns" {
      */
     resolveAny(hostname: string, callback: (err: Error | null, addresses: AnyRecord[]) => void): void;
     /**
+     * Resolve `CAA` records for `hostname`.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     * const resolver = new Resolver();
+     * resolver.resolveCaa("example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    resolveCaa(hostname: string, callback: (err: Error | null, addresses: CaaRecord[]) => void): void;
+    /**
      * Resolve `CNAME` records for `hostname`.
      *
      * @example
@@ -463,6 +521,19 @@ declare module "node:dns" {
      */
     resolveSrv(hostname: string, callback: (err: Error | null, addresses: SrvRecord[]) => void): void;
     /**
+     * Resolve `TLSA` records for `hostname`.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     * const resolver = new Resolver();
+     * resolver.resolveTlsa("_443._tcp.example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    resolveTlsa(hostname: string, callback: (err: Error | null, addresses: TlsaRecord[]) => void): void;
+    /**
      * Resolve `TXT` records for `hostname`.
      *
      * @example
@@ -514,6 +585,8 @@ declare module "node:dns" {
     resolve6: typeof import("node:dns/promises").resolve6;
     /** Resolve `ANY` records. @since 0.0.0-alpha.2 */
     resolveAny: typeof import("node:dns/promises").resolveAny;
+    /** Resolve `CAA` records. @since 0.0.0-alpha.2 */
+    resolveCaa: typeof import("node:dns/promises").resolveCaa;
     /** Resolve `CNAME` records. @since 0.0.0-alpha.2 */
     resolveCname: typeof import("node:dns/promises").resolveCname;
     /** Resolve `MX` records. @since 0.0.0-alpha.2 */
@@ -528,6 +601,8 @@ declare module "node:dns" {
     resolveSoa: typeof import("node:dns/promises").resolveSoa;
     /** Resolve `SRV` records. @since 0.0.0-alpha.2 */
     resolveSrv: typeof import("node:dns/promises").resolveSrv;
+    /** Resolve `TLSA` records. @since 0.0.0-alpha.2 */
+    resolveTlsa: typeof import("node:dns/promises").resolveTlsa;
     /** Resolve `TXT` records. @since 0.0.0-alpha.2 */
     resolveTxt: typeof import("node:dns/promises").resolveTxt;
     /** Reverse-resolve an IP address to hostnames. @since 0.0.0-alpha.2 */
@@ -731,7 +806,9 @@ declare module "node:dns" {
   ): void;
 
   /**
-   * Resolve `(address, port)` into a hostname and service name via `getnameinfo`.
+   * Resolve `(address, port)` into a hostname and service name via the OS
+   * services database. Loopback addresses report `localhost`; other
+   * addresses are returned in numeric form (no PTR reverse lookup).
    *
    * @param address IPv4 or IPv6 address string.
    * @param port Numeric port (`0..=65535`).
@@ -876,6 +953,22 @@ declare module "node:dns" {
   ): void;
 
   /**
+   * Resolve `CAA` records for `hostname`.
+   * @example
+   * ```ts
+   * import { resolveCaa } from "node:dns";
+   * resolveCaa("example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function resolveCaa(
+    hostname: string,
+    callback: (err: Error | null, addresses: CaaRecord[]) => void,
+  ): void;
+
+  /**
    * Resolve `CNAME` records for `hostname`.
    *
    * @example
@@ -1002,6 +1095,22 @@ declare module "node:dns" {
   ): void;
 
   /**
+   * Resolve `TLSA` records for `hostname`.
+   * @example
+   * ```ts
+   * import { resolveTlsa } from "node:dns";
+   * resolveTlsa("_443._tcp.example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function resolveTlsa(
+    hostname: string,
+    callback: (err: Error | null, addresses: TlsaRecord[]) => void,
+  ): void;
+
+  /**
    * Resolve `TXT` records for `hostname`.
    *
    * @example
@@ -1112,7 +1221,7 @@ declare module "node:dns" {
     getServers: typeof getServers;
     /** Resolve hostname via OS `getaddrinfo`. @since 0.0.0-alpha.2 */
     lookup: typeof lookup;
-    /** Reverse-resolve address and port via OS `getnameinfo`. @since 0.0.0-alpha.2 */
+    /** Reverse-resolve address and port via the OS services database. @since 0.0.0-alpha.2 */
     lookupService: typeof lookupService;
     /** Promise-based DNS API (`node:dns/promises`). @since 0.0.0-alpha.2 */
     readonly promises: DnsPromises;
@@ -1124,6 +1233,8 @@ declare module "node:dns" {
     resolve6: typeof resolve6;
     /** Resolve `ANY` records. @since 0.0.0-alpha.2 */
     resolveAny: typeof resolveAny;
+    /** Resolve `CAA` records. @since 0.0.0-alpha.2 */
+    resolveCaa: typeof resolveCaa;
     /** Resolve `CNAME` records. @since 0.0.0-alpha.2 */
     resolveCname: typeof resolveCname;
     /** Resolve `MX` records. @since 0.0.0-alpha.2 */
@@ -1138,6 +1249,8 @@ declare module "node:dns" {
     resolveSoa: typeof resolveSoa;
     /** Resolve `SRV` records. @since 0.0.0-alpha.2 */
     resolveSrv: typeof resolveSrv;
+    /** Resolve `TLSA` records. @since 0.0.0-alpha.2 */
+    resolveTlsa: typeof resolveTlsa;
     /** Resolve `TXT` records. @since 0.0.0-alpha.2 */
     resolveTxt: typeof resolveTxt;
     /** Reverse-resolve IP address to hostnames. @since 0.0.0-alpha.2 */

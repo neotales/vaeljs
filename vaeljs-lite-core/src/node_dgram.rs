@@ -8,17 +8,23 @@ use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Function, IntoJs, Object, Promise, Result, TypedArray, convert::List};
 use vaeljs_node_core::dgram::{self, Bound, DgramError, Permit, SocketTable};
 
 use crate::native::{make_coded_error, new_null_proto_object, with_uint8_array_bytes_non_shared};
 use crate::node_compat::throw_with_code;
-use crate::reactor::{ByteReservation, CompletionQueue, HostReactor, JsOutcome, OpId};
-
-const DGRAM_COMPLETION_CAP: usize = 8 * 1024 * 1024;
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
+use crate::reactor::{
+    ByteReservation, CompletionQueue, HostReactor, JsOutcome, MAX_COMPLETION_QUEUE_BYTES, OpId,
+};
+/// NDGRAM-02: the driver wakes immediately on submit, polls at 1 ms
+/// while traffic flows, and backs off to 20 ms while idle (a quiet
+/// bound socket used to cost 500 wakeups/s forever).
+const POLL_INTERVAL_MIN: Duration = Duration::from_millis(1);
+const POLL_INTERVAL_MAX: Duration = Duration::from_millis(20);
+/// NDGRAM-01: hostname lookups get the same 10 s deadline as V8.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) struct DgramState {
@@ -59,12 +65,21 @@ impl Job {
     ) -> Option<std::result::Result<Reply, DgramError>> {
         match &self.request {
             Request::Receive => match retry(self.socket.recv_from(scratch))? {
-                Ok((size, peer)) => Some(dgram::check_payload(size).and_then(|()| {
-                    let reservation = completions
-                        .reserve_bytes_with_cap(size, DGRAM_COMPLETION_CAP)
-                        .map_err(|_| DgramError::new("ENOBUFS", "UDP receive queue is full"))?;
-                    Ok(Reply::Received(scratch[..size].to_vec(), peer, reservation))
-                })),
+                Ok((size, peer)) => {
+                    Some(dgram::check_payload(size, peer.is_ipv6()).and_then(|()| {
+                        // Reserve against the global completion budget, not
+                        // a small dgram-only cap: the cap check counts every
+                        // producer's reservations, so an 8 MiB cap starved
+                        // UDP receives whenever DNS queries held >8 MiB of
+                        // reservations. The datagram itself is <= 64 KiB and
+                        // the global accounting still bounds total retained
+                        // bytes; genuine exhaustion still reports ENOBUFS.
+                        let reservation = completions
+                            .reserve_bytes_with_cap(size, MAX_COMPLETION_QUEUE_BYTES)
+                            .map_err(|_| DgramError::new("ENOBUFS", "UDP receive queue is full"))?;
+                        Ok(Reply::Received(scratch[..size].to_vec(), peer, reservation))
+                    }))
+                }
                 Err(error) => Some(Err(error)),
             },
             Request::Send(data, target) => {
@@ -93,21 +108,42 @@ fn retry<T>(result: io::Result<T>) -> Option<std::result::Result<T, DgramError>>
 }
 
 fn complete(queue: &CompletionQueue, id: OpId, result: std::result::Result<Reply, DgramError>) {
-    queue.push_resolve(
+    // NDGRAM-05: if the budgeted push fails, the converter is dropped
+    // by the queue — but the shared slot still holds the result, so we
+    // can settle the promise with a forced rejection instead of
+    // leaving the JS receive/send loop parked forever.
+    let shared = Arc::new(Mutex::new(Some(result)));
+    let converter_shared = shared.clone();
+    let pushed = queue.try_push_resolve(
         id,
-        Box::new(move |ctx| match result {
-            Ok(Reply::Received(data, addr, reservation)) => {
-                let bytes = TypedArray::<u8>::new(ctx.clone(), data)?;
-                let reply = new_null_proto_object(ctx)?;
-                reply.set("0", bytes)?;
-                reply.set("1", address_value(ctx, addr)?)?;
-                drop(reservation);
-                Ok(JsOutcome::Resolve(reply.into_value()))
+        0,
+        Box::new(move |ctx| {
+            let result = converter_shared
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+                .expect("dgram completion taken exactly once");
+            match result {
+                Ok(Reply::Received(data, addr, reservation)) => {
+                    let bytes = TypedArray::<u8>::new(ctx.clone(), data)?;
+                    let reply = new_null_proto_object(ctx)?;
+                    reply.set("0", bytes)?;
+                    reply.set("1", address_value(ctx, addr)?)?;
+                    drop(reservation);
+                    Ok(JsOutcome::Resolve(reply.into_value()))
+                }
+                Ok(Reply::Sent(size)) => Ok(JsOutcome::Resolve((size as u32).into_js(ctx)?)),
+                Err(err) => reject(ctx, err),
             }
-            Ok(Reply::Sent(size)) => Ok(JsOutcome::Resolve((size as u32).into_js(ctx)?)),
-            Err(err) => reject(ctx, err),
         }),
     );
+    if !pushed {
+        let fallback = match shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(Err(error)) => error,
+            _ => DgramError::new("ENOBUFS", "UDP completion queue is full"),
+        };
+        queue.push_resolve_forced(id, Box::new(move |ctx| reject(ctx, fallback)));
+    }
 }
 
 fn reject<'js>(ctx: &Ctx<'js>, err: DgramError) -> Result<JsOutcome<'js>> {
@@ -140,7 +176,12 @@ impl Driver {
                 let (lock, wake) = &*thread_state;
                 let mut scratch = vec![0; dgram::RECV_CAPACITY];
                 let mut jobs = lock.lock().unwrap_or_else(|err| err.into_inner());
+                // NDGRAM-02: exponential backoff while no job completes,
+                // resetting to the minimum on any completion (and on
+                // wakeup via `submit`, which notifies the condvar).
+                let mut idle_delay = POLL_INTERVAL_MIN;
                 while !jobs.stopped {
+                    let before = jobs.pending.len();
                     jobs.pending.retain_mut(|job| {
                         if let Some(result) = job.poll(&completions, &mut scratch) {
                             drop(job.permit.take());
@@ -150,10 +191,16 @@ impl Driver {
                             true
                         }
                     });
+                    if jobs.pending.len() < before {
+                        idle_delay = POLL_INTERVAL_MIN;
+                    }
                     jobs = if jobs.pending.is_empty() {
+                        idle_delay = POLL_INTERVAL_MIN;
                         wake.wait(jobs).unwrap_or_else(|err| err.into_inner())
                     } else {
-                        wake.wait_timeout(jobs, POLL_INTERVAL)
+                        let wait = idle_delay;
+                        idle_delay = (idle_delay * 2).min(POLL_INTERVAL_MAX);
+                        wake.wait_timeout(jobs, wait)
                             .unwrap_or_else(|err| err.into_inner())
                             .0
                     };
@@ -232,7 +279,7 @@ impl Drop for Driver {
 }
 
 type Reactor = Rc<RefCell<HostReactor>>;
-type Config = List<(bool, bool, u32, u32)>;
+type Config = List<(bool, bool, u32, u32, bool)>;
 
 fn address_value<'js>(ctx: &Ctx<'js>, addr: SocketAddr) -> Result<Object<'js>> {
     let info = new_null_proto_object(ctx)?;
@@ -310,15 +357,68 @@ fn lookup<'js>(
     let completions = reactor.completions_handle();
     // Only the finite OS resolver call uses the shared pool. UDP readiness
     // never holds a generic worker or puts a socket in a blocking syscall.
+    //
+    // NDGRAM-01: the detached resolver thread owns the lookup permits
+    // until `getaddrinfo` returns; the WorkerPool job below only spawns
+    // it and returns immediately. Completion is deadline-checked in the
+    // resolver thread.
+    let started = Instant::now();
     let job = Box::new(move || {
-        let addr = lookup.resolve(&name, ipv6);
-        completions.push_resolve(
+        let thread_completions = completions.clone();
+        // The detached resolver thread owns `lookup` — and therefore the
+        // per-runtime + process-wide permits — until `getaddrinfo`
+        // actually returns (`Lookup::resolve` drops its permits only on
+        // exit). This general WorkerPool job returns immediately, so
+        // fs/crypto workers are never parked on a blocking resolver.
+        let spawned = thread::Builder::new()
+            .name("vaeljs-udp-lookup".into())
+            .spawn(move || {
+                let resolved = lookup.resolve(&name, ipv6);
+                // Deadline-checked completion.
+                let addr2 = if started.elapsed() > LOOKUP_TIMEOUT {
+                    Err(DgramError::new(
+                        "ETIMEDOUT",
+                        "UDP hostname lookup timed out",
+                    ))
+                } else {
+                    resolved
+                };
+                let fallback2 = match &addr2 {
+                    Err(error) => DgramError::new(error.code, error.message),
+                    Ok(_) => DgramError::new("ENOBUFS", "UDP completion queue is full"),
+                };
+                let pushed2 = thread_completions.try_push_resolve(
+                    op_id,
+                    0,
+                    Box::new(move |ctx| match addr2 {
+                        Ok(addr) => Ok(JsOutcome::Resolve(addr.into_js(ctx)?)),
+                        Err(error) => reject(ctx, error),
+                    }),
+                );
+                if !pushed2 {
+                    thread_completions
+                        .push_resolve_forced(op_id, Box::new(move |ctx| reject(ctx, fallback2)));
+                }
+            });
+        if spawned.is_ok() {
+            return;
+        }
+        let addr: std::result::Result<String, DgramError> = Err(DgramError::lookup());
+        let fallback = match &addr {
+            Err(error) => DgramError::new(error.code, error.message),
+            Ok(_) => DgramError::new("ENOBUFS", "UDP completion queue is full"),
+        };
+        let pushed = completions.try_push_resolve(
             op_id,
+            0,
             Box::new(move |ctx| match addr {
                 Ok(addr) => Ok(JsOutcome::Resolve(addr.into_js(ctx)?)),
                 Err(error) => reject(ctx, error),
             }),
         );
+        if !pushed {
+            completions.push_resolve_forced(op_id, Box::new(move |ctx| reject(ctx, fallback)));
+        }
     });
     if reactor.spawn_worker(job).is_err() {
         reactor.cancel_op(op_id);
@@ -374,7 +474,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                         name: String,
                         port: u16,
                         config: Config| {
-        let List((reuse, only_v6, recv, send)) = config;
+        let List((reuse, only_v6, recv, send, reuse_port)) = config;
         let entry = as_js(&ctx, r.dgram.sockets.get_mut(id))?;
         if entry.bound.is_some() {
             return as_js(
@@ -386,7 +486,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             );
         }
         let addr = as_js(&ctx, dgram::address(&name, port, entry.ipv6))?;
-        let (socket, local) = as_js(&ctx, dgram::bind(addr, reuse, only_v6, recv, send))?;
+        let (socket, local) = as_js(
+            &ctx,
+            dgram::bind(addr, reuse, only_v6, recv, send, reuse_port),
+        )?;
         entry.bound = Some(Bound {
             socket: Arc::new(socket),
             local,
@@ -457,6 +560,30 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             )
         }
     );
+    bind!(
+        "dgramSourceSpecificMembership",
+        |r,
+         ctx: Ctx<'js>,
+         id: u32,
+         group: String,
+         interface: String,
+         source: String,
+         join: bool| {
+            let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
+            let socket = &as_js(&ctx, entry.bound())?.socket;
+            as_js(
+                &ctx,
+                dgram::source_specific_membership(
+                    &dgram::socket_ref(&**socket),
+                    entry.ipv6,
+                    &group,
+                    &interface,
+                    &source,
+                    join,
+                ),
+            )
+        }
+    );
     bind!("dgramRecv", |r, ctx: Ctx<'js>, id: u32| {
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let socket = as_js(&ctx, entry.bound())?.socket.clone();
@@ -486,13 +613,15 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             data.as_value(),
             "UDP payload must be a non-shared Uint8Array",
             |bytes| {
-                Ok(dgram::check_payload(bytes.len()).and_then(|()| {
-                    // Try on this turn; only backpressure needs a driver job and a copy.
-                    match try_send(&socket, bytes, target) {
-                        Some(result) => result.map(SendOutcome::Sent),
-                        None => Ok(SendOutcome::Retry(bytes.to_vec())),
-                    }
-                }))
+                Ok(
+                    dgram::check_payload(bytes.len(), entry.ipv6).and_then(|()| {
+                        // Try on this turn; only backpressure needs a driver job and a copy.
+                        match try_send(&socket, bytes, target) {
+                            Some(result) => result.map(SendOutcome::Sent),
+                            None => Ok(SendOutcome::Retry(bytes.to_vec())),
+                        }
+                    }),
+                )
             },
         )?;
         match as_js(&ctx, outcome)? {

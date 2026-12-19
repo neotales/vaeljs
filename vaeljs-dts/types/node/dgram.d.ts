@@ -31,11 +31,21 @@ declare module "node:dgram" {
   export interface SocketOptions {
     type: SocketType;
     reuseAddr?: boolean;
+    /**
+     * Allow multiple sockets to bind the same port (Unix `SO_REUSEPORT`).
+     * Not supported on Windows: binding with `reusePort: true` fails
+     * with `ENOTSUP` there, matching Node.
+     */
+    reusePort?: boolean;
     ipv6Only?: boolean;
-    /** Desired OS receive buffer size in bytes. */
+    /** Desired OS receive buffer size in bytes (`0` leaves the OS default). */
     recvBufferSize?: number;
-    /** Desired OS send buffer size in bytes. */
+    /** Desired OS send buffer size in bytes (`0` leaves the OS default). */
     sendBufferSize?: number;
+    /** Incoming datagrams from blocked senders are dropped silently. */
+    receiveBlockList?: { check(address: string, family: "IPv4" | "IPv6"): boolean };
+    /** Sends to blocked destinations fail with `ERR_IP_BLOCKED`. */
+    sendBlockList?: { check(address: string, family: "IPv4" | "IPv6"): boolean };
     /** Resolves a destination or explicit bind address in the requested numeric IP family. */
     lookup?: (
       name: string,
@@ -64,8 +74,18 @@ declare module "node:dgram" {
     size: number;
   }
 
-  /** A UDP socket. Close it to release the handle and cancel pending work. @since 0.0.0-alpha.15 */
+  /**
+   * A UDP socket. Close it to release the handle and cancel pending work.
+   * At most 512 sockets may exist per runtime; creating more throws
+   * `ERR_SOCKET_DGRAM_LIMIT`. Hostname resolution is capped at 64
+   * concurrent lookups per runtime (`EAGAIN` beyond that) with a 10 s
+   * deadline (`ETIMEDOUT`).
+   *
+   * @since 0.0.0-alpha.15
+   */
   export class Socket extends EventEmitter {
+    /** Socket type (`"udp4"` or `"udp6"`). @since 0.0.0-alpha.15 */
+    readonly type: SocketType;
     /**
      * @example
      * ```ts
@@ -88,6 +108,20 @@ declare module "node:dgram" {
     bind(port?: number, address?: string, callback?: () => void): this;
     bind(options: BindOptions, callback?: () => void): this;
     /**
+     * Synchronous bind. Only numeric addresses are supported (hostnames
+     * cannot be resolved synchronously); emits `"listening"` on the
+     * next tick like `bind`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.bindSync({ port: 0, address: "127.0.0.1" });
+     * console.log(socket.address());
+     * socket.close();
+     * ```
+     */
+    bindSync(options?: BindOptions): void;
+    /**
      * Returns a snapshot of the local address. Fails with `EBADF` before bind.
      * @example
      * ```ts
@@ -101,7 +135,10 @@ declare module "node:dgram" {
      */
     address(): AddressInfo;
     /**
-     * Sends up to 65,507 bytes. An unbound socket binds to an ephemeral port automatically.
+     * Sends up to 65,507 bytes (`udp4`) or 65,527 bytes (`udp6`). An unbound
+   * socket binds to an ephemeral port automatically. Beyond 4096 queued
+   * sends or 64 MiB of queued payload, excess sends fail asynchronously
+   * with `ENOBUFS` via the callback instead of throwing.
      * @example
      * ```ts
      * import { createSocket } from "node:dgram";
@@ -119,6 +156,26 @@ declare module "node:dgram" {
     send(msg: Datagram, callback?: SendCallback): void;
     send(msg: string | ArrayBufferView, offset: number, length: number, callback?: SendCallback): void;
     /**
+     * Legacy alias of the slice-form `send`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.sendto("ping", 0, 4, 41234, "127.0.0.1", () => socket.close());
+     * ```
+     */
+    sendto(msg: string | ArrayBufferView, offset: number, length: number, port: number, callback?: SendCallback): void;
+    /**
+     * Legacy alias of the slice-form `send`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.sendto("ping", 0, 4, 41234, "127.0.0.1", () => socket.close());
+     * ```
+     */
+    sendto(msg: string | ArrayBufferView, offset: number, length: number, port: number, address?: string, callback?: SendCallback): void;
+    /**
      * Associates a UDP peer without a handshake. Subsequent sends omit the destination.
      * @example
      * ```ts
@@ -132,6 +189,19 @@ declare module "node:dgram" {
      */
     connect(port: number, callback?: (error?: SocketError) => void): void;
     connect(port: number, address?: string, callback?: (error?: SocketError) => void): void;
+    /**
+     * Synchronous connect. Only numeric addresses are supported; emits
+     * `"connect"` on the next tick like `connect`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.connectSync(41234, "127.0.0.1");
+     * console.log(socket.remoteAddress());
+     * socket.close();
+     * ```
+     */
+    connectSync(port: number, address?: string): void;
     /**
      * Clears the peer while retaining the local bind.
      * @example
@@ -225,6 +295,7 @@ declare module "node:dgram" {
      */
     setMulticastTTL(ttl: number): number;
     /**
+     * Sets multicast loopback; returns the raw `flag` argument, matching Node.
      * @example
      * ```ts
      * import { createSocket } from "node:dgram";
@@ -232,7 +303,41 @@ declare module "node:dgram" {
      * socket.bind(() => { socket.setMulticastLoopback(false); socket.close(); });
      * ```
      */
-    setMulticastLoopback(flag: boolean): boolean;
+    setMulticastLoopback<T>(flag: T): T;
+    /**
+     * Sets the outgoing multicast interface: an IPv4 address string for
+     * `udp4`, or an interface index (number, numeric string, or scoped
+     * address) for `udp6`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.bind(() => { socket.setMulticastInterface("127.0.0.1"); socket.close(); });
+     * ```
+     */
+    setMulticastInterface(multiCastInterface: string | number): void;
+    /**
+     * Returns queued send payload bytes in the JS facade.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * console.log(socket.getSendQueueSize());
+     * socket.close();
+     * ```
+     */
+    getSendQueueSize(): number;
+    /**
+     * Returns queued send count in the JS facade.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * console.log(socket.getSendQueueCount());
+     * socket.close();
+     * ```
+     */
+    getSendQueueCount(): number;
     /**
      * Joins a group on the default interface, an IPv4 interface address, or an IPv6 interface index.
      * An unbound socket is bound to an ephemeral port first.
@@ -261,6 +366,34 @@ declare module "node:dgram" {
      * ```
      */
     dropMembership(multicastAddress: string, multicastInterface?: string): void;
+    /**
+     * Joins a source-specific multicast group. Requires a bound socket
+     * (`EINVAL` before bind); IPv6 source-specific membership is
+     * reported as `ENOTSUP` by the native layer.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.bind(() => {
+     *   try { socket.addSourceSpecificMembership("232.1.2.3", "127.0.0.1", "127.0.0.1"); }
+     *   finally { socket.close(); }
+     * });
+     * ```
+     */
+    addSourceSpecificMembership(multicastAddress: string, multiCastInterface: string, sourceAddress: string): void;
+    /**
+     * Leaves a source-specific multicast group. See `addSourceSpecificMembership`.
+     * @example
+     * ```ts
+     * import { createSocket } from "node:dgram";
+     * const socket = createSocket("udp4");
+     * socket.bind(() => {
+     *   try { socket.dropSourceSpecificMembership("232.1.2.3", "127.0.0.1", "127.0.0.1"); }
+     *   finally { socket.close(); }
+     * });
+     * ```
+     */
+    dropSourceSpecificMembership(multicastAddress: string, multiCastInterface: string, sourceAddress: string): void;
     /**
      * Returns the OS receive buffer size in bytes.
      * @example

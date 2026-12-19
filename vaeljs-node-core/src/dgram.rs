@@ -21,14 +21,25 @@ pub fn socket_ref<T: std::os::windows::io::AsSocket>(socket: &T) -> SockRef<'_> 
 }
 
 /// Maximum logical handles in one runtime, including unbound sockets.
-pub const MAX_OPEN_DGRAM_SOCKETS: usize = 64;
-/// Maximum accepted payload in bytes on either IP family.
+/// Sized far above the old hard 64 ceiling (Node has no logical limit
+/// beyond `RLIMIT_NOFILE`) while still bounding FD use per runtime;
+/// exceeding it reports `ERR_SOCKET_DGRAM_LIMIT`, distinct from real
+/// OS `EMFILE` pressure so callers do not retry pointlessly.
+pub const MAX_OPEN_DGRAM_SOCKETS: usize = 512;
+/// Maximum accepted IPv4 payload in bytes (65 535 − 20 − 8).
 pub const MAX_DGRAM_PAYLOAD: usize = 65_507;
+/// Maximum accepted IPv6 payload in bytes (65 535 − 8, no IP header
+/// allowance deducted from the UDP length field).
+pub const MAX_DGRAM_PAYLOAD_V6: usize = 65_527;
 /// Large enough to detect oversized IPv6 packets without truncating them.
 pub const RECV_CAPACITY: usize = 65_536;
 
+/// Per-runtime pending hostname-lookup quota.
 const MAX_PENDING_DGRAM_LOOKUPS: usize = 64;
-static LOOKUPS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
+/// Process-wide backstop so many runtimes cannot pin the OS resolver
+/// pool unboundedly (far above the per-runtime quota).
+const MAX_PROCESS_DGRAM_LOOKUPS: usize = 512;
+static PROCESS_LOOKUPS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
 
 /// Keeps a native admission slot occupied until the work completes or is discarded.
 pub struct Permit(Arc<AtomicUsize>);
@@ -57,22 +68,45 @@ impl Drop for Permit {
 /// Admitted, socket-scoped lookup. The blocking job owns this through resolver exit.
 pub struct Lookup {
     closed: Arc<AtomicBool>,
-    _permit: Permit,
+    permits: Vec<Permit>,
 }
 
 impl Lookup {
     /// Skips the OS resolver if the handle was already closed or reset.
     pub fn resolve(self, host: &str, ipv6: bool) -> Result<String, DgramError> {
-        self.run(|| {
-            (host, 0)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv6() == ipv6))
-                .map(host_name)
-                .ok_or_else(DgramError::lookup)
-        })
+        let (closed, _permits) = self.split_permit();
+        Self::resolve_closed(&closed, host, ipv6)
     }
 
+    /// Splits the admission permits from the closed flag so a caller can
+    /// release resolver quota at its deadline while an abandoned blocking
+    /// resolver keeps running against the (now permit-less) closed flag.
+    pub fn split_permit(self) -> (Arc<AtomicBool>, Vec<Permit>) {
+        (self.closed.clone(), self.permits)
+    }
+
+    /// Runs the blocking OS resolver unless `closed` is (or becomes) set.
+    pub fn resolve_closed(
+        closed: &AtomicBool,
+        host: &str,
+        ipv6: bool,
+    ) -> Result<String, DgramError> {
+        if closed.load(Ordering::Acquire) {
+            return Err(DgramError::closed());
+        }
+        let result = (host, 0)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv6() == ipv6))
+            .map(host_name)
+            .ok_or_else(DgramError::lookup);
+        if closed.load(Ordering::Acquire) {
+            return Err(DgramError::closed());
+        }
+        result
+    }
+
+    #[cfg(test)]
     fn run(
         &self,
         resolve: impl FnOnce() -> Result<String, DgramError>,
@@ -192,10 +226,24 @@ pub fn bind(
     ipv6_only: bool,
     recv_buffer_size: u32,
     send_buffer_size: u32,
+    reuse_port: bool,
 ) -> Result<(UdpSocket, SocketAddr), DgramError> {
+    // Windows has no SO_REUSEPORT: fail explicitly with ENOTSUP like
+    // Node instead of silently ignoring `reusePort`.
+    #[cfg(not(unix))]
+    if reuse_port {
+        return Err(DgramError::new(
+            "ENOTSUP",
+            "reusePort is not supported on this platform",
+        ));
+    }
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if reuse_addr {
         socket.set_reuse_address(true)?;
+    }
+    #[cfg(unix)]
+    if reuse_port {
+        socket.set_reuse_port(true)?;
     }
     if addr.is_ipv6() {
         socket.set_only_v6(ipv6_only)?;
@@ -248,12 +296,15 @@ pub fn disconnect(socket: &SockRef<'_>, local: SocketAddr) -> Result<(), DgramEr
 }
 
 /// Rejects oversized datagrams rather than silently truncating them.
-pub fn check_payload(size: usize) -> Result<(), DgramError> {
-    if size > MAX_DGRAM_PAYLOAD {
-        return Err(DgramError::new(
-            "EMSGSIZE",
-            "UDP datagram exceeds 65507 bytes",
-        ));
+/// The cap is family-aware: IPv4 allows 65 507 bytes, IPv6 65 527.
+pub fn check_payload(size: usize, ipv6: bool) -> Result<(), DgramError> {
+    let (limit, message) = if ipv6 {
+        (MAX_DGRAM_PAYLOAD_V6, "UDP datagram exceeds 65527 bytes")
+    } else {
+        (MAX_DGRAM_PAYLOAD, "UDP datagram exceeds 65507 bytes")
+    };
+    if size > limit {
+        return Err(DgramError::new("EMSGSIZE", message));
     }
     Ok(())
 }
@@ -273,6 +324,8 @@ pub fn socket_option(
         ("multicastTTL", true) => socket.set_multicast_hops_v6(value)?,
         ("multicastLoopback", false) => socket.set_multicast_loop_v4(value != 0)?,
         ("multicastLoopback", true) => socket.set_multicast_loop_v6(value != 0)?,
+        ("multicastInterface", false) => socket.set_multicast_if_v4(&Ipv4Addr::from(value))?,
+        ("multicastInterface", true) => socket.set_multicast_if_v6(value)?,
         ("setRecvBufferSize", _) => socket.set_recv_buffer_size(value as usize)?,
         ("setSendBufferSize", _) => socket.set_send_buffer_size(value as usize)?,
         ("getRecvBufferSize", _) => return Ok(socket.recv_buffer_size()? as u32),
@@ -332,6 +385,65 @@ pub fn membership(
     Ok(())
 }
 
+fn multicast_interface_v6(interface: &str, group_scope: u32) -> Result<u32, DgramError> {
+    if interface.is_empty() {
+        return Ok(group_scope);
+    }
+    interface
+        .parse::<u32>()
+        .ok()
+        .or_else(|| match numeric_address(interface, 0) {
+            Some(SocketAddr::V6(addr)) => Some(addr.scope_id()),
+            _ => None,
+        })
+        .ok_or_else(DgramError::invalid_address)
+}
+
+/// Joins or leaves a source-specific multicast group. Group and source
+/// must both be numeric addresses of the socket's family; the group must
+/// be multicast.
+pub fn source_specific_membership(
+    socket: &SockRef<'_>,
+    ipv6: bool,
+    group: &str,
+    interface: &str,
+    source: &str,
+    join: bool,
+) -> Result<(), DgramError> {
+    let group = address(group, 0, ipv6)?;
+    if !group.ip().is_multicast() {
+        return Err(DgramError::invalid_address());
+    }
+    let source = address(source, 0, ipv6)?;
+    match (group, source) {
+        (SocketAddr::V4(group), SocketAddr::V4(source)) => {
+            let interface = if interface.is_empty() {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                interface
+                    .parse()
+                    .map_err(|_| DgramError::invalid_address())?
+            };
+            if join {
+                socket.join_ssm_v4(source.ip(), group.ip(), &interface)?;
+            } else {
+                socket.leave_ssm_v4(source.ip(), group.ip(), &interface)?;
+            }
+        }
+        (SocketAddr::V6(group), SocketAddr::V6(_source)) => {
+            // socket2 exposes SSM only for IPv4; report ENOTSUP for IPv6
+            // instead of silently joining the plain group.
+            let _ = multicast_interface_v6(interface, group.scope_id())?;
+            return Err(DgramError::new(
+                "ENOTSUP",
+                "Source-specific multicast is not supported for IPv6",
+            ));
+        }
+        _ => return Err(DgramError::invalid_address()),
+    }
+    Ok(())
+}
+
 /// Engine transport and its original bound address.
 pub struct Bound<T> {
     /// Nonblocking engine transport.
@@ -349,6 +461,8 @@ pub struct Entry<T> {
     closed: Arc<AtomicBool>,
     recv: Arc<AtomicUsize>,
     send: Arc<AtomicUsize>,
+    /// Per-runtime lookup counter shared with sibling entries.
+    lookups: Arc<AtomicUsize>,
 }
 
 impl<T> Entry<T> {
@@ -359,15 +473,22 @@ impl<T> Entry<T> {
         })
     }
 
-    /// Reserves resolver capacity across runtimes, including sockets closed while resolving.
+    /// Reserves resolver capacity for this runtime (plus the process-wide
+    /// backstop), including sockets closed while resolving.
     pub fn admit_lookup(&self) -> Result<Lookup, DgramError> {
+        let mut permits = vec![Permit::acquire(
+            &self.lookups,
+            MAX_PENDING_DGRAM_LOOKUPS,
+            DgramError::new("EAGAIN", "UDP resolver queue is full"),
+        )?];
+        permits.push(Permit::acquire(
+            &PROCESS_LOOKUPS,
+            MAX_PROCESS_DGRAM_LOOKUPS,
+            DgramError::new("EAGAIN", "UDP resolver queue is full"),
+        )?);
         Ok(Lookup {
             closed: self.closed.clone(),
-            _permit: Permit::acquire(
-                &LOOKUPS,
-                MAX_PENDING_DGRAM_LOOKUPS,
-                DgramError::new("EAGAIN", "UDP resolver queue is full"),
-            )?,
+            permits,
         })
     }
 
@@ -400,6 +521,9 @@ impl<T> Drop for Entry<T> {
 pub struct SocketTable<T> {
     entries: HashMap<u32, Entry<T>>,
     next_id: u32,
+    /// Per-runtime pending-lookup quota, shared by this table's entries
+    /// (including entries whose handle was already removed).
+    lookups: Arc<AtomicUsize>,
 }
 
 impl<T> Default for SocketTable<T> {
@@ -407,23 +531,24 @@ impl<T> Default for SocketTable<T> {
         Self {
             entries: HashMap::new(),
             next_id: 0,
+            lookups: Arc::default(),
         }
     }
 }
 
 impl<T> SocketTable<T> {
-    /// Reserves an unbound handle, failing with `EMFILE` at capacity.
+    /// Reserves an unbound handle, failing with `ERR_SOCKET_DGRAM_LIMIT`
+    /// at capacity.
     pub fn create(&mut self, ipv6: bool) -> Result<u32, DgramError> {
         if self.entries.len() >= MAX_OPEN_DGRAM_SOCKETS {
             return Err(DgramError::new(
-                "EMFILE",
-                "Maximum of 64 UDP sockets reached",
+                "ERR_SOCKET_DGRAM_LIMIT",
+                "Maximum of 512 UDP sockets reached",
             ));
         }
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| DgramError::new("EMFILE", "UDP socket handles exhausted"))?;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            DgramError::new("ERR_SOCKET_DGRAM_LIMIT", "UDP socket handles exhausted")
+        })?;
         self.entries.insert(
             self.next_id,
             Entry {
@@ -432,6 +557,7 @@ impl<T> SocketTable<T> {
                 closed: Arc::default(),
                 recv: Arc::default(),
                 send: Arc::default(),
+                lookups: self.lookups.clone(),
             },
         );
         Ok(self.next_id)
@@ -489,6 +615,21 @@ mod tests {
             reset.run(|| panic!("reset lookup ran")).unwrap_err().code,
             "EBADF"
         );
+    }
+
+    #[test]
+    fn reuse_port_is_explicitly_unsupported_off_unix() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let result = bind(addr, false, false, 0, 0, true);
+        #[cfg(not(unix))]
+        {
+            assert_eq!(result.unwrap_err().code, "ENOTSUP");
+        }
+        #[cfg(unix)]
+        {
+            let (socket, _local) = result.unwrap();
+            assert!(socket.local_addr().is_ok());
+        }
     }
 
     #[test]

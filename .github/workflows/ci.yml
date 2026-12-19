@@ -2709,6 +2709,15 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
         run: cargo test --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' -p vaeljs-lite --test napi_cli
 
+      # NDGRAM-14: Lite UDP (polling driver, disconnect rebind,
+      # WSAECONNRESET handling) must be exercised on Windows explicitly,
+      # not only via the full-suite run above.
+      - name: Test Lite node:dgram on Windows (NDGRAM-14)
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ steps.rust-lld.outputs.path }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker-flavor=lld-link"
+        run: cargo nextest run --locked --config 'profile.dev.package.vaeljs-quickjs-sys.opt-level=2' --config 'profile.dev.package.curve25519-dalek.opt-level=2' --retries 1 -p vaeljs-lite-core --test node_suite -E 'test(/dgram/)'
+
   test-win-lite-cli:
     name: Windows Lite Tests (CLI + JS/WPT)
     runs-on: windows-latest

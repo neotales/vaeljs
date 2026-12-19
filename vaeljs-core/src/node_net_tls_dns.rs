@@ -30,16 +30,16 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 pub(crate) use vaeljs_node_core::net::ServerAddressInfo;
 use vaeljs_node_core::net::{
-    DnsLookupEntry, DnsRecordType, DnsServiceEntry, SocketAddressInfo, build_dns_query,
-    dns_data_to_json, dns_lookup_rows, dns_service, extract_peer_cert_metadata, ip_in_range,
-    ip_in_subnet, is_ip, parse_dns_response_checked,
+    DnsLookupEntry, DnsRecordType, DnsResponse, DnsServiceEntry, SocketAddressInfo,
+    build_dns_query, dns_answers_to_json, dns_lookup_rows_hints, dns_service,
+    extract_peer_cert_metadata, ip_in_range, ip_in_subnet, is_ip, parse_dns_response_checked,
 };
 use vaeljs_node_core::tty::isatty;
 use zeroize::Zeroize as _;
@@ -63,9 +63,9 @@ const MAX_DNS_PACKET_BYTES: usize = 4096;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
+/// Maximum concurrent DNS wire queries per isolate (matches Lite).
+const MAX_DNS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(not(windows))]
-const MAX_RESOLV_CONF_BYTES: usize = 16 * 1024;
 const MAX_PEM_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_PEM_CERTS: usize = 128;
 
@@ -306,6 +306,11 @@ struct NetInner {
     dial_cancels: StdMutex<HashMap<u32, watch::Sender<bool>>>,
     cancelled_dials: StdMutex<HashSet<u32>>,
     dns_lookups: Arc<Semaphore>,
+    /// NDNS-01: bounds concurrent `dnsUdpQuery` operations (sockets,
+    /// tasks, response buffers) per isolate, mirroring Lite's MAX_DNS.
+    dns_queries: Arc<Semaphore>,
+    /// NDNS-04: in-flight wire queries by JS-supplied cancel token.
+    dns_cancels: StdMutex<HashMap<u32, watch::Sender<bool>>>,
     tls_client_configs: TlsClientConfigCache,
     tls_session_stores: TlsSessionStores,
 }
@@ -322,6 +327,8 @@ impl Default for NetInner {
             dial_cancels: StdMutex::new(HashMap::new()),
             cancelled_dials: StdMutex::new(HashSet::new()),
             dns_lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+            dns_queries: Arc::new(Semaphore::new(MAX_DNS)),
+            dns_cancels: StdMutex::new(HashMap::new()),
             tls_client_configs: Arc::new(StdMutex::new(TlsClientConfigCacheInner {
                 map: HashMap::new(),
                 order: std::collections::VecDeque::new(),
@@ -4157,18 +4164,24 @@ pub(crate) fn op_node_tls_root_certificates() -> Vec<String> {
 pub(crate) struct DnsLookupOpts {
     #[serde(default)]
     family: Option<u8>,
+    /// NDNS-12: `getaddrinfo` hint flags forwarded from JS
+    /// (`ADDRCONFIG`/`V4MAPPED`/`ALL`); only the observable
+    /// `V4MAPPED` synthesis is applied (see `dns_lookup_rows_hints`).
+    #[serde(default)]
+    hints: Option<u32>,
 }
 
 #[op2]
-#[serde]
 pub(crate) async fn op_node_dns_lookup(
     #[string] hostname: String,
     #[serde] opts: Option<DnsLookupOpts>,
-) -> Result<Vec<DnsLookupEntry>, NetOpError> {
+) -> Result<DnsLookupRows, NetOpError> {
     if hostname.is_empty() || hostname.len() > 253 || hostname.as_bytes().contains(&0) {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
-    let family = opts.and_then(|o| o.family).unwrap_or(0);
+    let (family, hints) = opts
+        .map(|o| (o.family.unwrap_or(0), o.hints.unwrap_or(0)))
+        .unwrap_or((0, 0));
     let addrs = tokio::time::timeout(
         DNS_LOOKUP_TIMEOUT,
         tokio::net::lookup_host((hostname.as_str(), 0)),
@@ -4177,67 +4190,28 @@ pub(crate) async fn op_node_dns_lookup(
     .map_err(|_| node_err("ETIMEDOUT", "DNS lookup timed out"))?
     .map_err(|_| node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"))?;
 
-    let seen = dns_lookup_rows(addrs, family);
+    let seen = dns_lookup_rows_hints(addrs, family, hints);
     if seen.is_empty() {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
-    Ok(seen)
+    Ok(DnsLookupRows(seen))
 }
 
 #[op2]
-#[serde]
 pub(crate) async fn op_node_dns_lookup_service(
     #[string] address: String,
     port: u16,
-) -> Result<DnsServiceEntry, NetOpError> {
+) -> Result<DnsServiceResult, NetOpError> {
     let ip: IpAddr = address
         .parse()
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid IP address"))?;
-    Ok(dns_service(ip, port))
+    Ok(DnsServiceResult(dns_service(ip, port)))
 }
 
-#[cfg(windows)]
+/// NDNS-21: system servers come from the shared mtime-cached reader in
+/// node-core (empty on Windows, where `/etc/resolv.conf` does not apply).
 fn read_resolv_conf_servers() -> Vec<String> {
-    // Windows does not use `/etc/resolv.conf`; returning an empty list prevents
-    // `op_node_dns_udp_query` from dialing `127.0.0.1:53` and stalling for the
-    // full 5s DNS timeout when no local DNS resolver is running.
-    Vec::new()
-}
-
-#[cfg(not(windows))]
-fn read_resolv_conf_servers() -> Vec<String> {
-    use std::io::Read as _;
-    let Ok(file) = std::fs::File::open("/etc/resolv.conf") else {
-        return vec!["127.0.0.1".to_owned()];
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_RESOLV_CONF_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return vec!["127.0.0.1".to_owned()];
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return vec!["127.0.0.1".to_owned()];
-    };
-    let mut servers = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = trimmed.strip_prefix("nameserver") {
-            let ip_str = rest.trim();
-            if ip_str.parse::<IpAddr>().is_ok() {
-                servers.push(ip_str.to_owned());
-                if servers.len() >= 16 {
-                    break;
-                }
-            }
-        }
-    }
-    if servers.is_empty() {
-        servers.push("127.0.0.1".to_owned());
-    }
-    servers
+    vaeljs_node_core::net::system_dns_servers_cached()
 }
 
 #[op2]
@@ -4268,6 +4242,8 @@ fn dns_rrtype_from_str(s: &str) -> Result<DnsRecordType, NetOpError> {
         "SOA" => Ok(DnsRecordType::Soa),
         "SRV" => Ok(DnsRecordType::Srv),
         "NAPTR" => Ok(DnsRecordType::Naptr),
+        "CAA" => Ok(DnsRecordType::Caa),
+        "TLSA" => Ok(DnsRecordType::Tlsa),
         "ANY" => Ok(DnsRecordType::Any),
         _ => Err(node_err("ERR_INVALID_ARG_VALUE", "Unsupported DNS rrtype")),
     }
@@ -4282,14 +4258,215 @@ pub(crate) struct DnsLocalAddrs {
     local_ipv6: Option<String>,
 }
 
+/// NDNS-05: `Resolver({timeout, tries, maxTimeout})` budget, normalized
+/// by the JS facade (milliseconds / rounds).
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DnsQueryOpts {
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    tries: Option<u32>,
+    #[serde(default)]
+    max_timeout_ms: Option<u64>,
+    /// NDNS-04: cancel token from the JS Resolver (see `dnsCancels`).
+    #[serde(default)]
+    token: Option<u32>,
+}
+
+/// Removes a DNS cancel registration when the query future ends.
+struct DnsCancelGuard {
+    inner: Arc<NetInner>,
+    token: Option<u32>,
+}
+
+impl Drop for DnsCancelGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token
+            && let Ok(mut map) = self.inner.dns_cancels.lock()
+        {
+            map.remove(&token);
+        }
+    }
+}
+
+/// Null-prototype `{ rows }` envelope for a wire-query result: the host
+/// promise must never resolve to a bare `v8::Array`, whose inherited
+/// `Object.prototype.then` a guest could pollute to hijack assimilation
+/// (mirrors `Packet` in `node_dgram.rs`).
+struct DnsRows(Vec<serde_json::Value>);
+
+impl<'s> ToV8<'s> for DnsRows {
+    type Error = NetOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure = || node_err("EIO", "Failed to materialize DNS response");
+        let rows = deno_core::serde_v8::to_v8(scope, &self.0).map_err(|_| failure())?;
+        let key = v8::String::new(scope, "rows").ok_or_else(failure)?;
+        let null = v8::null(scope);
+        Ok(
+            v8::Object::with_prototype_and_properties(scope, null.into(), &[key.into()], &[rows])
+                .into(),
+        )
+    }
+}
+
+/// Null-prototype `{ rows }` envelope for a system lookup result: the
+/// host promise must never resolve to a bare `v8::Array`, whose
+/// inherited `Object.prototype.then` a guest could pollute (mirrors
+/// [`DnsRows`]; `dns.js` unwraps `{ rows }`).
+struct DnsLookupRows(Vec<DnsLookupEntry>);
+
+impl<'s> ToV8<'s> for DnsLookupRows {
+    type Error = NetOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure = || node_err("EIO", "Failed to materialize DNS response");
+        let rows = deno_core::serde_v8::to_v8(scope, &self.0).map_err(|_| failure())?;
+        let key = v8::String::new(scope, "rows").ok_or_else(failure)?;
+        let null = v8::null(scope);
+        Ok(
+            v8::Object::with_prototype_and_properties(scope, null.into(), &[key.into()], &[rows])
+                .into(),
+        )
+    }
+}
+
+/// Null-prototype `{ hostname, service }` result for a service lookup:
+/// the host promise must never resolve to a plain object whose
+/// inherited `Object.prototype.then` a guest could pollute. `dns.js`
+/// copies the fields into a shielded plain object for the caller.
+struct DnsServiceResult(DnsServiceEntry);
+
+impl<'s> ToV8<'s> for DnsServiceResult {
+    type Error = NetOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure = || node_err("EIO", "Failed to materialize DNS response");
+        let value = serde_json::to_value(&self.0).map_err(|_| failure())?;
+        let object = value.as_object().ok_or_else(failure)?;
+        let hostname = object.get("hostname").ok_or_else(failure)?;
+        let service = object.get("service").ok_or_else(failure)?;
+        let hostname_key = v8::String::new(scope, "hostname").ok_or_else(failure)?;
+        let service_key = v8::String::new(scope, "service").ok_or_else(failure)?;
+        let hostname_value = deno_core::serde_v8::to_v8(scope, hostname).map_err(|_| failure())?;
+        let service_value = deno_core::serde_v8::to_v8(scope, service).map_err(|_| failure())?;
+        let null = v8::null(scope);
+        Ok(v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[hostname_key.into(), service_key.into()],
+            &[hostname_value, service_value],
+        )
+        .into())
+    }
+}
+
+/// NDNS-04: cancels the in-flight wire query registered under `token`.
+#[op2(fast)]
+pub(crate) fn op_node_dns_cancel_query(state: &mut OpState, token: u32) {
+    let inner = state.borrow::<NodeNetState>().inner.clone();
+    if let Ok(map) = inner.dns_cancels.lock()
+        && let Some(sender) = map.get(&token)
+    {
+        let _ = sender.send(true);
+    }
+}
+
+/// NDNS-07: retries a truncated (TC=1) query over TCP to the same
+/// server (RFC 1035 section 4.2.2), bounded by the attempt deadline.
+async fn dns_tcp_query(
+    addr: SocketAddr,
+    bind_addr: SocketAddr,
+    packet: &[u8],
+    txid: u16,
+    hostname: &str,
+    qtype: u16,
+    deadline: tokio::time::Instant,
+) -> Result<DnsResponse, NetOpError> {
+    let timeout = || node_err("ETIMEOUT", "DNS query timed out");
+    // Honor setLocalAddress binds when one was configured; the default
+    // unspecified bind needs no bound connect.
+    let bound = !(bind_addr.ip().is_unspecified() && bind_addr.port() == 0);
+    let stream = if bound {
+        // Async bound connect: cancelling drops this future immediately
+        // instead of parking a blocking thread until its connect ends.
+        let socket = if addr.is_ipv6() {
+            TcpSocket::new_v6()
+        } else {
+            TcpSocket::new_v4()
+        }
+        .map_err(|e| io_err("DNS TCP connect failed", &e))?;
+        socket
+            .bind(bind_addr)
+            .map_err(|e| io_err("DNS TCP connect failed", &e))?;
+        tokio::time::timeout_at(deadline, socket.connect(addr))
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|e| io_err("DNS TCP connect failed", &e))?
+    } else {
+        tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+            .await
+            .map_err(|_| timeout())?
+            .map_err(|e| io_err("DNS TCP connect failed", &e))?
+    };
+    let (mut reader, mut writer) = stream.into_split();
+    let mut framed = Vec::with_capacity(packet.len() + 2);
+    framed.extend_from_slice(
+        &u16::try_from(packet.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    framed.extend_from_slice(packet);
+    tokio::time::timeout_at(deadline, writer.write_all(&framed))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| io_err("DNS TCP send failed", &e))?;
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout_at(deadline, reader.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| io_err("DNS TCP recv failed", &e))?;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    if len < 12 {
+        return Err(node_err("EBADRESP", "Invalid DNS TCP response length"));
+    }
+    let mut buf = vec![0u8; len];
+    tokio::time::timeout_at(deadline, reader.read_exact(&mut buf))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|e| io_err("DNS TCP recv failed", &e))?;
+    parse_dns_response_checked(&buf, txid, hostname, qtype)
+        .map_err(|_| node_err("EBADRESP", "Invalid DNS TCP response"))
+}
+
 #[op2]
-#[serde]
 pub(crate) async fn op_node_dns_udp_query(
+    state: Rc<RefCell<OpState>>,
     #[string] hostname: String,
     #[string] rrtype: String,
     #[serde] servers: Option<Vec<String>>,
     #[serde] local_addrs: Option<DnsLocalAddrs>,
-) -> Result<Vec<serde_json::Value>, NetOpError> {
+    #[serde] query_opts: Option<DnsQueryOpts>,
+) -> Result<DnsRows, NetOpError> {
+    // NDNS-01: bound concurrent wire queries per isolate so a script
+    // cannot exhaust process-wide file descriptors with pending DNS.
+    let inner = net_state(&state);
+    drop(state);
+    let _dns_permit = inner
+        .dns_queries
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| node_err("EBUSY", "Too many concurrent DNS queries"))?;
     let rtype = dns_rrtype_from_str(&rrtype)?;
     let qtype = rtype.as_u16();
     let mut id_bytes = [0u8; 2];
@@ -4319,80 +4496,199 @@ pub(crate) async fn op_node_dns_udp_query(
         None => SocketAddr::from(([0u16; 8], 0)),
     };
 
+    // NDNS-14: an explicitly empty server list means "no resolvers"
+    // (error, never a silent fall back to the system resolver), and the
+    // same 16-server cap as Lite applies (NDNS-09).
     let server_list = match servers {
-        Some(list) if !list.is_empty() => list,
-        _ => read_resolv_conf_servers(),
+        Some(list) => {
+            if list.is_empty() {
+                return Err(node_err("UNKNOWN_ARES_ERROR", "No DNS servers configured"));
+            }
+            if list.len() > vaeljs_node_core::net::MAX_DNS_SERVERS {
+                return Err(node_err(
+                    "ERR_INVALID_ARG_VALUE",
+                    "Too many DNS servers configured",
+                ));
+            }
+            list
+        }
+        None => read_resolv_conf_servers(),
     };
 
-    let mut last_err = None;
-    for srv in server_list {
-        let Some(addr) = parse_dns_server_addr(&srv) else {
-            continue;
-        };
-        let bind_addr = if addr.is_ipv4() { bind_v4 } else { bind_v6 };
-        let sock = match UdpSocket::bind(bind_addr).await {
-            Ok(s) => s,
-            Err(e) => {
-                last_err = Some(io_err("UDP bind failed", &e));
+    // NDNS-05/NDNS-09: one overall deadline per query (timeout x tries,
+    // optionally capped by maxTimeout), shared across servers and rounds.
+    let opts = query_opts.unwrap_or_default();
+    // NDNS-04: register for `Resolver.cancel()` while this query runs.
+    let mut cancel_rx: Option<watch::Receiver<bool>> = None;
+    let _cancel_guard = match opts.token.filter(|token| *token != 0) {
+        Some(token) => {
+            let (sender, receiver) = watch::channel(false);
+            if let Ok(mut map) = inner.dns_cancels.lock() {
+                map.insert(token, sender);
+                cancel_rx = Some(receiver);
+            }
+            DnsCancelGuard {
+                inner: inner.clone(),
+                token: Some(token),
+            }
+        }
+        None => DnsCancelGuard {
+            inner: inner.clone(),
+            token: None,
+        },
+    };
+    const MAX_DNS_BUDGET_MS: u64 = 2_147_483_647;
+    let per_attempt_ms = match opts.timeout_ms {
+        Some(0) | None => u64::try_from(DNS_TIMEOUT.as_millis()).unwrap_or(5000),
+        Some(ms) => ms.min(MAX_DNS_BUDGET_MS),
+    };
+    let tries = opts.tries.unwrap_or(1).clamp(1, 32);
+    let mut budget_ms = per_attempt_ms.saturating_mul(u64::from(tries));
+    if let Some(max_ms) = opts.max_timeout_ms.filter(|ms| *ms > 0) {
+        budget_ms = budget_ms.min(max_ms.min(MAX_DNS_BUDGET_MS));
+    }
+    budget_ms = budget_ms.min(MAX_DNS_BUDGET_MS);
+    let overall_deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(budget_ms))
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(MAX_DNS_BUDGET_MS));
+
+    let mut last_err: Option<NetOpError> = None;
+    let mut cancelled_query = false;
+    for _round in 0..tries {
+        for (index, srv) in server_list.iter().enumerate() {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(node_err("ECANCELLED", "DNS query cancelled"));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= overall_deadline {
+                return Err(node_err("ETIMEOUT", "DNS query timed out"));
+            }
+            let Some(addr) = parse_dns_server_addr(srv) else {
+                continue;
+            };
+            // Bound EVERY attempt by the per-attempt timeout (never the
+            // whole timeout*tries budget), share the remaining budget
+            // across servers left in this round, and keep the overall
+            // deadline as the outer cap (NDNS-05/NDNS-09).
+            let remaining_servers = u32::try_from(server_list.len() - index).unwrap_or(1);
+            let per_attempt_deadline = now
+                .checked_add(Duration::from_millis(per_attempt_ms))
+                .unwrap_or(overall_deadline)
+                .min(overall_deadline);
+            let share_deadline = now
+                .checked_add((overall_deadline - now) / remaining_servers)
+                .unwrap_or(overall_deadline);
+            let attempt_deadline = per_attempt_deadline
+                .min(share_deadline)
+                .min(overall_deadline);
+            let bind_addr = if addr.is_ipv4() { bind_v4 } else { bind_v6 };
+            let sock = match UdpSocket::bind(bind_addr).await {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(io_err("UDP bind failed", &e));
+                    continue;
+                }
+            };
+            if let Err(e) = sock.connect(addr).await {
+                last_err = Some(io_err("UDP connect failed", &e));
                 continue;
             }
-        };
-        if let Err(e) = sock.connect(addr).await {
-            last_err = Some(io_err("UDP connect failed", &e));
-            continue;
-        }
-        if let Err(e) = sock.send(&packet).await {
-            last_err = Some(io_err("DNS query send failed", &e));
-            continue;
-        }
+            if let Err(e) = sock.send(&packet).await {
+                last_err = Some(io_err("DNS query send failed", &e));
+                continue;
+            }
 
-        let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
-        let mut resp_buf = vec![0u8; MAX_DNS_PACKET_BYTES];
-        let parsed = loop {
-            match tokio::time::timeout_at(deadline, sock.recv(&mut resp_buf)).await {
-                Ok(Ok(n)) => {
-                    match parse_dns_response_checked(&resp_buf[..n], txid, &hostname, qtype) {
-                        Ok(resp) => break Some(resp),
-                        // Ignore stray/spoofed packets failing TXID/QR/question validation until deadline.
-                        Err(_) => continue,
+            let mut resp_buf = vec![0u8; MAX_DNS_PACKET_BYTES];
+            let parsed = loop {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = wait_for_dial_cancel(&mut cancel_rx) => {
+                        cancelled_query = true;
+                        None
+                    }
+                    res = tokio::time::timeout_at(attempt_deadline, sock.recv(&mut resp_buf)) => Some(res),
+                };
+                let Some(recv_outcome) = outcome else {
+                    break None;
+                };
+                match recv_outcome {
+                    Ok(Ok(n)) => {
+                        match parse_dns_response_checked(&resp_buf[..n], txid, &hostname, qtype) {
+                            Ok(resp) => break Some(resp),
+                            // Ignore stray/spoofed packets failing TXID/QR/question validation until deadline.
+                            Err(_) => continue,
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(io_err("DNS response recv failed", &e));
+                        break None;
+                    }
+                    Err(_) => {
+                        last_err = Some(node_err("ETIMEOUT", "DNS query timed out"));
+                        break None;
                     }
                 }
-                Ok(Err(e)) => {
-                    last_err = Some(io_err("DNS response recv failed", &e));
-                    break None;
-                }
-                Err(_) => {
-                    last_err = Some(node_err("ETIMEOUT", "DNS query timed out"));
-                    break None;
-                }
+            };
+            if cancelled_query {
+                return Err(node_err("ECANCELLED", "DNS query cancelled"));
             }
-        };
-        let Some(parsed) = parsed else {
-            continue;
-        };
-        match parsed.rcode {
-            0 => {}
-            1 => return Err(node_err("EFORMERR", "DNS query returned FORMERR")),
-            2 => return Err(node_err("ESERVFAIL", "DNS query returned SERVFAIL")),
-            3 => return Err(node_err("ENOTFOUND", "DNS query returned NXDOMAIN")),
-            4 => return Err(node_err("ENOTIMP", "DNS query returned NOTIMP")),
-            5 => return Err(node_err("EREFUSED", "DNS query returned REFUSED")),
-            _ => return Err(node_err("EBADRESP", "DNS query returned error rcode")),
-        }
+            let Some(parsed) = parsed else {
+                continue;
+            };
+            // NDNS-07: a truncated UDP answer is retried over TCP;
+            // partial UDP data is never returned to the caller.
+            let parsed = if parsed.truncated {
+                // Cancellation aborts the TCP fallback immediately,
+                // releasing the query permit and socket (NDNS-04/07).
+                let tcp_fut = dns_tcp_query(
+                    addr,
+                    bind_addr,
+                    &packet,
+                    txid,
+                    &hostname,
+                    qtype,
+                    attempt_deadline,
+                );
+                tokio::pin!(tcp_fut);
+                let tcp_result = tokio::select! {
+                    biased;
+                    _ = wait_for_dial_cancel(&mut cancel_rx) => {
+                        cancelled_query = true;
+                        Err(node_err("ECANCELLED", "DNS query cancelled"))
+                    }
+                    res = &mut tcp_fut => res,
+                };
+                if cancelled_query {
+                    return Err(node_err("ECANCELLED", "DNS query cancelled"));
+                }
+                match tcp_result {
+                    Ok(resp) => resp,
+                    Err(error) => {
+                        last_err = Some(error);
+                        continue;
+                    }
+                }
+            } else {
+                parsed
+            };
+            match parsed.rcode {
+                0 => {}
+                1 => return Err(node_err("EFORMERR", "DNS query returned FORMERR")),
+                2 => return Err(node_err("ESERVFAIL", "DNS query returned SERVFAIL")),
+                3 => return Err(node_err("ENOTFOUND", "DNS query returned NXDOMAIN")),
+                4 => return Err(node_err("ENOTIMP", "DNS query returned NOTIMP")),
+                5 => return Err(node_err("EREFUSED", "DNS query returned REFUSED")),
+                _ => return Err(node_err("EBADRESP", "DNS query returned error rcode")),
+            }
 
-        let is_any = rtype == DnsRecordType::Any;
-        let out: Vec<serde_json::Value> = parsed
-            .answers
-            .into_iter()
-            .filter_map(|rr| dns_data_to_json(rr.data, rr.ttl, is_any))
-            .collect();
-        if out.is_empty() {
-            return Err(node_err("ENODATA", "DNS query returned no records"));
+            // NDNS-02: filter by class and qtype (shared with Lite).
+            return dns_answers_to_json(parsed, rtype)
+                .map(DnsRows)
+                .map_err(|code| node_err(code, "DNS query returned no records"));
         }
-        return Ok(out);
     }
 
-    Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "no reachable DNS servers")))
+    Err(last_err.unwrap_or_else(|| node_err("ETIMEOUT", "DNS query timed out")))
 }
 
 #[cfg(test)]

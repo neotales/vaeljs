@@ -74,7 +74,7 @@ export async function loopback(type, loopback, family) {
     for (const bad of [0, -1, NaN, Infinity, 3.2, 65536]) {
       assert.throws(() => send.send("bad", bad), { code: "ERR_SOCKET_BAD_PORT" });
     }
-    assert.throws(() => send.send(new Uint8Array(65508), port), { code: "EMSGSIZE" });
+    assert.throws(() => send.send(new Uint8Array(type === "udp6" ? 65528 : 65508), port), { code: "EMSGSIZE" });
     assert.throws(() => send.send("tiny", 3, 2, port), { code: "ERR_BUFFER_OUT_OF_BOUNDS" });
     await assert.rejects(new Promise((resolve, reject) => {
       send.send("wrong family", port, type === "udp6" ? "127.0.0.1" : "::1",
@@ -139,8 +139,8 @@ export async function loopback(type, loopback, family) {
 export async function lifecycle() {
   const sockets = [];
   try {
-    for (let i = 0; i < 64; i++) sockets.push(createSocket("udp4"));
-    assert.throws(() => createSocket("udp4"), { code: "EMFILE" });
+    for (let i = 0; i < 512; i++) sockets.push(createSocket("udp4"));
+    assert.throws(() => createSocket("udp4"), { code: "ERR_SOCKET_DGRAM_LIMIT" });
     await sockets.pop()[Symbol.asyncDispose]();
     sockets.push(createSocket("udp4"));
     while (sockets.length) sockets.pop().close();

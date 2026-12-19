@@ -248,6 +248,60 @@ pub fn connect_tcp_bound(
     }
 }
 
+/// Starts a nonblocking TCP connect bound to `local` (Lite DNS TCP
+/// fallback state machine). An in-progress connect (WouldBlock /
+/// EINPROGRESS) is success: the caller polls `tcp_connect_error` and
+/// `peer_addr` until the attempt deadline. Immediate failures (bind,
+/// refused on loopback) return `Err`.
+pub fn connect_tcp_nonblocking(local: SocketAddr, remote: SocketAddr) -> io::Result<TcpStream> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = if remote.is_ipv6() {
+            Domain::IPV6
+        } else {
+            Domain::IPV4
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&socket2::SockAddr::from(local))?;
+        match socket.connect(&socket2::SockAddr::from(remote)) {
+            Ok(()) => Ok(TcpStream::from(socket)),
+            Err(error) => {
+                let in_progress = error.kind() == io::ErrorKind::WouldBlock
+                    || matches!(error.raw_os_error(), Some(36 | 115 | 10035 | 10036));
+                if in_progress {
+                    Ok(TcpStream::from(socket))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (local, remote);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "nonblocking TCP connect is unsupported on this target",
+        ))
+    }
+}
+
+/// Pending socket error for a nonblocking connect (`SO_ERROR`): `Ok(Some)`
+/// means the connect failed, `Ok(None)` means still in progress or done.
+pub fn tcp_connect_error(stream: &TcpStream) -> io::Result<Option<io::Error>> {
+    #[cfg(any(unix, windows))]
+    {
+        socket2::SockRef::from(stream).take_error()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stream;
+        Ok(None)
+    }
+}
+
 /// SHA-256 digest helper shared with the Lite TLS config-cache fingerprint
 /// (Lite has no direct `sha2` dependency; this crate does).
 pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
@@ -549,20 +603,120 @@ pub fn dns_lookup_rows(
     addrs: impl IntoIterator<Item = SocketAddr>,
     family: u8,
 ) -> Vec<DnsLookupEntry> {
+    dns_lookup_rows_hints(addrs, family, 0)
+}
+
+/// Like [`dns_lookup_rows`], honouring `getaddrinfo` hint flags.
+///
+/// `V4MAPPED` (8) synthesizes IPv4-mapped IPv6 entries (`::ffff:a.b.c.d`)
+/// for IPv4 results so a `family: 6, hints: V4MAPPED` lookup yields mapped
+/// addresses instead of nothing. `ADDRCONFIG` (32) and `ALL` (16) do not
+/// change filtering here: results already contain both families whenever
+/// the OS resolver returns them, and interface-configuration probing is
+/// left to the OS resolver that produced `addrs`.
+pub fn dns_lookup_rows_hints(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    family: u8,
+    hints: u32,
+) -> Vec<DnsLookupEntry> {
     let mut rows = Vec::<DnsLookupEntry>::new();
+    let push = |rows: &mut Vec<DnsLookupEntry>, address: String, fam: u8| {
+        if !rows.iter().any(|row| row.address == address) {
+            rows.push(DnsLookupEntry {
+                address,
+                family: fam,
+            });
+        }
+    };
+    let mut v4_addresses: Vec<String> = Vec::new();
     for addr in addrs {
         let fam = if addr.is_ipv4() { 4 } else { 6 };
-        if family == 0 || family == fam {
-            let address = addr.ip().to_string();
-            if !rows.iter().any(|row| row.address == address) {
-                rows.push(DnsLookupEntry {
-                    address,
-                    family: fam,
-                });
+        let address = addr.ip().to_string();
+        if fam == 4 {
+            v4_addresses.push(address.clone());
+        }
+        push(&mut rows, address, fam);
+    }
+    if hints & 8 != 0 {
+        for address in v4_addresses {
+            push(&mut rows, format!("::ffff:{address}"), 6);
+        }
+    }
+    if family != 0 {
+        rows.retain(|row| row.family == family);
+    }
+    rows
+}
+
+/// Maximum DNS servers honoured per resolver (both engines enforce the
+/// same cap so `setServers` behaves identically on V8 and Lite).
+pub const MAX_DNS_SERVERS: usize = 16;
+
+/// Cached `/etc/resolv.conf` server list, re-read only when the file's
+/// mtime or size changes. Calling this on the JS thread is then a stat
+/// plus a clone in the common case instead of a fresh file read.
+pub fn system_dns_servers_cached() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::Mutex as StdMutex;
+        use std::time::SystemTime;
+        type ResolvCache = StdMutex<Option<(Option<SystemTime>, u64, Vec<String>)>>;
+        static CACHE: OnceLock<ResolvCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| StdMutex::new(None));
+        let meta = std::fs::metadata("/etc/resolv.conf").ok();
+        let stamp = (
+            meta.as_ref().and_then(|m| m.modified().ok()),
+            meta.as_ref().map_or(0, |m| m.len()),
+        );
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_stamp, cached_len, servers)) = &*guard
+            && *cached_stamp == stamp.0
+            && *cached_len == stamp.1
+        {
+            return servers.clone();
+        }
+        let servers = read_resolv_conf_servers_uncached();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((stamp.0, stamp.1, servers.clone()));
+        }
+        servers
+    }
+}
+
+#[cfg(not(windows))]
+fn read_resolv_conf_servers_uncached() -> Vec<String> {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open("/etc/resolv.conf") else {
+        return vec!["127.0.0.1".to_owned()];
+    };
+    let mut bytes = Vec::new();
+    if file.take(16 * 1024).read_to_end(&mut bytes).is_err() {
+        return vec!["127.0.0.1".to_owned()];
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return vec!["127.0.0.1".to_owned()];
+    };
+    let mut servers = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("nameserver") {
+            let ip_str = rest.trim();
+            if ip_str.parse::<IpAddr>().is_ok() {
+                servers.push(ip_str.to_owned());
+                if servers.len() >= MAX_DNS_SERVERS {
+                    break;
+                }
             }
         }
     }
-    rows
+    if servers.is_empty() {
+        servers.push("127.0.0.1".to_owned());
+    }
+    servers
 }
 
 fn read_der_tlv(slice: &[u8]) -> Option<(u8, &[u8], &[u8])> {
@@ -1169,13 +1323,60 @@ pub fn dns_data_to_json(
             preference,
             exchange,
         } => {
-            if include_type {
-                Some(
-                    serde_json::json!({ "type": "MX", "priority": preference, "exchange": exchange }),
-                )
-            } else {
-                Some(serde_json::json!({ "priority": preference, "exchange": exchange }))
+            // Node v26 always carries `type: "MX"` on `resolveMx` results,
+            // not only on `resolveAny` results.
+            let _ = include_type;
+            Some(serde_json::json!({ "type": "MX", "priority": preference, "exchange": exchange }))
+        }
+        DnsRecordData::Caa {
+            critical,
+            tag,
+            value,
+        } => {
+            // Node shape: `{ critical: <flag byte>, type: "CAA", [tag]: value }`
+            // where the dynamic key is the CAA tag (`issue`, `issuewild`, ...).
+            // RFC 8659 §4.1.1: the tag is 1-15 ASCII alphanumerics. Tags
+            // equal to `critical` or `type` (case-insensitive) are refused
+            // as dynamic keys so an untrusted packet can never overwrite
+            // the fixed fields (defense in depth beside `parse_rdata`).
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "critical".to_owned(),
+                serde_json::Value::Number(critical.into()),
+            );
+            obj.insert("type".to_owned(), serde_json::json!("CAA"));
+            let tag_is_valid_content = !tag.is_empty()
+                && tag.len() <= 15
+                && tag.bytes().all(|b| b.is_ascii_alphanumeric());
+            if tag_is_valid_content
+                && !tag.eq_ignore_ascii_case("critical")
+                && !tag.eq_ignore_ascii_case("type")
+            {
+                obj.insert(tag, serde_json::Value::String(value));
             }
+            Some(serde_json::Value::Object(obj))
+        }
+        DnsRecordData::Tlsa {
+            cert_usage,
+            selector,
+            matching_type,
+            data,
+        } => {
+            // Node shape: `{ certUsage, selector, match, data }` with `data`
+            // as an ArrayBuffer; over JSON it travels as a hex string (a
+            // 65 535-byte RDATA costs ~131 KiB, inside the 256 KiB Lite
+            // response budget) and `dns.js` materializes the ArrayBuffer.
+            let _ = include_type;
+            let mut hex = String::with_capacity(data.len() * 2);
+            for byte in data {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+            Some(serde_json::json!({
+                "certUsage": cert_usage,
+                "selector": selector,
+                "match": matching_type,
+                "data": hex,
+            }))
         }
         DnsRecordData::Txt(chunks) => {
             let entries: Vec<String> = chunks
@@ -1219,15 +1420,11 @@ pub fn dns_data_to_json(
             port,
             target,
         } => {
-            if include_type {
-                Some(
-                    serde_json::json!({ "type": "SRV", "priority": priority, "weight": weight, "port": port, "name": target }),
-                )
-            } else {
-                Some(
-                    serde_json::json!({ "priority": priority, "weight": weight, "port": port, "name": target }),
-                )
-            }
+            // Node v26 always carries `type: "SRV"` on `resolveSrv` results.
+            let _ = include_type;
+            Some(
+                serde_json::json!({ "type": "SRV", "priority": priority, "weight": weight, "port": port, "name": target }),
+            )
         }
         DnsRecordData::Naptr {
             order,
@@ -1254,6 +1451,45 @@ pub fn dns_data_to_json(
     }
 }
 
+/// Converts a parsed response's answer section to the Node result values
+/// for `rrtype`, shared by both engines so V8 and Lite shape results
+/// identically.
+///
+/// Filtering follows Node/c-ares:
+/// - only `IN`-class records are returned (a `CHAOS`-class answer yields
+///   no values);
+/// - for a specific qtype only records of that type are returned, so a
+///   `CNAME` in an `A` answer never leaks into `resolve4` results;
+/// - for `ANY` every recognized `IN` record is returned with `type`.
+///
+/// Empty-result semantics mirror Node probes: `ANY` over a packet with
+/// answers-but-no-IN-records yields `[]`, a specific query whose answer
+/// contains an `IN` `CNAME` (chain followed, no terminal record) yields
+/// `[]`, and everything else empty yields `ENODATA`.
+pub fn dns_answers_to_json(
+    response: DnsResponse,
+    rrtype: DnsRecordType,
+) -> Result<Vec<serde_json::Value>, &'static str> {
+    let is_any = rrtype == DnsRecordType::Any;
+    let had_answers = !response.answers.is_empty();
+    let has_in_cname = response
+        .answers
+        .iter()
+        .any(|rr| rr.class == DNS_CLASS_IN && rr.rtype == DnsRecordType::Cname.as_u16());
+    let values: Vec<serde_json::Value> = response
+        .answers
+        .into_iter()
+        .filter(|rr| rr.class == DNS_CLASS_IN)
+        .filter(|rr| is_any || rr.rtype == rrtype.as_u16())
+        .filter_map(|rr| dns_data_to_json(rr.data, rr.ttl, is_any))
+        .collect();
+    if !values.is_empty() || (is_any && had_answers) || has_in_cname {
+        Ok(values)
+    } else {
+        Err("ENODATA")
+    }
+}
+
 /// Portable hostname and service lookup result for `node:dns`.
 #[derive(Serialize)]
 pub struct DnsServiceEntry {
@@ -1261,24 +1497,80 @@ pub struct DnsServiceEntry {
     service: String,
 }
 
+/// Service-name table from the OS services database (`/etc/services`, or
+/// `%SystemRoot%\System32\drivers\etc\services` on Windows), parsed once
+/// and cached. Falls back to a small built-in table when the file is
+/// unavailable (e.g. wasm32), so well-known ports still resolve.
+fn service_name_table() -> &'static std::collections::HashMap<u16, String> {
+    static TABLE: OnceLock<std::collections::HashMap<u16, String>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table: std::collections::HashMap<u16, String> = [
+            (21, "ftp"),
+            (22, "ssh"),
+            (25, "smtp"),
+            (53, "domain"),
+            (80, "http"),
+            (110, "pop3"),
+            (143, "imap"),
+            (443, "https"),
+            (3306, "mysql"),
+            (5432, "postgresql"),
+            (6379, "redis"),
+        ]
+        .into_iter()
+        .map(|(port, name)| (port, name.to_owned()))
+        .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = services_database_path();
+            if let Ok(text) = std::fs::read_to_string(path) {
+                for line in text.lines() {
+                    // Format: `name port/proto aliases... # comment`
+                    let line = line.split('#').next().unwrap_or("");
+                    let mut fields = line.split_whitespace();
+                    let (Some(name), Some(port_proto)) = (fields.next(), fields.next()) else {
+                        continue;
+                    };
+                    let Some((port_text, _proto)) = port_proto.split_once('/') else {
+                        continue;
+                    };
+                    if let Ok(port) = port_text.parse::<u16>() {
+                        // The services file lists the canonical name first;
+                        // keep the first entry seen for a port.
+                        table.entry(port).or_insert_with(|| name.to_owned());
+                    }
+                }
+            }
+        }
+        table
+    })
+}
+
+#[cfg(windows)]
+fn services_database_path() -> String {
+    match std::env::var("SystemRoot") {
+        Ok(root) if !root.is_empty() => {
+            format!(r"{root}\System32\drivers\etc\services")
+        }
+        _ => r"C:\Windows\System32\drivers\etc\services".to_owned(),
+    }
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32")))]
+fn services_database_path() -> &'static str {
+    "/etc/services"
+}
+
 /// Maps loopback to `localhost`, other IPs to their numeric spelling, and
-/// known ports to service names. This portable mapping does not perform PTR
-/// lookups or consult the operating system's service database.
+/// ports to service names from the OS services database (with a built-in
+/// fallback table). This portable mapping does not perform PTR lookups:
+/// non-loopback addresses are returned in numeric form, unlike Node's
+/// `getnameinfo` reverse resolution.
 pub fn dns_service(ip: IpAddr, port: u16) -> DnsServiceEntry {
-    let service = match port {
-        21 => "ftp".to_owned(),
-        22 => "ssh".to_owned(),
-        25 => "smtp".to_owned(),
-        53 => "domain".to_owned(),
-        80 => "http".to_owned(),
-        110 => "pop3".to_owned(),
-        143 => "imap".to_owned(),
-        443 => "https".to_owned(),
-        3306 => "mysql".to_owned(),
-        5432 => "postgresql".to_owned(),
-        6379 => "redis".to_owned(),
-        _ => port.to_string(),
-    };
+    let service = service_name_table()
+        .get(&port)
+        .cloned()
+        .unwrap_or_else(|| port.to_string());
     let hostname = if ip.is_loopback() {
         "localhost".to_owned()
     } else {
@@ -1329,6 +1621,10 @@ pub enum DnsRecordType {
     Srv = 33,
     /// Naming authority pointer (`NAPTR`, 35).
     Naptr = 35,
+    /// TLS certificate association (`TLSA`, 52).
+    Tlsa = 52,
+    /// Certification authority authorization (`CAA`, 257).
+    Caa = 257,
     /// Any record (`ANY`, 255).
     Any = 255,
 }
@@ -1356,6 +1652,8 @@ impl TryFrom<u16> for DnsRecordType {
             28 => Ok(Self::Aaaa),
             33 => Ok(Self::Srv),
             35 => Ok(Self::Naptr),
+            52 => Ok(Self::Tlsa),
+            257 => Ok(Self::Caa),
             255 => Ok(Self::Any),
             _ => Err(NodeCoreError::InvalidInput {
                 reason: "unsupported DNS record type",
@@ -1428,6 +1726,27 @@ pub enum DnsRecordData {
         regexp: String,
         /// Replacement domain name.
         replacement: String,
+    },
+    /// Certification Authority Authorization (`CAA`): flag byte, tag
+    /// (`issue`, `issuewild`, `iodef`, ...), and ASCII value.
+    Caa {
+        /// Issuer-critical flag byte (128 = critical).
+        critical: u8,
+        /// Property tag string.
+        tag: String,
+        /// Property value string.
+        value: String,
+    },
+    /// TLS certificate association (`TLSA`).
+    Tlsa {
+        /// Certificate usage selector (`certUsage`).
+        cert_usage: u8,
+        /// Selector (`selector`).
+        selector: u8,
+        /// Matching type (`match`).
+        matching_type: u8,
+        /// Certificate association data bytes.
+        data: Vec<u8>,
     },
     /// Uninterpreted or auxiliary record type encountered in the packet.
     Other {
@@ -2051,6 +2370,56 @@ fn parse_rdata(
                 replacement,
             })
         }
+        52 => {
+            if rdata.len() < 3 {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS TLSA record is truncated",
+                });
+            }
+            Ok(DnsRecordData::Tlsa {
+                cert_usage: rdata[0],
+                selector: rdata[1],
+                matching_type: rdata[2],
+                data: rdata[3..].to_vec(),
+            })
+        }
+        257 => {
+            if rdata.len() < 2 {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS CAA record is truncated",
+                });
+            }
+            let critical = rdata[0];
+            let tag_len = usize::from(rdata[1]);
+            // RFC 8659 §4.1.1: tag length is 1..=15 and every tag byte is
+            // an ASCII alphanumeric (rejects empty tags, control chars,
+            // `__proto__`, `constructor`, and non-ASCII bytes).
+            if !(1..=15).contains(&tag_len) {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS CAA tag length is out of range",
+                });
+            }
+            if 2 + tag_len > rdata.len() {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS CAA tag exceeds RDATA bounds",
+                });
+            }
+            if !rdata[2..2 + tag_len]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+            {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS CAA tag contains invalid bytes",
+                });
+            }
+            let tag = String::from_utf8_lossy(&rdata[2..2 + tag_len]).into_owned();
+            let value = String::from_utf8_lossy(&rdata[2 + tag_len..]).into_owned();
+            Ok(DnsRecordData::Caa {
+                critical,
+                tag,
+                value,
+            })
+        }
         _ => Ok(DnsRecordData::Other {
             rtype,
             rdata: rdata.to_vec(),
@@ -2191,6 +2560,122 @@ fn read_u32(packet: &[u8], offset: usize) -> Result<u32, NodeCoreError> {
 mod tests {
     use super::*;
     use crate::error::NodeCoreErrorCode;
+
+    #[test]
+    fn caa_malicious_tags_cannot_overwrite_fixed_fields() {
+        for tag in [
+            "critical",
+            "Critical",
+            "CRITICAL",
+            "type",
+            "TYPE",
+            "__proto__",
+            "",
+            "a b",
+            "é",
+        ] {
+            let value = dns_data_to_json(
+                DnsRecordData::Caa {
+                    critical: 128,
+                    tag: tag.to_owned(),
+                    value: "evil.example".to_owned(),
+                },
+                60,
+                false,
+            )
+            .unwrap();
+            let obj = value.as_object().unwrap();
+            assert_eq!(
+                obj.get("critical").unwrap(),
+                &serde_json::json!(128),
+                "tag {tag:?}"
+            );
+            assert_eq!(
+                obj.get("type").unwrap(),
+                &serde_json::json!("CAA"),
+                "tag {tag:?}"
+            );
+            if tag != "issue" {
+                assert!(
+                    obj.get(tag).is_none() || tag == "critical" || tag == "type",
+                    "tag {tag:?} must not become a dynamic key: {obj:?}"
+                );
+            }
+        }
+        // A legitimate tag still becomes the dynamic key.
+        let value = dns_data_to_json(
+            DnsRecordData::Caa {
+                critical: 0,
+                tag: "issue".to_owned(),
+                value: "ca.example".to_owned(),
+            },
+            60,
+            false,
+        )
+        .unwrap();
+        assert_eq!(value["issue"], serde_json::json!("ca.example"));
+        // TLSA data travels as compact hex, not a number array.
+        let tlsa = dns_data_to_json(
+            DnsRecordData::Tlsa {
+                cert_usage: 3,
+                selector: 1,
+                matching_type: 1,
+                data: vec![0xab, 0xcd, 0x12, 0x34],
+            },
+            60,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tlsa["data"], serde_json::json!("abcd1234"));
+    }
+
+    #[test]
+    fn caa_parse_rejects_invalid_tags() {
+        // Build a minimal response packet carrying one CAA answer and
+        // verify parse_rdata validation via parse_dns_response_checked.
+        fn packet_with_caa(tag: &[u8]) -> Vec<u8> {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // id
+            pkt.extend_from_slice(&0x8180u16.to_be_bytes()); // flags
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // qd
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // an
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // ns
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // ar
+            // question: www.example A IN
+            for label in ["www", "example"] {
+                pkt.push(label.len() as u8);
+                pkt.extend_from_slice(label.as_bytes());
+            }
+            pkt.push(0);
+            pkt.extend_from_slice(&257u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            // answer: pointer, type 257, class 1, ttl 60, rdlen, rdata
+            pkt.extend_from_slice(&[0xc0, 0x0c]);
+            pkt.extend_from_slice(&257u16.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&60u32.to_be_bytes());
+            let rdlen = (2 + tag.len() + 1) as u16;
+            pkt.extend_from_slice(&rdlen.to_be_bytes());
+            pkt.push(128);
+            pkt.push(tag.len() as u8);
+            pkt.extend_from_slice(tag);
+            pkt.push(b'x');
+            pkt
+        }
+        for (tag, valid) in [
+            (b"issue".as_slice(), true),
+            (b"critical".as_slice(), true), // parses; JSON layer refuses the key
+            (b"__proto__".as_slice(), false),
+            (b"".as_slice(), false),
+            (b"has space".as_slice(), false),
+            ("é".as_bytes(), false),
+            (b"0123456789abcdef".as_slice(), false), // 16 bytes > 15
+        ] {
+            let pkt = packet_with_caa(tag);
+            let result = parse_dns_response_checked(&pkt, 1, "www.example", 257);
+            assert_eq!(result.is_ok(), valid, "tag {tag:?}");
+        }
+    }
 
     #[test]
     fn certificate_time_rejects_non_ascii_offsets_without_panicking() {

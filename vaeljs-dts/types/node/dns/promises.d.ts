@@ -2,7 +2,8 @@
  * Node-compatible promise-based DNS resolution and `Resolver` APIs
  * (`node:dns/promises`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * Available in both `vjs` and `vjs-lite` runtimes on native targets
+ * (excluded from `vjs-lite` wasm32 builds). Enabled by default
  * unless `--no-node-compat` is passed.
  *
  * @example
@@ -25,7 +26,7 @@ declare module "node:dns/promises" {
     /**
      * Construct a promise-based DNS `Resolver`.
      *
-     * @param options Optional timeout and retry configuration.
+     * @param options Optional timeout and retry configuration. `tries` accepts values `1..=2147483647` and is capped internally at `32` rounds per query (see `ResolverOptions` in `node:dns`).
      * @example
      * ```ts
      * import { Resolver } from "node:dns/promises";
@@ -189,6 +190,17 @@ declare module "node:dns/promises" {
      */
     resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
     /**
+     * Resolve `CAA` records for `hostname`.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveCaa("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    resolveCaa(hostname: string): Promise<import("node:dns").CaaRecord[]>;
+    /**
      * Resolve `CNAME` records for `hostname`.
      *
      * @example
@@ -281,6 +293,17 @@ declare module "node:dns/promises" {
      */
     resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
     /**
+     * Resolve `TLSA` records for `hostname`.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveTlsa("_443._tcp.example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
+    resolveTlsa(hostname: string): Promise<import("node:dns").TlsaRecord[]>;
+    /**
      * Resolve `TXT` records for `hostname`.
      *
      * @example
@@ -307,13 +330,6 @@ declare module "node:dns/promises" {
      */
     reverse(ip: string): Promise<string[]>;
   }
-
-  /** `getaddrinfo` hint flag limiting results to configured address families. @since 0.0.0-alpha.2 */
-  export const ADDRCONFIG: number;
-  /** `getaddrinfo` hint flag returning both IPv4-mapped and IPv6 addresses. @since 0.0.0-alpha.2 */
-  export const ALL: number;
-  /** `getaddrinfo` hint flag returning IPv4-mapped IPv6 addresses when no native IPv6 exists. @since 0.0.0-alpha.2 */
-  export const V4MAPPED: number;
 
   /** DNS error code: address family not supported. @since 0.0.0-alpha.2 */
   export const BADFAMILY: string;
@@ -456,7 +472,9 @@ declare module "node:dns/promises" {
   ): Promise<import("node:dns").LookupAddress>;
 
   /**
-   * Reverse-resolve `(address, port)` to `{ hostname, service }` via OS `getnameinfo`.
+   * Reverse-resolve `(address, port)` to `{ hostname, service }` via the OS
+   * services database. Loopback reports `localhost`; other addresses are
+   * returned numerically (no PTR reverse lookup).
    *
    * @param address IPv4 or IPv6 address string.
    * @param port Numeric port (`0..=65535`).
@@ -565,6 +583,16 @@ declare module "node:dns/promises" {
    */
   export function resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
   /**
+   * Resolve `CAA` records for `hostname`.
+   * @example
+   * ```ts
+   * import { resolveCaa } from "node:dns/promises";
+   * console.log(await resolveCaa("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function resolveCaa(hostname: string): Promise<import("node:dns").CaaRecord[]>;
+  /**
    * Resolve `CNAME` records for `hostname`.
    *
    * @example
@@ -650,6 +678,16 @@ declare module "node:dns/promises" {
    */
   export function resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
   /**
+   * Resolve `TLSA` records for `hostname`.
+   * @example
+   * ```ts
+   * import { resolveTlsa } from "node:dns/promises";
+   * console.log(await resolveTlsa("_443._tcp.example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function resolveTlsa(hostname: string): Promise<import("node:dns").TlsaRecord[]>;
+  /**
    * Resolve `TXT` records for `hostname`.
    *
    * @example
@@ -675,22 +713,11 @@ declare module "node:dns/promises" {
   export function reverse(ip: string): Promise<string[]>;
 
   /**
-   * Self-reference to the `node:dns/promises` namespace.
-   *
-   * @since 0.0.0-alpha.2
-   */
-  export const promises: import("node:dns").DnsPromises;
-
-  /**
    * Default export mirroring `node:dns/promises` named exports.
    *
    * @since 0.0.0-alpha.2
    */
   const _default: {
-    /** Lookup hint constant `ADDRCONFIG`. @since 0.0.0-alpha.2 */
-    readonly ADDRCONFIG: number;
-    /** Lookup hint constant `ALL`. @since 0.0.0-alpha.2 */
-    readonly ALL: number;
     /** Error constant `BADFAMILY`. @since 0.0.0-alpha.2 */
     readonly BADFAMILY: string;
     /** Error constant `BADFLAGS`. @since 0.0.0-alpha.2 */
@@ -739,8 +766,6 @@ declare module "node:dns/promises" {
     readonly SERVFAIL: string;
     /** Error constant `TIMEOUT`. @since 0.0.0-alpha.2 */
     readonly TIMEOUT: string;
-    /** Lookup hint constant `V4MAPPED`. @since 0.0.0-alpha.2 */
-    readonly V4MAPPED: number;
     /** Error constant `ADDRGETNETWORKPARAMS`. @since 0.0.0-alpha.2 */
     readonly ADDRGETNETWORKPARAMS: string;
     /** Get default `lookup()` result order. @since 0.0.0-alpha.2 */
@@ -749,10 +774,8 @@ declare module "node:dns/promises" {
     getServers: typeof getServers;
     /** Resolve hostname via OS `getaddrinfo`. @since 0.0.0-alpha.2 */
     lookup: typeof lookup;
-    /** Reverse-resolve address and port via OS `getnameinfo`. @since 0.0.0-alpha.2 */
+    /** Reverse-resolve address and port via the OS services database. @since 0.0.0-alpha.2 */
     lookupService: typeof lookupService;
-    /** Self-reference to `node:dns/promises`. @since 0.0.0-alpha.2 */
-    readonly promises: import("node:dns").DnsPromises;
     /** Resolve DNS records by type. @since 0.0.0-alpha.2 */
     resolve: typeof resolve;
     /** Resolve IPv4 (`A`) records. @since 0.0.0-alpha.2 */
@@ -761,6 +784,8 @@ declare module "node:dns/promises" {
     resolve6: typeof resolve6;
     /** Resolve `ANY` records. @since 0.0.0-alpha.2 */
     resolveAny: typeof resolveAny;
+    /** Resolve `CAA` records. @since 0.0.0-alpha.2 */
+    resolveCaa: typeof resolveCaa;
     /** Resolve `CNAME` records. @since 0.0.0-alpha.2 */
     resolveCname: typeof resolveCname;
     /** Resolve `MX` records. @since 0.0.0-alpha.2 */
@@ -775,6 +800,8 @@ declare module "node:dns/promises" {
     resolveSoa: typeof resolveSoa;
     /** Resolve `SRV` records. @since 0.0.0-alpha.2 */
     resolveSrv: typeof resolveSrv;
+    /** Resolve `TLSA` records. @since 0.0.0-alpha.2 */
+    resolveTlsa: typeof resolveTlsa;
     /** Resolve `TXT` records. @since 0.0.0-alpha.2 */
     resolveTxt: typeof resolveTxt;
     /** Reverse-resolve IP address to hostnames. @since 0.0.0-alpha.2 */

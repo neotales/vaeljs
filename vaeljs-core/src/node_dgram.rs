@@ -24,6 +24,10 @@ pub(crate) struct Socket {
     io: Rc<UdpSocket>,
     recv_cancel: watch::Sender<()>,
     send_cancel: watch::Sender<()>,
+    /// Reused receive scratch (NDGRAM-03): allocated once at bind and
+    /// lent to each pending receive, so a datagram costs no 64 KiB
+    /// zeroing nor a second multi-KiB allocation.
+    scratch: Rc<RefCell<Vec<u8>>>,
 }
 pub(crate) type NodeDgramState = SocketTable<Socket>;
 
@@ -104,12 +108,15 @@ pub(crate) async fn op_node_dgram_lookup(
         .get(id)?
         .admit_lookup()?;
     drop(state);
+    // NDGRAM-01: move the admitted lookup (owning its per-runtime and
+    // process-wide permits) into the blocking job so permits stay held
+    // until `getaddrinfo` actually returns, even past our deadline —
+    // matching Lite and `resolve_host_bounded`. Aborting/dropping the
+    // task handle only detaches it; the closure keeps the permits.
     let mut task = tokio::task::spawn_blocking(move || lookup.resolve(&host, ipv6));
     match tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await {
         Ok(result) => Ok(result.map_err(|_| DgramError::lookup())??),
         Err(_) => {
-            // Can abort a queued task, but an active resolver retains the permit
-            // until the OS call returns.
             task.abort();
             Err(node_err("ETIMEDOUT", "UDP hostname lookup timed out"))
         }
@@ -122,7 +129,7 @@ pub(crate) fn op_node_dgram_bind(
     id: u32,
     #[string] host: &str,
     port: u16,
-    #[serde] (reuse, only_v6, recv, send): (bool, bool, u32, u32),
+    #[serde] (reuse, only_v6, recv, send, reuse_port): (bool, bool, u32, u32, bool),
 ) -> Result<(), NetOpError> {
     let entry = state.borrow_mut::<NodeDgramState>().get_mut(id)?;
     if entry.bound.is_some() {
@@ -132,13 +139,14 @@ pub(crate) fn op_node_dgram_bind(
         ));
     }
     let addr = dgram::address(host, port, entry.ipv6)?;
-    let (socket, local) = dgram::bind(addr, reuse, only_v6, recv, send)?;
+    let (socket, local) = dgram::bind(addr, reuse, only_v6, recv, send, reuse_port)?;
     let socket = UdpSocket::from_std(socket).map_err(DgramError::from)?;
     entry.bound = Some(Bound {
         socket: Socket {
             io: Rc::new(socket),
             recv_cancel: watch::channel(()).0,
             send_cancel: watch::channel(()).0,
+            scratch: Rc::new(RefCell::new(vec![0; dgram::RECV_CAPACITY])),
         },
         local,
     });
@@ -219,35 +227,73 @@ pub(crate) fn op_node_dgram_membership(
     )?)
 }
 
+#[op2(fast)]
+pub(crate) fn op_node_dgram_source_specific_membership(
+    state: &mut OpState,
+    id: u32,
+    #[string] group: &str,
+    #[string] interface: &str,
+    #[string] source: &str,
+    join: bool,
+) -> Result<(), NetOpError> {
+    let entry = state.borrow::<NodeDgramState>().get(id)?;
+    let socket = &*entry.bound()?.socket.io;
+    Ok(dgram::source_specific_membership(
+        &dgram::socket_ref(socket),
+        entry.ipv6,
+        group,
+        interface,
+        source,
+        join,
+    )?)
+}
+
 #[op2]
 pub(crate) async fn op_node_dgram_recv(
     state: Rc<RefCell<OpState>>,
     id: u32,
 ) -> Result<Packet, NetOpError> {
-    let (socket, mut cancel, _permit) = {
+    let (socket, mut cancel, _permit, scratch, ipv6) = {
         let state = state.borrow();
         let entry = state.borrow::<NodeDgramState>().get(id)?;
-        let socket = &entry.bound()?.socket;
+        let bound = entry.bound()?;
+        let socket = &bound.socket;
         (
             Rc::downgrade(&socket.io),
             socket.recv_cancel.subscribe(),
             entry.admit_recv()?,
+            socket.scratch.clone(),
+            entry.ipv6,
         )
     };
-    let mut data = vec![0; dgram::RECV_CAPACITY];
-    let (size, peer) = tokio::select! {
+    // NDGRAM-03: borrow the per-socket scratch for the duration of this
+    // receive (the single receive permit guarantees exclusivity) instead
+    // of zeroing a fresh 64 KiB buffer per datagram.
+    let mut data = std::mem::take(&mut *scratch.borrow_mut());
+    if data.len() < dgram::RECV_CAPACITY {
+        data.resize(dgram::RECV_CAPACITY, 0);
+    }
+    let outcome = tokio::select! {
         biased;
-        _ = cancel.changed() => return Err(DgramError::closed().into()),
+        _ = cancel.changed() => Err(DgramError::closed()),
         result = poll_fn(|cx| {
             let Some(socket) = socket.upgrade() else { return Poll::Ready(Err(DgramError::closed())); };
             let mut buf = ReadBuf::new(&mut data);
             socket.poll_recv_from(cx, &mut buf)
                 .map(|result| result.map(|peer| (buf.filled().len(), peer)).map_err(DgramError::from))
-        }) => result?,
+        }) => result,
     };
-    dgram::check_payload(size)?;
-    // Don't retain the whole scratch buffer in a small JS message.
-    Ok(Packet(data[..size].to_vec(), address_parts(peer)))
+    let (size, peer) = match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            *scratch.borrow_mut() = data;
+            return Err(error.into());
+        }
+    };
+    let packet = data[..size].to_vec();
+    *scratch.borrow_mut() = data;
+    dgram::check_payload(size, ipv6)?;
+    Ok(Packet(packet, address_parts(peer)))
 }
 
 fn send_target(
@@ -270,8 +316,8 @@ pub(crate) fn op_node_dgram_try_send(
     #[string] host: &str,
     port: u16,
 ) -> Result<i32, NetOpError> {
-    dgram::check_payload(data.len())?;
     let entry = state.borrow::<NodeDgramState>().get(id)?;
+    dgram::check_payload(data.len(), entry.ipv6)?;
     let socket = &entry.bound()?.socket;
     let _permit = entry.admit_send()?;
     let io = dgram::socket_ref(&*socket.io);
@@ -294,10 +340,10 @@ pub(crate) async fn op_node_dgram_send(
     #[string] host: String,
     port: u16,
 ) -> Result<u32, NetOpError> {
-    dgram::check_payload(data.len())?;
     let (socket, mut cancel, target, _permit) = {
         let state = state.borrow();
         let entry = state.borrow::<NodeDgramState>().get(id)?;
+        dgram::check_payload(data.len(), entry.ipv6)?;
         let socket = &entry.bound()?.socket;
         let permit = entry.admit_send()?;
         (

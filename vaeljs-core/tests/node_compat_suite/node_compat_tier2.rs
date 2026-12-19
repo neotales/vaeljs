@@ -823,7 +823,7 @@ import dns from "node:dns";
 import dnsPromises from "node:dns/promises";
 
 assert.equal(dns.promises, dnsPromises);
-assert.equal(dnsPromises.promises, dnsPromises);
+assert.equal(dnsPromises.promises, undefined);
 assert.ok(Array.isArray(dns.getServers()));
 
 const looked = await dnsPromises.lookup("localhost");
@@ -841,11 +841,11 @@ assert.deepEqual(await resolver.resolve4("example.test"), ["127.0.0.42"]);
 assert.deepEqual(await resolver.resolve6("example.test"), ["::1"]);
 assert.deepEqual(await resolver.resolveTxt("example.test"), [["v=spf1 ~all"]]);
 assert.deepEqual(await resolver.resolveMx("example.test"), [
-    {{ priority: 10, exchange: "mail.example.test" }},
+    {{ type: "MX", priority: 10, exchange: "mail.example.test" }},
 ]);
 assert.deepEqual(await resolver.resolveCname("example.test"), ["target.example.test"]);
 assert.deepEqual(await resolver.resolveSrv("example.test"), [
-    {{ priority: 1, weight: 5, port: 8443, name: "svc.example.test" }},
+    {{ type: "SRV", priority: 1, weight: 5, port: 8443, name: "svc.example.test" }},
 ]);
 assert.deepEqual(await resolver.reverse("127.0.0.1"), ["ptr.example.test"]);
 

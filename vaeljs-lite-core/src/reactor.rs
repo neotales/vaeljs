@@ -792,6 +792,36 @@ impl CompletionQueue {
         true
     }
 
+    /// Enqueues a terminal completion bypassing the byte budget.
+    ///
+    /// Used only as a fallback when [`Self::try_push_resolve`] rejects
+    /// a completion (NDGRAM-05): dropping a terminal outcome would
+    /// leave the JS promise pending forever and leak its roots. The
+    /// caller must already have accounted any payload bytes (e.g. via
+    /// a `ByteReservation`), so this 0-byte event cannot push retained
+    /// bytes past the budget. Returns `false` only when shut down.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn push_resolve_forced(&self, op_id: OpId, converter: CompletionConverter) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            drop(guard);
+            drop(converter);
+            return false;
+        }
+        let event_id = guard.alloc_event_id();
+        guard.events.push_back(CompletionEvent {
+            op_id,
+            kind: CompletionKind::Resolve(converter),
+            event_id,
+            bytes: 0,
+        });
+        drop(guard);
+        self.condvar.notify_one();
+        #[cfg(feature = "tokio-reactor")]
+        self.tokio_notify.notify_one();
+        true
+    }
+
     /// Enqueues a streaming event for `op_id` and wakes the JS thread.
     /// Returns `false` if the reactor has already shut down.
     #[allow(dead_code)]

@@ -662,15 +662,10 @@ fn dns_ignores_spoofed_answers_and_times_out_without_valid_response() {
             let mut wrong_question = answer.clone();
             wrong_question[13] = b'x';
             udp.send_to(&wrong_question, client).unwrap();
-            let mut wrong_owner = answer.clone();
-            wrong_owner.splice(n..n + 2, [3, b'b', b'a', b'd', 0]);
-            udp.send_to(&wrong_owner, client).unwrap();
-            let mut truncated = answer.clone();
-            truncated[2] |= 2;
-            udp.send_to(&truncated, client).unwrap();
-            let mut not_in = answer.clone();
-            not_in[n + 5] = 3;
-            udp.send_to(&not_in, client).unwrap();
+            // NDNS-08: unknown-owner, CH-class and TC packets are no
+            // longer whole-packet rejects (Node returns/filters/retries
+            // them; covered by the shared JS suite), so they are not
+            // part of this spoof set any more.
             let spoof = UdpSocket::bind("127.0.0.1:0").unwrap();
             spoof.send_to(&answer, client).unwrap();
             if good {
@@ -695,7 +690,7 @@ const resolver = new dp.Resolver();
 resolver.setServers(["127.0.0.1:PORT"]);
 resolver.setLocalAddress("127.0.0.1");
 deepStrictEqual(await resolver.resolve4("loop.test", {ttl:true}), [{address:"192.0.2.5", ttl:30}]);
-await rejects(resolver.resolve4("loop.test"), {code:"ETIMEDOUT"});
+await rejects(resolver.resolve4("loop.test"), {code:"ETIMEOUT"});
 "#.replace("PORT", &port.to_string()),
     );
     drop(mock.join().unwrap());

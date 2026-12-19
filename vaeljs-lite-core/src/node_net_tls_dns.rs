@@ -115,8 +115,18 @@ enum Output {
 }
 
 fn finish(queue: &CompletionQueue, op: OpId, result: NetResult<Output>) {
-    queue.push_resolve(
+    // NDGRAM-05 (shared with DNS): never drop a terminal completion on
+    // budget pressure. The success payload was already accounted by its
+    // byte reservation where applicable, so a forced 0-byte fallback
+    // rejection is budget-safe and guarantees the promise settles.
+    let fallback = match &result {
+        Err(error) => *error,
+        Ok(Output::PeerError(error, _, _)) => *error,
+        Ok(_) => NetError("ENOBUFS", "Network completion queue is full"),
+    };
+    let pushed = queue.try_push_resolve(
         op,
+        0,
         Box::new(move |ctx| {
             let value = match result {
                 Ok(Output::Null) => Value::new_null(ctx.clone()),
@@ -125,7 +135,16 @@ fn finish(queue: &CompletionQueue, op: OpId, result: NetResult<Output>) {
                 Ok(Output::Bytes(bytes, _permit)) => {
                     TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()
                 }
-                Ok(Output::Dns(json, _permit)) => ctx.json_parse(json.to_string())?,
+                Ok(Output::Dns(json, _permit)) => {
+                    // Null-proto `{ rows }` envelope (mirrors the V8
+                    // `DnsRows` wrapper): the host promise must never
+                    // resolve to a bare Array, whose inherited
+                    // `Object.prototype.then` a guest could pollute.
+                    let parsed = ctx.json_parse(json.to_string())?;
+                    let envelope = crate::native::new_null_proto_object(ctx)?;
+                    envelope.set("rows", parsed)?;
+                    envelope.into_value()
+                }
                 Ok(Output::PeerError(error, remote, port)) => {
                     let _ = error.throw(ctx);
                     let caught = ctx.catch();
@@ -143,6 +162,15 @@ fn finish(queue: &CompletionQueue, op: OpId, result: NetResult<Output>) {
             Ok(JsOutcome::Resolve(value))
         }),
     );
+    if !pushed {
+        queue.push_resolve_forced(
+            op,
+            Box::new(move |ctx| {
+                fallback.throw(ctx);
+                Ok(JsOutcome::Reject(ctx.catch()))
+            }),
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +229,14 @@ struct State {
     commands: VecDeque<(OpId, Cmd)>,
     adoptions: VecDeque<(Id, Socket)>,
     jobs: VecDeque<(OpId, Job)>,
+    /// NDNS-11: pure DNS lookups run on a dedicated worker so a blocked
+    /// `getaddrinfo` cannot pin both dial workers (and every TCP connect
+    /// queued behind them).
+    dns_jobs: VecDeque<(OpId, Job)>,
+    /// NDNS-04: JS cancel token -> wire-query op id.
+    dns_tokens: HashMap<u32, OpId>,
+    /// NDNS-04: wire queries the JS Resolver has cancelled.
+    dns_cancelled: HashSet<OpId>,
     live_jobs: HashSet<OpId>,
     results: VecDeque<(OpId, JobResult)>,
 }
@@ -294,18 +330,28 @@ impl NetRuntime {
             joins: RefCell::new(Vec::new()),
             hook,
         });
-        for (name, run) in [
-            ("lite-net-dial", work as fn(Arc<Control>)),
-            ("lite-net-dial", work),
-            ("lite-net-driver", drive),
-        ] {
+        for (name, dns_only) in [("lite-net-dial", false), ("lite-net-dial", false)] {
             let shared = runtime.shared.clone();
             let thread = thread::Builder::new()
                 .name(name.into())
-                .spawn(move || run(shared))
+                .spawn(move || work(shared, dns_only))
                 .map_err(NetError::io)?;
             runtime.joins.borrow_mut().push(thread);
         }
+        // NDNS-11: dedicated DNS lookup worker (detached at shutdown if
+        // still blocked in the OS resolver, like the dial workers).
+        let shared = runtime.shared.clone();
+        let thread = thread::Builder::new()
+            .name("lite-net-dns".into())
+            .spawn(move || work(shared, true))
+            .map_err(NetError::io)?;
+        runtime.joins.borrow_mut().push(thread);
+        let shared = runtime.shared.clone();
+        let thread = thread::Builder::new()
+            .name("lite-net-driver".into())
+            .spawn(move || drive(shared))
+            .map_err(NetError::io)?;
+        runtime.joins.borrow_mut().push(thread);
         Ok(runtime)
     }
 
@@ -494,11 +540,22 @@ impl Cmd {
                 slot.snapshot = None;
                 slot.transferring = true;
             }
-            Self::Resolve(..) | Self::Query(..) => {
+            Self::Resolve(..) => {
                 if state.pending_dns >= MAX_DNS {
                     return Err(BUSY);
                 }
                 state.pending_dns += 1;
+            }
+            Self::Query(request, ..) => {
+                if state.pending_dns >= MAX_DNS {
+                    return Err(BUSY);
+                }
+                state.pending_dns += 1;
+                // Register (token, op) synchronously at admission so a
+                // same-tick `Resolver.cancel()` finds it.
+                if let Some(token) = request.token() {
+                    state.dns_tokens.insert(token, op);
+                }
             }
             Self::Read(id, kind) | Self::Accept(id, kind) => {
                 let table = if matches!(self, Self::Read(..)) {
@@ -568,7 +625,7 @@ enum Job {
     },
     #[cfg(unix)]
     UnixConnect(String),
-    Lookup(String, u8),
+    Lookup(String, u8, u32),
 }
 
 enum JobResult {
@@ -772,7 +829,7 @@ fn dial_candidates(
     }
 }
 
-fn work(control: Arc<Control>) {
+fn work(control: Arc<Control>, dns_only: bool) {
     loop {
         let (op, job) = {
             let mut state = control.lock();
@@ -780,7 +837,12 @@ fn work(control: Arc<Control>) {
                 if state.stopped {
                     return;
                 }
-                if let Some(job) = state.jobs.pop_front() {
+                let queued = if dns_only {
+                    state.dns_jobs.pop_front()
+                } else {
+                    state.jobs.pop_front()
+                };
+                if let Some(job) = queued {
                     break job;
                 }
                 state = control
@@ -841,9 +903,11 @@ fn work(control: Arc<Control>) {
                     .map(|stream| (PlainStream::Unix(stream), Vec::new()))
                     .map_err(NetError::io),
             ),
-            Job::Lookup(host, family) => {
-                JobResult::Lookup(resolve(&host, 0, family).map(dns::lookup_rows))
-            }
+            Job::Lookup(host, family, hints) => JobResult::Lookup(
+                // Family/hints filtering happens in `lookup_rows` so
+                // V4MAPPED synthesis still sees IPv4 results.
+                resolve(&host, 0, 0).map(|addrs| dns::lookup_rows(addrs, family, hints)),
+            ),
         };
         send(result);
     }
@@ -1782,23 +1846,48 @@ impl Tables {
                 control.lock().pending_dns -= 1;
                 Err(BUSY)
             }
-            Cmd::Query(request, permit) => match dns::Query::start(request, permit) {
-                Ok(query) => {
-                    self.dns.insert(op, query);
-                    return;
+            Cmd::Query(request, permit) => {
+                let request_token = request.token();
+                match dns::Query::start(request, permit) {
+                    Ok(query) => {
+                        // Admission already registered (token, op); re-check
+                        // defensively in case cancellation landed between
+                        // admission and the driver taking the command.
+                        if let Some(token) = query.token() {
+                            let mut state = control.lock();
+                            state.dns_tokens.insert(token, op);
+                        }
+                        self.dns.insert(op, query);
+                        return;
+                    }
+                    Err(error) => {
+                        let mut state = control.lock();
+                        if let Some(token) = request_token
+                            && state.dns_tokens.get(&token) == Some(&op)
+                        {
+                            state.dns_tokens.remove(&token);
+                        }
+                        state.dns_cancelled.remove(&op);
+                        state.pending_dns -= 1;
+                        Err(error)
+                    }
                 }
-                Err(error) => {
-                    control.lock().pending_dns -= 1;
-                    Err(error)
-                }
-            },
+            }
         };
         control.finish(op, result);
     }
 
     fn job(&mut self, control: &Control, op: OpId, job: Job, kind: PendingKind) -> bool {
         let mut state = control.lock();
-        if state.stopped || state.jobs.len() >= MAX_WORK {
+        // NDNS-11: DNS lookups have their own bounded queue/worker, so
+        // blocked resolvers cannot starve dials (and vice versa).
+        let dns_only = matches!(job, Job::Lookup(..));
+        let queued = if dns_only {
+            state.dns_jobs.len()
+        } else {
+            state.jobs.len()
+        };
+        if state.stopped || queued >= MAX_WORK {
             return false;
         }
         let now = Instant::now();
@@ -1810,9 +1899,15 @@ impl Tables {
                 kind,
             },
         );
-        state.jobs.push_back((op, job));
+        if dns_only {
+            state.dns_jobs.push_back((op, job));
+        } else {
+            state.jobs.push_back((op, job));
+        }
         state.live_jobs.insert(op);
-        control.workers.notify_one();
+        // Both worker kinds wait on this condvar; wake all so the wakeup
+        // cannot be consumed by a worker for the other queue.
+        control.workers.notify_all();
         true
     }
 
@@ -1874,9 +1969,17 @@ impl Tables {
 
     fn job_timeout(&mut self, control: &Control, op: OpId) {
         if let Some(job) = self.jobs.remove(&op) {
+            // NDNS-16: DNS lookup timeouts report ETIMEOUT like
+            // `dns.TIMEOUT`; dial timeouts keep ETIMEDOUT.
+            let error = if matches!(job.kind, PendingKind::Lookup(_)) {
+                NetError("ETIMEOUT", "DNS lookup timed out")
+            } else {
+                TIMEOUT
+            };
             let mut state = control.lock();
             state.live_jobs.remove(&op);
             state.jobs.retain(|(queued, _)| *queued != op);
+            state.dns_jobs.retain(|(queued, _)| *queued != op);
             match job.kind {
                 PendingKind::Connect(id, _) => {
                     state.sockets.remove(&id);
@@ -1884,7 +1987,7 @@ impl Tables {
                 PendingKind::Lookup(_) => state.pending_dns -= 1,
             }
             drop(state);
-            control.finish(op, Err(TIMEOUT));
+            control.finish(op, Err(error));
         }
     }
 
@@ -2163,8 +2266,32 @@ fn drive(control: Arc<Control>) {
             if control.lock().stopped {
                 break 'driver;
             }
+            // NDNS-04: Resolver.cancel() flags the op here; the driver
+            // drops the query (and its socket) instead of polling it.
+            let cancelled = control.lock().dns_cancelled.remove(&op);
+            if cancelled {
+                if let Some(query) = tables.dns.remove(&op) {
+                    if let Some(token) = query.token() {
+                        let mut state = control.lock();
+                        state.dns_tokens.remove(&token);
+                    }
+                    control.lock().pending_dns -= 1;
+                    drop(query);
+                    control.finish(op, Err(NetError("ECANCELLED", "DNS query cancelled")));
+                }
+                continue;
+            }
             if let Some(result) = tables.dns.get_mut(&op).and_then(dns::Query::poll) {
                 let query = tables.dns.remove(&op).expect("polled query exists");
+                {
+                    let mut state = control.lock();
+                    // Normal completion: no stale cancellation may leak
+                    // into a later query reusing this op/token slot.
+                    state.dns_cancelled.remove(&op);
+                    if let Some(token) = query.token() {
+                        state.dns_tokens.remove(&token);
+                    }
+                }
                 control.lock().pending_dns -= 1;
                 control.finish(op, result.map(|json| Output::Dns(json, query.permit)));
             }
@@ -2315,6 +2442,16 @@ impl<'js> Options<'js> {
             4.0 => Ok(4),
             6.0 => Ok(6),
             _ => Err(INVALID.throw(&self.0)),
+        }
+    }
+
+    /// NDNS-12: `getaddrinfo` hint flags (ADDRCONFIG|V4MAPPED|ALL = 56).
+    fn hints(&self) -> Result<u32> {
+        let value = self.get::<f64>("hints")?.unwrap_or(0.0);
+        if value.fract() == 0.0 && (0.0..=56.0).contains(&value) && (value as u32) & !56 == 0 {
+            Ok(value as u32)
+        } else {
+            Err(INVALID.throw(&self.0))
         }
     }
 }
@@ -2893,8 +3030,27 @@ pub(super) fn install<'js>(
             if allowed { dns::servers() } else { Vec::new() }
         })?,
     )?;
+    // NDNS-04: Resolver.cancel() lands here; flag the wire query so
+    // the driver drops it (and its socket) on its next pass.
+    {
+        let cancel_gate = reactor.clone();
+        host.set(
+            "dnsCancelQuery",
+            Function::new(ctx.clone(), move |token: u32| {
+                let net = cancel_gate.borrow().net.clone();
+                if let Some(net) = net {
+                    let mut state = net.shared.lock();
+                    if let Some(op) = state.dns_tokens.get(&token).copied() {
+                        state.dns_cancelled.insert(op);
+                    }
+                    net.shared.notify(&mut state);
+                }
+            })?,
+        )?;
+    }
     register("dnsLookup", |args, c| {
-        let job = Job::Lookup(host_name(args)?, args.opts(1)?.family()?);
+        let opts = args.opts(1)?;
+        let job = Job::Lookup(host_name(args)?, opts.family()?, opts.hints()?);
         if c.lock().pending_dns >= MAX_DNS {
             return Err(BUSY.throw(args.0));
         }
@@ -2917,8 +3073,25 @@ pub(super) fn install<'js>(
                 let result = dns::service(&Args(&ctx, &args.0));
                 match result {
                     Ok(json) => {
+                        // Null-prototype `{ hostname, service }`: the
+                        // host promise must never resolve to a plain
+                        // object whose inherited
+                        // `Object.prototype.then` a guest could
+                        // pollute. `dns.js` copies into a shielded
+                        // plain object for the caller.
+                        let hostname = json
+                            .get("hostname")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default();
+                        let service = json
+                            .get("service")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default();
+                        let envelope = crate::native::new_null_proto_object(&ctx)?;
+                        envelope.set("hostname", hostname)?;
+                        envelope.set("service", service)?;
                         let (promise, resolve, _) = Promise::new(&ctx)?;
-                        resolve.call::<_, ()>((ctx.json_parse(json.to_string())?,))?;
+                        resolve.call::<_, ()>((envelope,))?;
                         Ok(promise)
                     }
                     Err(err) => reject(&ctx, err),
@@ -3149,7 +3322,7 @@ mod tests {
                     &ctx,
                     &reactor,
                     &net,
-                    Cmd::Resolve(Job::Lookup("localhost".into(), 4), bytes),
+                    Cmd::Resolve(Job::Lookup("localhost".into(), 4, 0), bytes),
                 )
                 .unwrap();
                 assert_eq!(reactor.borrow().pending_promises_len(), 3);
