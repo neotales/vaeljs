@@ -69,6 +69,114 @@
             // Ignore: callers run kill()/releaseChildSlot() regardless.
         }
     }
+    // Sec M1 / Rev #2: validate `child.kill(signal)` before the host op.
+    // Accepted: `undefined` (Node default `"SIGTERM"`), a known signal
+    // name, or a number naming a known signal. Everything else throws
+    // before any host kill is invoked.
+    // Frozen null-prototype table (Sec M1-residual): built via
+    // `defineDataProp` on `objectCreate(null)` (never `Object.assign`,
+    // which the lazy-group `Object` facade does not provide) and frozen,
+    // so guest code cannot widen the kill-signal allowlist via the
+    // prototype chain or by mutating this table.
+    const childKillPosixSignals = (() => {
+        const table = objectCreate(null);
+        defineDataProp(table, "SIGHUP", 1);
+        defineDataProp(table, "SIGINT", 2);
+        defineDataProp(table, "SIGQUIT", 3);
+        defineDataProp(table, "SIGILL", 4);
+        defineDataProp(table, "SIGTRAP", 5);
+        defineDataProp(table, "SIGABRT", 6);
+        defineDataProp(table, "SIGIOT", 6);
+        defineDataProp(table, "SIGBUS", 7);
+        defineDataProp(table, "SIGFPE", 8);
+        defineDataProp(table, "SIGKILL", 9);
+        defineDataProp(table, "SIGUSR1", 10);
+        defineDataProp(table, "SIGSEGV", 11);
+        defineDataProp(table, "SIGUSR2", 12);
+        defineDataProp(table, "SIGPIPE", 13);
+        defineDataProp(table, "SIGALRM", 14);
+        defineDataProp(table, "SIGTERM", 15);
+        defineDataProp(table, "SIGCHLD", 17);
+        defineDataProp(table, "SIGSTKFLT", 16);
+        defineDataProp(table, "SIGCONT", 18);
+        defineDataProp(table, "SIGSTOP", 19);
+        defineDataProp(table, "SIGTSTP", 20);
+        defineDataProp(table, "SIGTTIN", 21);
+        defineDataProp(table, "SIGTTOU", 22);
+        defineDataProp(table, "SIGURG", 23);
+        defineDataProp(table, "SIGXCPU", 24);
+        defineDataProp(table, "SIGXFSZ", 25);
+        defineDataProp(table, "SIGVTALRM", 26);
+        defineDataProp(table, "SIGPROF", 27);
+        defineDataProp(table, "SIGWINCH", 28);
+        defineDataProp(table, "SIGIO", 29);
+        defineDataProp(table, "SIGPOLL", 29);
+        defineDataProp(table, "SIGPWR", 30);
+        defineDataProp(table, "SIGSYS", 31);
+        defineDataProp(table, "SIGLOST", 29);
+        defineDataProp(table, "SIGINFO", 29);
+        defineDataProp(table, "SIGCLD", 17);
+        defineDataProp(table, "SIGEMT", 7);
+        defineDataProp(table, "SIGBREAK", 21);
+        return objectFreeze(table);
+    })();
+    function childPlatformSignals() {
+        // Sec M1-residual: read ONLY the private frozen boot-time
+        // `osSignals` binding (eager factory: `node_compat.js` const;
+        // lazy group: destructured from frozen `coreDeps`). NEVER read
+        // the mutable os-constants container property, which guest
+        // code can replace.
+        if (typeof osSignals !== "undefined" && osSignals && typeof osSignals === "object") {
+            return osSignals;
+        }
+        return null;
+    }
+    function childKillPlatform() {
+        if (typeof procMeta !== "undefined" && procMeta && typeof procMeta.platform === "string") {
+            return procMeta.platform;
+        }
+        if (typeof osMeta !== "undefined" && osMeta && typeof osMeta.platform === "string") {
+            return osMeta.platform;
+        }
+        return "";
+    }
+    function normalizeChildKillSignal(signal) {
+        if (signal === undefined) return "SIGTERM";
+        const table = childPlatformSignals();
+        const isWin = childKillPlatform() === "win32";
+        if (typeof signal === "string") {
+            if (table !== null && hasOwn(table, signal)) return signal;
+            // On win32 Node's signal table omits the POSIX kill names;
+            // they remain valid kill targets there (SIGKILL etc.).
+            if (isWin && hasOwn(childKillPosixSignals, signal)) return signal;
+            // No platform table available (lazy group before node:os
+            // loads): fall back to the full POSIX/Windows union.
+            if (table === null && hasOwn(childKillPosixSignals, signal)) return signal;
+            throw makeNodeError(makeTypeError, "ERR_UNKNOWN_SIGNAL", signal.length > 16 ? "Unknown signal" : `Unknown signal: ${signal}`);
+        }
+        if (typeof signal === "number") {
+            // Reverse-map to the canonical name: platform table first,
+            // then the POSIX numbers (so 9 -> SIGKILL / 15 -> SIGTERM
+            // resolve on win32 too, where they are absent from
+            // os.constants.signals).
+            if (table !== null) {
+                const names = objectKeys(table);
+                for (let i = 0; i < names.length; i++) {
+                    if (table[names[i]] === signal) return names[i];
+                }
+            }
+            const posixNames = objectKeys(childKillPosixSignals);
+            for (let i = 0; i < posixNames.length; i++) {
+                if (childKillPosixSignals[posixNames[i]] === signal) return posixNames[i];
+            }
+            throw makeNodeError(makeTypeError, "ERR_UNKNOWN_SIGNAL", `Unknown signal: ${signal}`);
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `The "signal" argument must be of type string or number.${formatArgTypeReceived(signal)}`,
+        );
+    }
     function getChildId(child) {
         return weakMapGet(childHandleIds, child);
     }
@@ -324,10 +432,18 @@
             getChildState(this);
         }
 
-        kill(_signal) {
+        kill(signal) {
+            // Sec M1: validate/normalize BEFORE touching the host op;
+            // unknown signals throw ERR_UNKNOWN_SIGNAL and non-string/
+            // non-number signals throw ERR_INVALID_ARG_TYPE.
+            const canonical = normalizeChildKillSignal(signal);
             const id = getChildId(this);
             if (id === undefined || typeof host.childKill !== "function") return false;
-            const ok = host.childKill(id) !== false;
+            // Pass the normalized canonical name so the host can report
+            // it on Windows, where TerminateProcess exit statuses carry
+            // no OS signal. The Rust boundary re-validates the same
+            // allowlist (zero-allocation &'static str) as defence in depth.
+            const ok = host.childKill(id, canonical) !== false;
             if (ok) this.killed = true;
             return ok;
         }

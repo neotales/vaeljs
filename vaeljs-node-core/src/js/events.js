@@ -1133,8 +1133,76 @@
     const envSetAdd = fnCallBind(makeSet.prototype.add);
     const envSetHas = fnCallBind(makeSet.prototype.has);
     const envSetDelete = fnCallBind(makeSet.prototype.delete);
+    const envSetForEach = fnCallBind(makeSet.prototype.forEach);
     const envOverrides = new makeMap();
     const envDeleted = new makeSet();
+    // Windows environment keys are case-insensitive (Node/libuv preserve
+    // the first-written casing): the host store and the JS snapshot cache
+    // must agree on that, so get/set/has/delete/ownKeys all resolve keys
+    // case-insensitively when the platform is win32.
+    const envIsWin32 = procMeta.platform === "win32";
+    function envKeyEquals(a, b) {
+        return envIsWin32 ? stringToLowerCase(a) === stringToLowerCase(b) : a === b;
+    }
+    function envCacheActualKey(key) {
+        if (envCacheKeys === null) return undefined;
+        if (!envIsWin32) return hasOwn(envCache, key) ? key : undefined;
+        for (let i = 0; i < envCacheKeys.length; i++) {
+            if (envKeyEquals(envCacheKeys[i], key)) return envCacheKeys[i];
+        }
+        return undefined;
+    }
+    function envOverrideActualKey(key) {
+        if (!envIsWin32) return envMapHas(envOverrides, key) ? key : undefined;
+        let found = undefined;
+        envMapForEach(envOverrides, (_value, k) => {
+            if (found === undefined && envKeyEquals(k, key)) found = k;
+        });
+        return found;
+    }
+    function envOverrideHas(key) {
+        return envOverrideActualKey(key) !== undefined;
+    }
+    function envOverrideGet(key) {
+        const actual = envOverrideActualKey(key);
+        return actual === undefined ? undefined : envMapGet(envOverrides, actual);
+    }
+    function envOverrideDelete(key) {
+        const actual = envOverrideActualKey(key);
+        if (actual !== undefined) envMapDelete(envOverrides, actual);
+    }
+    function envOverrideSet(key, value) {
+        const actual = envOverrideActualKey(key);
+        envMapSet(envOverrides, actual === undefined ? key : actual, value);
+    }
+    function envDeletedHas(key) {
+        if (!envIsWin32) return envSetHas(envDeleted, key);
+        let found = false;
+        envSetForEach(envDeleted, (k) => {
+            if (envKeyEquals(k, key)) found = true;
+        });
+        return found;
+    }
+    function envDeletedDelete(key) {
+        if (!envIsWin32) {
+            envSetDelete(envDeleted, key);
+            return;
+        }
+        // ES2015 §23.2.3.6: Set.prototype.forEach permits safe deletion
+        // during iteration, so delete in place (no intermediate array
+        // whose indexed appends an Array.prototype[0] trap could hijack).
+        envSetForEach(envDeleted, (k) => {
+            if (envKeyEquals(k, key)) envSetDelete(envDeleted, k);
+        });
+    }
+    function envDeletedAdd(key) {
+        if (!envIsWin32) {
+            envSetAdd(envDeleted, key);
+            return;
+        }
+        envDeletedDelete(key);
+        envSetAdd(envDeleted, key);
+    }
     const hostProcessEnvGet = host.processEnvGet;
     const hostProcessEnvEntries = host.processEnvEntries;
     const hostProcessEnvSet = typeof host.processEnvSet === "function" ? host.processEnvSet : null;
@@ -1175,14 +1243,18 @@
     // returns undefined. Both mean the property is absent.
     function processEnvGet(key) {
         refreshEnvCache();
+        if (envIsWin32) {
+            const actual = envCacheActualKey(key);
+            return actual === undefined ? undefined : envCache[actual];
+        }
         return hasOwn(envCache, key) ? envCache[key] : undefined;
     }
 
     const processEnv = new Proxy(objectCreate(null), {
         get(_target, prop) {
             if (typeof prop === "symbol") return undefined;
-            if (envMapHas(envOverrides, prop)) return envMapGet(envOverrides, prop);
-            if (envSetHas(envDeleted, prop)) return undefined;
+            if (envOverrideHas(prop)) return envOverrideGet(prop);
+            if (envDeletedHas(prop)) return undefined;
             return processEnvGet(prop);
         },
         set(_target, prop, value) {
@@ -1194,8 +1266,8 @@
                 nextValue = stringSlice(nextValue, 0, nulAt);
             }
             if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
-                envSetDelete(envDeleted, prop);
-                envMapDelete(envOverrides, prop);
+                envDeletedDelete(prop);
+                envOverrideDelete(prop);
                 envJsVersion += 1;
                 return true;
             }
@@ -1228,34 +1300,34 @@
             // Prune no-op shadows (NPROC-10): an override equal to the host
             // value needs no tombstone or entry of its own.
             if (processEnvGet(prop) === nextValue) {
-                envMapDelete(envOverrides, prop);
-                envSetDelete(envDeleted, prop);
+                envOverrideDelete(prop);
+                envDeletedDelete(prop);
                 return true;
             }
-            envSetDelete(envDeleted, prop);
-            envMapSet(envOverrides, prop, nextValue);
+            envDeletedDelete(prop);
+            envOverrideSet(prop, nextValue);
             envJsVersion += 1;
             return true;
         },
         has(_target, prop) {
             if (typeof prop === "symbol") return false;
-            if (envMapHas(envOverrides, prop)) return true;
-            if (envSetHas(envDeleted, prop)) return false;
+            if (envOverrideHas(prop)) return true;
+            if (envDeletedHas(prop)) return false;
             return processEnvGet(prop) !== undefined;
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
             if (!isValidProcessEnvKey(prop)) return true;
             if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
-                envMapDelete(envOverrides, prop);
-                envSetDelete(envDeleted, prop);
+                envOverrideDelete(prop);
+                envDeletedDelete(prop);
                 envJsVersion += 1;
                 return true;
             }
-            envMapDelete(envOverrides, prop);
+            envOverrideDelete(prop);
             // Only tombstone keys the host actually provides (NPROC-10).
             if (processEnvGet(prop) !== undefined) {
-                envSetAdd(envDeleted, prop);
+                envDeletedAdd(prop);
             }
             envJsVersion += 1;
             return true;
@@ -1266,11 +1338,14 @@
             const seen = new makeSet();
             for (let i = 0; i < envCacheKeys.length; i++) {
                 const k = envCacheKeys[i];
-                if (envSetHas(envDeleted, k)) continue;
+                if (envDeletedHas(k)) continue;
                 bootSetAdd(seen, k);
                 arrayPushIntrinsic(keys, k);
             }
             envMapForEach(envOverrides, (_value, k) => {
+                // On Windows a differently-cased override for a host key was
+                // already emitted above under the host casing.
+                if (envIsWin32 && envCacheActualKey(k) !== undefined) return;
                 if (!bootSetHas(seen, k)) {
                     bootSetAdd(seen, k);
                     arrayPushIntrinsic(keys, k);
@@ -1281,9 +1356,9 @@
         getOwnPropertyDescriptor(_target, prop) {
             if (typeof prop === "symbol") return undefined;
             let value;
-            if (envMapHas(envOverrides, prop)) {
-                value = envMapGet(envOverrides, prop);
-            } else if (envSetHas(envDeleted, prop)) {
+            if (envOverrideHas(prop)) {
+                value = envOverrideGet(prop);
+            } else if (envDeletedHas(prop)) {
                 return undefined;
             } else {
                 value = processEnvGet(prop);
@@ -1312,15 +1387,19 @@
         const seen = new makeSet();
         for (let i = 0; i < envCacheKeys.length; i++) {
             const key = envCacheKeys[i];
-            if (!isOsProcessEnvKey(key) || envSetHas(envDeleted, key)) continue;
-            const value = envMapHas(envOverrides, key) ? envMapGet(envOverrides, key) : envCache[key];
+            if (!isOsProcessEnvKey(key) || envDeletedHas(key)) continue;
+            const value = envOverrideHas(key) ? envOverrideGet(key) : envCache[key];
             const text = stringCoerce(value);
             if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) continue;
             arrayPushIntrinsic(entries, [key, text]);
             bootSetAdd(seen, key);
         }
         envMapForEach(envOverrides, (value, key) => {
-            if (!isOsProcessEnvKey(key) || bootSetHas(seen, key) || envSetHas(envDeleted, key)) return;
+            if (envIsWin32) {
+                const actual = envCacheActualKey(key);
+                if (actual !== undefined && bootSetHas(seen, actual)) return;
+            }
+            if (!isOsProcessEnvKey(key) || bootSetHas(seen, key) || envDeletedHas(key)) return;
             const text = stringCoerce(value);
             if (reflectApplyIntrinsic(nativeStringIndexOf, text, ["\0"]) !== -1) return;
             arrayPushIntrinsic(entries, [key, text]);
@@ -1444,6 +1523,7 @@
         const termProgramVersion = env.TERM_PROGRAM_VERSION;
         const teamcityVersion = env.TEAMCITY_VERSION;
         const ciName = env.CI_NAME;
+        const wtSession = env.WT_SESSION;
         if (forceColor !== undefined) {
             if (forceColor === "" || forceColor === "1" || forceColor === "true") {
                 warnOnDeactivatedColors(nodeDisableColors, noColor);
@@ -1464,22 +1544,10 @@
             || termVal === "dumb") {
             return 1;
         }
-        if (procMeta.platform === "win32") {
-            if (ttyWindowsReleaseParts === null) {
-                let releaseStr = "";
-                try {
-                    releaseStr = typeof host.osRelease === "function" ? stringCoerce(host.osRelease()) : "";
-                } catch { releaseStr = ""; }
-                ttyWindowsReleaseParts = bootProtos.stringSplitIntrinsic(releaseStr, ".");
-            }
-            const major = numberCoerce(ttyWindowsReleaseParts[0]);
-            if (major >= 10) {
-                const build = numberCoerce(ttyWindowsReleaseParts[2]);
-                if (build >= 14931) return 24;
-                if (build >= 10586) return 8;
-            }
-            return 4;
-        }
+        // NOTE: the win32 build-based depth below is a fallback only. The
+        // env-driven checks (TMUX/CI/TERM_PROGRAM/COLORTERM/TERM) run first
+        // so an explicit TERM such as "xterm-256color" reports 256-color
+        // depth on Windows too, instead of the OS-build depth.
         if (tmux) {
             return 24;
         }
@@ -1528,6 +1596,24 @@
                     return 4;
                 }
             }
+        }
+        if (procMeta.platform === "win32") {
+            // Windows Terminal always supports truecolor.
+            if (wtSession) return 24;
+            if (ttyWindowsReleaseParts === null) {
+                let releaseStr = "";
+                try {
+                    releaseStr = typeof host.osRelease === "function" ? stringCoerce(host.osRelease()) : "";
+                } catch { releaseStr = ""; }
+                ttyWindowsReleaseParts = bootProtos.stringSplitIntrinsic(releaseStr, ".");
+            }
+            const major = numberCoerce(ttyWindowsReleaseParts[0]);
+            if (major >= 10) {
+                const build = numberCoerce(ttyWindowsReleaseParts[2]);
+                if (build >= 14931) return 24;
+                if (build >= 10586) return 8;
+            }
+            return 4;
         }
         if (colorterm) {
             return 4;
@@ -2580,7 +2666,7 @@
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
             if (typeof key !== "string") continue;
-            if (processEnvGet(key) === undefined && !envMapHas(envOverrides, key) && !envSetHas(envDeleted, key)) {
+            if (processEnvGet(key) === undefined && !envOverrideHas(key) && !envDeletedHas(key)) {
                 // Write to the private captured env store directly, not
                 // whatever object `processMod.env` currently references.
                 processEnv[key] = parsed[key];

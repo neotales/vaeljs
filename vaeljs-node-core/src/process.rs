@@ -316,15 +316,22 @@ pub fn ppid() -> u32 {
 /// With `mask = None` reads the current mask; with `Some(mask)` sets it
 /// (only permission bits, `mask & !0o777` is the caller's responsibility
 /// to strip — values above `0o777` are rejected) and returns the previous
-/// mask. Always returns `0` on Windows, matching Node.js.
+/// mask. Windows has no OS umask, so a process-wide virtual mask (default
+/// `0`) is stored atomically, matching Node.js `process.umask()` semantics
+/// there.
 ///
 /// # Errors
 ///
 /// Returns [`NodeCoreError::InvalidInput`] for masks with bits outside
-/// `0o777` on Unix.
+/// `0o777`.
 pub fn umask(mask: Option<u32>) -> Result<u32, NodeCoreError> {
     umask_for_role(false, mask)
 }
+
+/// Virtual Windows umask store (Windows has no OS file-mode mask). The
+/// default is `0`, matching Node.js on Windows.
+#[cfg(not(unix))]
+static VIRTUAL_UMASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Like [`umask`], but threads the caller's worker role through so a worker
 /// read never transiently mutates the process umask on platforms without a
@@ -341,8 +348,25 @@ pub fn umask_for_role(is_worker: bool, mask: Option<u32>) -> Result<u32, NodeCor
     }
     #[cfg(not(unix))]
     {
-        let _ = (is_worker, mask);
-        Ok(0)
+        if is_worker && mask.is_some() {
+            return Err(NodeCoreError::PermissionDenied {
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "workers cannot change the process umask",
+                ),
+            });
+        }
+        if let Some(m) = mask
+            && (m & !0o777) != 0
+        {
+            return Err(NodeCoreError::InvalidInput {
+                reason: "umask must only contain permission bits (0o000..=0o777)",
+            });
+        }
+        match mask {
+            Some(m) => Ok(VIRTUAL_UMASK.swap(m & 0o777, std::sync::atomic::Ordering::AcqRel)),
+            None => Ok(VIRTUAL_UMASK.load(std::sync::atomic::Ordering::Acquire)),
+        }
     }
 }
 
@@ -409,6 +433,15 @@ fn kill_windows(pid_or_pgid: i32, signal: i32) -> Result<(), NodeCoreError> {
         }
     };
     vaeljs_std::os::signals::send(pid_or_pgid as u32, target).map_err(|err| match err {
+        // Windows `OpenProcess` on a nonexistent pid fails with
+        // `ERROR_INVALID_PARAMETER` (87); libuv/Node report that as ESRCH.
+        vaeljs_std::os::signals::SignalError::System(source)
+            if source.raw_os_error() == Some(87) =>
+        {
+            NodeCoreError::NotFound {
+                source: std::io::Error::from_raw_os_error(3),
+            }
+        }
         vaeljs_std::os::signals::SignalError::System(source) => map_io_error("send signal", source),
         vaeljs_std::os::signals::SignalError::OutOfRange(reason) => NodeCoreError::Io {
             context: "send signal",

@@ -890,6 +890,13 @@ where
         drop(reservation);
         return Err(WorkerBridgeError::Spawn(WorkerSpawnError::DepthExceeded));
     }
+    // Prime the cached main-thread umask snapshot before the worker starts
+    // so a worker 0-arg `process.umask()` read on macOS/BSD (no read-only
+    // probe) returns the snapshot instead of failing. Only main-thread
+    // spawns (`depth == 1`) prime it, after the depth/budget checks.
+    if depth == 1 {
+        let _ = vaeljs_node_core::process::umask_for_role(false, None);
+    }
     let (worker_port, parent_port) = group.create_message_channel();
     let environment = group.clone_snapshot();
     let commands = WorkerCommandQueue::new();

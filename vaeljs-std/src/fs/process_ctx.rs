@@ -42,15 +42,22 @@ impl ProcessFsContext {
             if let Some(mask) = mask {
                 // RawMode is u16 on macOS and u32 on Linux.
                 #[allow(clippy::unnecessary_cast)]
-                return Ok(rustix::process::umask(Mode::from_bits_retain(
-                    mask as rustix::fs::RawMode,
-                ))
-                .bits() as u32);
+                let prev =
+                    rustix::process::umask(Mode::from_bits_retain(mask as rustix::fs::RawMode))
+                        .bits() as u32;
+                // Keep the `unix::user` cache (used by
+                // `node:process.umask()`) in sync with this mutation.
+                #[cfg(all(unix, feature = "unix"))]
+                crate::unix::user::note_umask_cache(mask);
+                return Ok(prev);
             }
             let old = rustix::process::umask(Mode::from_bits_retain(0o777));
             rustix::process::umask(old);
             #[allow(clippy::unnecessary_cast)]
-            Ok(old.bits() as u32)
+            let current = old.bits() as u32;
+            #[cfg(all(unix, feature = "unix"))]
+            crate::unix::user::note_umask_cache(current);
+            Ok(current)
         }
         #[cfg(not(unix))]
         Err(FsError::unsupported("process mask"))

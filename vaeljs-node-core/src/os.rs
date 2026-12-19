@@ -484,6 +484,20 @@ pub fn loadavg() -> [f64; 3] {
     [0.0, 0.0, 0.0]
 }
 
+/// Maps a priority-query OS error: Windows `OpenProcess` on a nonexistent
+/// pid surfaces `ERROR_INVALID_PARAMETER` (87), which libuv/Node report as
+/// ESRCH, so it becomes [`NodeCoreError::NotFound`] carrying the ESRCH
+/// errno (`3`) the JS layer translates to `ERR_SYSTEM_ERROR`.
+fn map_priority_system_error(context: &'static str, source: std::io::Error) -> NodeCoreError {
+    #[cfg(windows)]
+    if source.raw_os_error() == Some(87) {
+        return NodeCoreError::NotFound {
+            source: std::io::Error::from_raw_os_error(3),
+        };
+    }
+    NodeCoreError::Io { context, source }
+}
+
 /// Returns the scheduling priority of `pid` (`0` = current process),
 /// matching Node.js `os.getPriority()`.
 ///
@@ -495,10 +509,9 @@ pub fn get_priority(pid: i32) -> Result<i32, NodeCoreError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         vaeljs_std::os::sysinfo::get_priority(pid).map_err(|err| match err {
-            vaeljs_std::os::sysinfo::SysInfoError::System(source) => NodeCoreError::Io {
-                context: "get process priority",
-                source,
-            },
+            vaeljs_std::os::sysinfo::SysInfoError::System(source) => {
+                map_priority_system_error("get process priority", source)
+            }
             vaeljs_std::os::sysinfo::SysInfoError::Unsupported => NodeCoreError::Unavailable {
                 reason: "os.getPriority is not supported on this platform",
             },
@@ -527,10 +540,9 @@ pub fn set_priority(pid: i32, priority: i32) -> Result<(), NodeCoreError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         vaeljs_std::os::sysinfo::set_priority(pid, priority).map_err(|err| match err {
-            vaeljs_std::os::sysinfo::SysInfoError::System(source) => NodeCoreError::Io {
-                context: "set process priority",
-                source,
-            },
+            vaeljs_std::os::sysinfo::SysInfoError::System(source) => {
+                map_priority_system_error("set process priority", source)
+            }
             vaeljs_std::os::sysinfo::SysInfoError::Unsupported => NodeCoreError::Unavailable {
                 reason: "os.setPriority is not supported on this platform",
             },

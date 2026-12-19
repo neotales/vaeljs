@@ -34,6 +34,69 @@ const READ_CHUNK: usize = 16 * 1024;
 /// `LiveChild::close_pipes`, well before this deadline.
 const MAX_BACKPRESSURE_STALL: Duration = Duration::from_secs(2);
 
+/// Error code rejected by [`canonical_kill_signal`] for unknown names.
+pub(crate) const ERR_UNKNOWN_SIGNAL: &str = "ERR_UNKNOWN_SIGNAL";
+
+/// Maps a requested kill signal to its canonical `&'static str` name.
+///
+/// Zero heap allocation: the allowlist is a fixed table of string
+/// literals covering every standard Node signal name (Linux, BSD, and
+/// Windows tables unioned), and the returned name is one of those
+/// literals. `None` (no signal requested) defaults to `"SIGTERM"`,
+/// matching Node's `child.kill()` default. Unknown names are rejected
+/// with [`ERR_UNKNOWN_SIGNAL`] at this Rust boundary as defence in
+/// depth behind the JS validation in `child_process.js`.
+pub(crate) fn canonical_kill_signal(signal: Option<&str>) -> Result<&'static str, &'static str> {
+    const SIGNALS: &[&str] = &[
+        "SIGHUP",
+        "SIGINT",
+        "SIGQUIT",
+        "SIGILL",
+        "SIGTRAP",
+        "SIGABRT",
+        "SIGIOT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGKILL",
+        "SIGUSR1",
+        "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGCHLD",
+        "SIGCLD",
+        "SIGSTKFLT",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGURG",
+        "SIGXCPU",
+        "SIGXFSZ",
+        "SIGVTALRM",
+        "SIGPROF",
+        "SIGWINCH",
+        "SIGIO",
+        "SIGPOLL",
+        "SIGLOST",
+        "SIGPWR",
+        "SIGSYS",
+        "SIGINFO",
+        "SIGEMT",
+        "SIGBREAK",
+    ];
+    match signal {
+        None => Ok("SIGTERM"),
+        Some(name) => SIGNALS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == name)
+            .ok_or(ERR_UNKNOWN_SIGNAL),
+    }
+}
+
 /// Successful streaming spawn handle.
 pub(crate) struct SpawnStart {
     pub id: u32,
@@ -341,6 +404,11 @@ pub(crate) struct LiveChild {
     exit: Arc<ExitSlot>,
     kill_flag: AtomicBool,
     killed: AtomicBool,
+    /// Requested kill signal (first kill wins). On Windows a host kill is
+    /// `TerminateProcess`, whose exit status carries no OS signal, so the
+    /// exit reports this recorded signal with a `null` code — matching
+    /// Node.js on Windows (`code: null, signal: killSignal`).
+    kill_signal: Mutex<Option<&'static str>>,
     cancel: Arc<Notify>,
     overflow: AtomicBool,
     /// NCP-19: `unref()`ed children are detached on shutdown, not killed.
@@ -348,6 +416,68 @@ pub(crate) struct LiveChild {
 }
 
 impl LiveChild {
+    /// Records the first successful kill signal; later kill requests
+    /// keep the originally reported signal (the one that terminated the
+    /// child). Zero allocation: canonical names are `&'static str`.
+    fn record_kill_signal(&self, signal: &'static str) {
+        let mut guard = self
+            .kill_signal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if guard.is_none() {
+            *guard = Some(signal);
+        }
+    }
+
+    fn kill_signal_snapshot(&self) -> Option<&'static str> {
+        *self
+            .kill_signal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Delivers a kill to a LIVE child and, only on success, records
+    /// the canonical signal (first successful kill wins).
+    ///
+    /// Coordinates with the waiter under the child mutex: a child that
+    /// already exited is detected via `try_wait()` first and its exit
+    /// is recorded WITHOUT the new signal; the signal is recorded only
+    /// after `start_kill()` returns `Ok(())` on a still-live child.
+    /// Returns `true` iff the kill was delivered to a live child.
+    fn deliver_kill(&self, canonical: &'static str) -> bool {
+        let mut guard = self.child.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(proc) = guard.as_mut() else {
+            return false;
+        };
+        match proc.try_wait() {
+            Ok(Some(status)) => {
+                // Already exited (possibly raced a natural exit): never
+                // attribute the new signal to this exit.
+                let overflow = self.overflow.load(Ordering::Acquire);
+                let recorded = self.kill_signal_snapshot();
+                drop(guard.take());
+                drop(guard);
+                self.exit
+                    .record(wait_from_status(status, overflow, recorded));
+                false
+            }
+            Ok(None) => {
+                if proc.start_kill().is_ok() {
+                    self.record_kill_signal(canonical);
+                    // Rev #1: set `kill_flag` while still holding the
+                    // child lock, immediately after delivery, so the
+                    // waiter can never preempt this kill with SIGKILL
+                    // between the flag store and the kill itself.
+                    self.kill_flag.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Take the process out of the mutex. Poisoned locks are recovered so a
     /// child is never abandoned inside a poisoned guard.
     fn take_child(&self) -> Option<Child> {
@@ -406,12 +536,37 @@ impl LiveChild {
         let Some(mut child) = self.take_child() else {
             return;
         };
-        let _ = child.start_kill();
+        // Sec L2: check for an already-exited child first — a natural
+        // exit is NEVER attributed the SIGKILL below.
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let overflow = self.overflow.load(Ordering::Acquire);
+                self.exit.record(wait_from_status(
+                    status,
+                    overflow,
+                    self.kill_signal_snapshot(),
+                ));
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.exit.record(wait_io_error());
+                return;
+            }
+        }
+        // Record SIGKILL only after a successful kill of a live child.
+        if child.start_kill().is_ok() {
+            self.record_kill_signal("SIGKILL");
+        }
         let overflow = self.overflow.load(Ordering::Acquire);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    self.exit.record(wait_from_status(status, overflow));
+                    self.exit.record(wait_from_status(
+                        status,
+                        overflow,
+                        self.kill_signal_snapshot(),
+                    ));
                     return;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -570,6 +725,7 @@ impl NodeChildTable {
             exit: Arc::new(ExitSlot::new()),
             kill_flag: AtomicBool::new(false),
             killed: AtomicBool::new(false),
+            kill_signal: Mutex::new(None),
             cancel: Arc::new(Notify::new()),
             overflow: AtomicBool::new(false),
             unref: AtomicBool::new(false),
@@ -590,28 +746,29 @@ impl NodeChildTable {
         self.children.get(&id).cloned()
     }
 
-    pub(crate) fn kill(&self, id: u32) -> bool {
+    pub(crate) fn kill(&self, id: u32, signal: Option<&str>) -> Result<bool, &'static str> {
+        // Sec M1: canonicalize through the zero-allocation allowlist
+        // first; unknown names reject with ERR_UNKNOWN_SIGNAL here too.
+        let canonical = canonical_kill_signal(signal)?;
         let Some(child) = self.children.get(&id) else {
-            return false;
+            return Ok(false);
         };
         if child.exit.is_done() {
-            return false;
+            return Ok(false);
         }
+        // Rev #1: deliver FIRST. `deliver_kill` locks the child, checks
+        // `try_wait()`, kills, records `Some(canonical)`, and sets
+        // `kill_flag` while holding the lock — setting `kill_flag`
+        // before it would let the waiter preempt `SIGTERM` with
+        // `SIGKILL` (or take the child so this kill returns `false`).
+        // R3-H1/Sec L2: the signal is recorded only if start_kill
+        // succeeds on a still-live child (never for an exited child).
+        let delivered = child.deliver_kill(canonical);
         child.killed.store(true, Ordering::Release);
-        child.kill_flag.store(true, Ordering::Release);
         child.cancel.notify_waiters();
         // R8: wake backpressured readers immediately (0 ms).
         child.close_pipes();
-        // R3-H1: deliver the kill signal synchronously when the process
-        // is still present, instead of relying solely on the waiter
-        // task noticing the flag (which a racing detach could beat).
-        {
-            let mut guard = child.child.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(proc) = guard.as_mut() {
-                let _ = proc.start_kill();
-            }
-        }
-        true
+        Ok(delivered)
     }
 
     pub(crate) fn release(&mut self, id: u32) {
@@ -803,16 +960,12 @@ fn spawn_reader(
                             // Kill synchronously NOW (same rationale as
                             // Lite): dropping this reader must not let the
                             // child EPIPE-exit before the waiter acts.
+                            // Sec L2: the signal is recorded only by a
+                            // successful deliver to a live child.
                             child.killed.store(true, Ordering::Release);
                             child.kill_flag.store(true, Ordering::Release);
                             child.cancel.notify_waiters();
-                            {
-                                let mut guard =
-                                    child.child.lock().unwrap_or_else(|err| err.into_inner());
-                                if let Some(proc) = guard.as_mut() {
-                                    let _ = proc.start_kill();
-                                }
-                            }
+                            child.deliver_kill("SIGKILL");
                             // R8: close the SIBLING pipe too, so its
                             // reader never stays parked backpressured on
                             // a dead child (then flag this pipe overflow).
@@ -854,6 +1007,10 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                 child.kill_flag.store(true, Ordering::Release);
                 // R8: timeout teardown wakes backpressured readers now.
                 child.close_pipes();
+                // Sec L2: deliver under the child mutex; SIGKILL is
+                // recorded only on a successful kill of a live child
+                // (a first successful user kill already recorded wins).
+                child.deliver_kill("SIGKILL");
             }
             let kill = child.kill_flag.load(Ordering::Acquire);
             if kill {
@@ -865,18 +1022,31 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                 let mut guard = child.child.lock().unwrap_or_else(|err| err.into_inner());
                 let waited = match guard.as_mut() {
                     Some(proc) => {
-                        if kill {
-                            let _ = proc.start_kill();
+                        // Sec L2: observe a natural exit BEFORE any
+                        // kill delivery under this same lock hold, so a
+                        // kill flag racing natural exit never masks it.
+                        match proc.try_wait() {
+                            Ok(Some(status)) => Ok(Some(status)),
+                            Ok(None) => {
+                                if kill && proc.start_kill().is_ok() {
+                                    // Timeout kills reach here with no
+                                    // recorded signal yet; SIGKILL is
+                                    // the timeout signal (first wins).
+                                    child.record_kill_signal("SIGKILL");
+                                }
+                                proc.try_wait()
+                            }
+                            Err(err) => Err(err),
                         }
-                        proc.try_wait()
                     }
                     None => return,
                 };
                 match waited {
                     Ok(Some(status)) => {
                         let overflow = child.overflow.load(Ordering::Acquire);
+                        let kill_signal = child.kill_signal_snapshot();
                         drop(guard.take());
-                        Some(Ok(wait_from_status(status, overflow)))
+                        Some(Ok(wait_from_status(status, overflow, kill_signal)))
                     }
                     Ok(None) => None,
                     Err(_) => Some(Err(())),
@@ -900,6 +1070,7 @@ fn spawn_waiter(child: Arc<LiveChild>, timeout_ms: Option<u64>) {
                     _ = tokio::time::sleep_until(at) => {
                         child.killed.store(true, Ordering::Release);
                         child.kill_flag.store(true, Ordering::Release);
+                        child.deliver_kill("SIGKILL");
                         // R8: timeout teardown wakes backpressured readers.
                         child.close_pipes();
                     }
@@ -924,18 +1095,41 @@ fn wait_io_error() -> WaitResult {
     }
 }
 
-fn wait_from_status(status: ExitStatus, overflow: bool) -> WaitResult {
+fn wait_from_status(
+    status: ExitStatus,
+    overflow: bool,
+    kill_signal: Option<&'static str>,
+) -> WaitResult {
+    let extracted = extract_signal(&status);
+    // Windows: a host kill is `TerminateProcess(handle, 1)`, so the
+    // status carries exit code 1 and no OS signal. ONLY then (recorded
+    // signal AND code == Some(1)) does Node report `code: null` with
+    // the requested signal; a natural exit (0, 42, ...) is never masked.
+    #[cfg(windows)]
+    if extracted.is_none()
+        && status.code() == Some(1)
+        && let Some(signal) = kill_signal
+    {
+        return WaitResult {
+            status: None,
+            signal: Some(signal.to_owned()),
+            error_code: overflow.then_some("ERR_CHILD_PROCESS_STDIO_MAXBUFFER"),
+            error_message: overflow.then(|| "child stdio exceeded maxBuffer".to_owned()),
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = &kill_signal;
     if overflow {
         WaitResult {
             status: status.code(),
-            signal: extract_signal(&status),
+            signal: extracted,
             error_code: Some("ERR_CHILD_PROCESS_STDIO_MAXBUFFER"),
             error_message: Some("child stdio exceeded maxBuffer".to_owned()),
         }
     } else {
         WaitResult {
             status: status.code(),
-            signal: extract_signal(&status),
+            signal: extracted,
             error_code: None,
             error_message: None,
         }

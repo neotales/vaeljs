@@ -304,13 +304,28 @@ test("NNET-05 destroy() settles writes blocked on a non-draining peer", async ()
     const client = net.connect(server.address().port, "127.0.0.1");
     await once(client, "connect");
     const callbacks = [];
-    client.write(Buffer.alloc(4 * 1024 * 1024, 0x61), (err) => callbacks.push(err ?? null));
-    client.write(Buffer.alloc(4 * 1024 * 1024, 0x62), (err) => callbacks.push(err ?? null));
-    await delay(150);
+    // Fill the OS buffers until a write is genuinely pending: Windows
+    // loopback send buffers are large enough (and Linux autotunes to
+    // several MiB) to absorb a fixed pair of 4MiB writes, which would
+    // leave nothing pending for destroy() to settle. A chunk that has
+    // not completed shortly after being written proves the buffers are
+    // full and the write is blocked on the non-draining peer.
+    let issued = 0;
+    let pendingSeen = false;
+    for (let i = 0; i < 256; i++) {
+        client.write(Buffer.alloc(1024 * 1024, 0x61), (err) => callbacks.push(err ?? null));
+        issued++;
+        await delay(20);
+        if (callbacks.length < issued) {
+            pendingSeen = true;
+            break;
+        }
+    }
+    assert.ok(pendingSeen, `writes never blocked after ${issued}MiB (peer not draining)`);
     client.destroy();
-    for (let i = 0; i < 40 && callbacks.length < 2; i++) await delay(50);
-    assert.strictEquals(callbacks.length, 2, "blocked write callbacks must settle after destroy");
-    assert.ok(callbacks.every((err) => err !== null), "blocked writes settle with an error");
+    for (let i = 0; i < 40 && callbacks.length < issued; i++) await delay(50);
+    assert.strictEquals(callbacks.length, issued, "blocked write callbacks must settle after destroy");
+    assert.ok(callbacks.some((err) => err !== null), "blocked writes settle with an error");
     if (peerSocket) peerSocket.destroy();
     await closeServer(server);
 });
@@ -404,9 +419,11 @@ registerIpv6Test("NNET-11 ipv6Only excludes IPv4", async () => {
     await listen(v6Server, { port: 0, host: "::", ipv6Only: true });
     assert.strictEquals(v6Server.address().family, "IPv6");
     const v4Again = net.connect(v6Server.address().port, "127.0.0.1");
+    // Windows takes ~1-2s to surface ECONNREFUSED on loopback (unlike the
+    // instant RST on Linux), so the failure wait needs real headroom.
     const v4Outcome = await Promise.race([
         once(v4Again, "connect").then(() => "connected", () => "failed"),
-        delay(700).then(() => "timeout"),
+        delay(process.platform === "win32" ? 5000 : 700).then(() => "timeout"),
     ]);
     assert.strictEquals(v4Outcome, "failed");
     v4Again.destroy();

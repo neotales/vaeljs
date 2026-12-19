@@ -769,6 +769,14 @@ fn spawn_worker_inner(
     // Reserve the worker slot before allocating any transport state so a
     // rejected spawn never leaves unreachable port records behind.
     let reservation = budget.reserve()?;
+    // Prime the cached main-thread umask snapshot before the worker starts
+    // so a worker 0-arg `process.umask()` read on macOS/BSD (no read-only
+    // probe) returns the snapshot instead of failing. Only main-thread
+    // spawns (`depth == 1`) prime it, after the depth/budget checks;
+    // nested spawns must not re-snapshot.
+    if options.depth == 1 {
+        let _ = vaeljs_node_core::process::umask_for_role(false, None);
+    }
     let (worker_endpoint, parent_endpoint) = group.create_message_channel();
     let delivery = WorkerDelivery::new();
     let shared = Arc::new(WorkerShared::default());

@@ -514,10 +514,16 @@ pub fn spawn_sync_with_budget(
     let mut exit_status: Option<ExitStatus> = None;
     let mut wait_error: Option<io::Error> = None;
 
+    // Sec L2 (sync): `killed_by_host` is set ONLY when `child.kill()`
+    // actually succeeded on a live child inside `wait_with_timeout`;
+    // the Windows signal synthesis below keys off this flag (captured
+    // here, never re-reading `budget_exceeded` after stream collect).
+    let mut killed_by_host = false;
     match wait_with_timeout(&mut child, opts.timeout_ms, &budget_exceeded) {
-        Ok((status, did_timeout)) => {
+        Ok((status, did_timeout, did_kill)) => {
             exit_status = Some(status);
             timed_out = did_timeout;
+            killed_by_host = did_kill;
         }
         Err(err) => {
             let _ = child.kill();
@@ -608,10 +614,26 @@ pub fn spawn_sync_with_budget(
         source: None,
     })?;
 
+    // Windows: a host kill (timeout / shared-budget overflow) is
+    // `TerminateProcess(handle, 1)`, whose status carries exit code 1
+    // and no OS signal. Only a kill that actually succeeded on a live
+    // child (`killed_by_host`) with exit code 1 is reported as
+    // `status: null` with SIGTERM; a natural exit is never masked.
+    #[cfg(windows)]
+    let (sync_status, sync_signal) = if killed_by_host && exit_status.code() == Some(1) {
+        (None, Some("SIGTERM".to_owned()))
+    } else {
+        (exit_status.code(), extract_signal(&exit_status))
+    };
+    #[cfg(not(windows))]
+    let (sync_status, sync_signal) = (exit_status.code(), extract_signal(&exit_status));
+    #[cfg(not(windows))]
+    let _ = killed_by_host;
+
     Ok((
         SpawnOutput {
-            status: exit_status.code(),
-            signal: extract_signal(&exit_status),
+            status: sync_status,
+            signal: sync_signal,
             stdout,
             stderr,
             timed_out,
@@ -1255,7 +1277,7 @@ fn wait_with_timeout(
     child: &mut Child,
     timeout_ms: Option<u64>,
     kill_flag: &AtomicBool,
-) -> io::Result<(ExitStatus, bool)> {
+) -> io::Result<(ExitStatus, bool, bool)> {
     // NCP-15 defence in depth: `Some(0)` means "no timeout" (Node treats
     // `timeout <= 0` as unset), never an already-expired deadline.
     let deadline = match timeout_ms.filter(|ms| *ms > 0) {
@@ -1275,22 +1297,22 @@ fn wait_with_timeout(
 
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok((status, false));
+            return Ok((status, false, false));
         }
 
         // Shared-budget exhaustion kills the child immediately instead of
         // letting it keep producing unretained output.
         if kill_flag.load(Ordering::Acquire) {
-            let _ = child.kill();
+            let killed_by_host = child.kill().is_ok();
             let status = child.wait()?;
-            return Ok((status, false));
+            return Ok((status, false, killed_by_host));
         }
 
         let now = Instant::now();
         if deadline.is_some_and(|at| now >= at) {
-            let _ = child.kill();
+            let killed_by_host = child.kill().is_ok();
             let status = child.wait()?;
-            return Ok((status, true));
+            return Ok((status, true, killed_by_host));
         }
 
         let sleep = match deadline {

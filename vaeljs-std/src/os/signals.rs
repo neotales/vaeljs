@@ -1511,6 +1511,18 @@ mod platform {
         }
     }
 
+    /// `OpenProcess` failure mapping: a nonexistent pid fails with
+    /// `ERROR_INVALID_PARAMETER` (87), which libuv/Node report as ESRCH
+    /// (errno `3`).
+    fn open_process_error() -> SignalError {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(87) {
+            SignalError::System(std::io::Error::from_raw_os_error(3))
+        } else {
+            SignalError::System(err)
+        }
+    }
+
     pub(super) fn send(pid: u32, target: SignalSendTarget) -> Result<(), SignalError> {
         let action = match target {
             SignalSendTarget::Number(0) => None,
@@ -1534,7 +1546,7 @@ mod platform {
                 // and RAII `HandleGuard`.
                 let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
                 if handle.is_null() {
-                    return Err(SignalError::System(std::io::Error::last_os_error()));
+                    return Err(open_process_error());
                 }
                 let _guard = HandleGuard(handle);
                 let mut exit_code: u32 = 0;
@@ -1554,7 +1566,7 @@ mod platform {
                 // SAFETY: `OpenProcess` with `PROCESS_TERMINATE` and RAII `HandleGuard`.
                 let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
                 if handle.is_null() {
-                    return Err(SignalError::System(std::io::Error::last_os_error()));
+                    return Err(open_process_error());
                 }
                 let _guard = HandleGuard(handle);
                 // SAFETY: `handle` is a valid `PROCESS_TERMINATE` handle.

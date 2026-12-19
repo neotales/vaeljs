@@ -295,26 +295,28 @@ test("NTIM-08 clear releases callback/args; NTIM-15 throwing interval keeps tick
     process.removeListener("uncaughtException", onUncaught);
     assert.ok(ticks >= 3, `throwing interval stopped early (ticks=${ticks})`);
     assert.ok(uncaught.includes("boom-tick"), `expected uncaughtException routing, got ${JSON.stringify(uncaught)}`);
-    // Period drift (REV-8): 50ms interval with 25ms busy callback =>
-    // ~50ms period (next tick pre-scheduled BEFORE the callback), not
-    // ~75ms. 5 ticks => ~250ms + final busy callback (~275ms); a
-    // drifted schedule would take ~375ms. The <320ms threshold
-    // discriminates the two with CI jitter margin.
+    // Period drift (REV-8): 60ms interval with 40ms busy callback =>
+    // ~60ms period (next tick pre-scheduled BEFORE the callback), not
+    // ~100ms. 5 ticks => ~300ms + final busy callback (~340ms); a
+    // drifted schedule would take ~540ms. Windows rounds sleeps up to
+    // its 15.6ms timer granularity, so a non-drifting run lands around
+    // 340-365ms there while drifting still exceeds 500ms; the <450ms
+    // threshold discriminates the two on every platform.
     let driftTicks = 0;
     const started = Date.now();
     await new Promise((resolve) => {
         const div = cbSetInterval(() => {
-            const end = Date.now() + 25;
+            const end = Date.now() + 40;
             while (Date.now() < end) { /* busy callback */ }
             if (++driftTicks >= 5) {
                 cbClearInterval(div);
                 resolve();
             }
-        }, 50);
+        }, 60);
     });
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 320, `interval drifted: 5 ticks took ${elapsed}ms (expected ~250-275ms, drifted ~375ms+)`);
-    assert.ok(elapsed >= 200, `interval fired too fast (${elapsed}ms for 5x50ms ticks)`);
+    assert.ok(elapsed < 450, `interval drifted: 5 ticks took ${elapsed}ms (expected ~340-365ms, drifted ~540ms+)`);
+    assert.ok(elapsed >= 240, `interval fired too fast (${elapsed}ms for 5x60ms ticks)`);
 });
 
 // ---------------------------------------------------------------- NTIM-05/11/10
@@ -508,8 +510,12 @@ test("NCP-04/09/13/18 child ids are private; unread streams still close and rele
     const { file: spamFile } = tempScript("spam.mjs", `import process from "node:process";\nprocess.stdout.write("y".repeat(20000));\n`);
     // Fast native writer on Unix keeps this loop well inside test timeouts;
     // the point is >256 sequential unread children (the old bricking cap).
-    const spamCmd = isWin ? process.execPath : "/bin/dd";
-    const spamArgs = isWin ? [spamFile] : ["if=/dev/zero", "bs=1024", "count=20"];
+    // On Windows, spawning this engine 270 times blows the harness
+    // per-test timeout (each self-spawn costs a full engine startup), so
+    // use cmd.exe as the fast native writer (the /bin/dd equivalent):
+    // it emits ~6KB of unread stdout and exits immediately.
+    const spamCmd = isWin ? (process.env.ComSpec || "cmd.exe") : "/bin/dd";
+    const spamArgs = isWin ? ["/d", "/s", "/c", `echo ${"y".repeat(6000)}`] : ["if=/dev/zero", "bs=1024", "count=20"];
     // REV-7: every sequential unread child must close cleanly with
     // code 0. Resolving on 'error' would mask EMFILE slot leaks (the
     // exact regression this loop exists to catch), so reject instead.
@@ -1174,6 +1180,13 @@ test("R6-L1 setImmediate append ignores an Array.prototype[0] setter and never e
     let setterCalls = 0;
     let leaked = null;
     let fired = false;
+    // The trap is installed IMMEDIATELY before setImmediate(...) and
+    // removed IMMEDIATELY after it returns (before any await/poll), and
+    // the setter counts UNCONDITIONALLY: if the synchronous append
+    // inside setImmediate ever [[Set]]s index 0, this fails at once.
+    // (Counting only during a later sleep/poll window would let
+    // unrelated arr[0] writes be blamed on the immediate queue — and
+    // a shape filter would make the test vacuous.)
     Object.defineProperty(Array.prototype, "0", {
         configurable: true,
         set(v) {
@@ -1189,10 +1202,6 @@ test("R6-L1 setImmediate append ignores an Array.prototype[0] setter and never e
         cbSetImmediate(() => {
             fired = true;
         });
-        await sleep(120);
-        assert.strictEqual(fired, true, "setImmediate must fire despite the Array.prototype[0] setter");
-        assert.strictEqual(setterCalls, 0, `Array.prototype[0] setter must not be triggered by setImmediate (called ${setterCalls}x)`);
-        assert.strictEqual(leaked, null, "Array.prototype[0] setter must never receive the internal immediate record");
     } finally {
         if (originalDescriptor) {
             Object.defineProperty(Array.prototype, "0", originalDescriptor);
@@ -1200,13 +1209,98 @@ test("R6-L1 setImmediate append ignores an Array.prototype[0] setter and never e
             Reflect.deleteProperty(Array.prototype, "0");
         }
     }
+    assert.strictEqual(setterCalls, 0, `Array.prototype[0] setter must not be triggered by setImmediate (called ${setterCalls}x)`);
+    assert.strictEqual(leaked, null, "Array.prototype[0] setter must never receive the internal immediate record");
+    // Poll (2s budget) AFTER removing the trap so slow Windows V8
+    // timers never flake the fired assertion.
+    for (let i = 0; i < 200 && !fired; i++) await sleep(10);
+    assert.strictEqual(fired, true, "setImmediate must fire despite the Array.prototype[0] setter");
     // Queue not wedged: a second immediate fires exactly once.
     let fired2 = false;
     cbSetImmediate(() => {
         fired2 = true;
     });
-    await sleep(120);
+    for (let i = 0; i < 200 && !fired2; i++) await sleep(10);
     assert.strictEqual(fired2, true, "immediate queue wedged after Array.prototype[0]-setter immediate");
+});
+
+// ------------------------------------------------------- Sec M1 / Rev #2
+test("R2 child.kill validates signals: unknown names/numbers throw ERR_UNKNOWN_SIGNAL, bad types throw ERR_INVALID_ARG_TYPE, numeric 9/15 kill", async () => {
+    async function spawnSleeper() {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+        const closed = new Promise((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", (code, signal) => resolve({ code, signal }));
+        });
+        cbSetTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 15000).unref();
+        return { child, closed };
+    }
+    function expectThrow(fn, code) {
+        let err;
+        try {
+            fn();
+        } catch (e) {
+            err = e;
+        }
+        assert.ok(err, `expected ${code}, but no error was thrown`);
+        assert.strictEqual(err.code, code, `expected ${code}, got ${err.code} (${err.message})`);
+    }
+    // Invalid signals throw synchronously and leave the child alive.
+    {
+        const { child, closed } = await spawnSleeper();
+        expectThrow(() => child.kill("SIG_BOGUS_NOPE"), "ERR_UNKNOWN_SIGNAL");
+        expectThrow(() => child.kill("BOGUS"), "ERR_UNKNOWN_SIGNAL");
+        assert.throws(
+            () => child.kill("X".repeat(100)),
+            (e) => e.code === "ERR_UNKNOWN_SIGNAL" && String(e.message).length <= 32,
+            "long unknown signal must throw ERR_UNKNOWN_SIGNAL with a capped message",
+        );
+        expectThrow(() => child.kill(9999), "ERR_UNKNOWN_SIGNAL");
+        expectThrow(() => child.kill(0), "ERR_UNKNOWN_SIGNAL");
+        expectThrow(() => child.kill(null), "ERR_INVALID_ARG_TYPE");
+        expectThrow(() => child.kill({}), "ERR_INVALID_ARG_TYPE");
+        expectThrow(() => child.kill(true), "ERR_INVALID_ARG_TYPE");
+        assert.strictEqual(child.killed, false, "rejected kills must not mark the child killed");
+        assert.strictEqual(child.exitCode, null, "child must still be running after rejected kills");
+        assert.strictEqual(child.kill("SIGKILL"), true, "valid SIGKILL kill must succeed");
+        const { code, signal } = await closed;
+        assert.strictEqual(code, null, `SIGKILL close code must be null, got ${code}`);
+        assert.strictEqual(signal, "SIGKILL", `SIGKILL close signal must be SIGKILL, got ${signal}`);
+    }
+    // Numeric signals map to their canonical names (9 = SIGKILL).
+    {
+        const { child, closed } = await spawnSleeper();
+        assert.strictEqual(child.kill(9), true, "numeric kill(9) must succeed");
+        assert.strictEqual(child.killed, true);
+        const { code, signal } = await closed;
+        assert.strictEqual(code, null, `kill(9) close code must be null, got ${code}`);
+        assert.strictEqual(signal, "SIGKILL", `kill(9) must report SIGKILL, got ${signal}`);
+    }
+    // Numeric 15 = SIGTERM: works (terminates) on every platform. The
+    // reported signal is SIGTERM on win32 (recorded canonical name);
+    // on Unix the host kill primitive is SIGKILL, so exit reports it.
+    {
+        const { child, closed } = await spawnSleeper();
+        assert.strictEqual(child.kill(15), true, "numeric kill(15) must succeed");
+        const { code, signal } = await closed;
+        assert.strictEqual(code, null, `kill(15) close code must be null, got ${code}`);
+        assert.strictEqual(signal, isWin ? "SIGTERM" : "SIGKILL", `kill(15) close signal unexpected: ${signal}`);
+    }
+    // Valid string names (incl. POSIX names on win32) do not throw.
+    {
+        const { child, closed } = await spawnSleeper();
+        assert.strictEqual(child.kill("SIGTERM"), true, "kill('SIGTERM') must succeed");
+        const { code, signal } = await closed;
+        assert.strictEqual(code, null, `kill(SIGTERM) close code must be null, got ${code}`);
+        assert.strictEqual(signal, isWin ? "SIGTERM" : "SIGKILL", `kill(SIGTERM) close signal unexpected: ${signal}`);
+    }
+    // Default (undefined) kill is SIGTERM semantics and succeeds.
+    {
+        const { child, closed } = await spawnSleeper();
+        assert.strictEqual(child.kill(), true, "kill() with no argument must succeed");
+        const { code } = await closed;
+        assert.strictEqual(code, null, `kill() close code must be null, got ${code}`);
+    }
 });
 
 // ---------------------------------------------------------------- R8

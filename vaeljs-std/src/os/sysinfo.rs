@@ -2093,8 +2093,8 @@ mod platform {
             PROCESS_SET_INFORMATION,
         };
         if pid < 0 {
-            // ERROR_INVALID_PARAMETER (87) is the Win32 EINVAL equivalent.
-            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(87)));
+            // Negative pids are invalid for priority queries (EINVAL).
+            return Err(SysInfoError::System(std::io::Error::from_raw_os_error(22)));
         }
         if pid == 0 {
             return Ok(ProcessHandleGuard(unsafe { GetCurrentProcess() }));
@@ -2107,7 +2107,13 @@ mod platform {
         // SAFETY: OpenProcess with the requested access on a numeric pid.
         let handle = unsafe { OpenProcess(access, 0, pid as u32) };
         if handle.is_null() {
-            return Err(SysInfoError::System(std::io::Error::last_os_error()));
+            let err = std::io::Error::last_os_error();
+            // `OpenProcess` on a nonexistent pid fails with
+            // `ERROR_INVALID_PARAMETER` (87); libuv/Node report ESRCH.
+            if err.raw_os_error() == Some(87) {
+                return Err(SysInfoError::System(std::io::Error::from_raw_os_error(3)));
+            }
+            return Err(SysInfoError::System(err));
         }
         Ok(ProcessHandleGuard(handle))
     }

@@ -62,6 +62,9 @@ const BUSY: NetError = NetError("EBUSY", "Network operation or queue is busy");
 const FULL: NetError = NetError("EMFILE", "Network handle limit reached");
 const INVALID: NetError = NetError("ERR_INVALID_ARG_VALUE", "Invalid network argument");
 const UNSUPPORTED: NetError = NetError("ERR_NOT_IMPLEMENTED", "Network option is not supported");
+#[cfg(not(unix))]
+const UNSUPPORTED_PLATFORM: NetError =
+    NetError("ENOTSUP", "Unix sockets are not supported on this platform");
 const NOT_FOUND: NetError = NetError("ENOTFOUND", "Name or address family not found");
 const TIMEOUT: NetError = NetError("ETIMEDOUT", "Network operation timed out");
 const BUDGET: NetError = NetError("ENOBUFS", "Network byte budget exhausted");
@@ -2587,7 +2590,9 @@ pub(super) fn install<'js>(
         })
     })?;
     #[cfg(not(unix))]
-    register("netUnixConnect", |args, _c| Err(UNSUPPORTED.throw(args.0)))?;
+    register("netUnixConnect", |args, _c| {
+        Err(UNSUPPORTED_PLATFORM.throw(args.0))
+    })?;
     #[cfg(unix)]
     register("netUnixListen", |args, c| {
         let path = args.text(0, 4096)?;
@@ -2606,7 +2611,9 @@ pub(super) fn install<'js>(
         })
     })?;
     #[cfg(not(unix))]
-    register("netUnixListen", |args, _c| Err(UNSUPPORTED.throw(args.0)))?;
+    register("netUnixListen", |args, _c| {
+        Err(UNSUPPORTED_PLATFORM.throw(args.0))
+    })?;
     register("netTcpConnect", |args, c| {
         let opts = args.opts(2)?;
         let family = opts.family()?;

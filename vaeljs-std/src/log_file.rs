@@ -367,7 +367,7 @@ fn path_is_symlink(path: &Path) -> bool {
 /// every component under the rewritten prefix and the final filename
 /// are still walked and pinned with strict `O_NOFOLLOW` checks.
 #[cfg(any(
-    test,
+    all(test, unix),
     all(
         target_os = "macos",
         any(
@@ -420,7 +420,7 @@ fn normalize_macos_root_symlink(path: &Path) -> Cow<'_, Path> {
 /// any platform via the closure; production passes
 /// `macos_root_read_link`.
 #[cfg(any(
-    test,
+    all(test, unix),
     all(
         target_os = "macos",
         any(

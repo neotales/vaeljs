@@ -745,7 +745,7 @@ pub(crate) mod windows {
             if self.0 != 0 {
                 // SAFETY: `self.0` is a job handle created by `CreateJobObjectW`.
                 unsafe {
-                    CloseHandle(self.0);
+                    CloseHandle(self.0 as *mut std::ffi::c_void);
                 }
             }
         }
@@ -761,7 +761,7 @@ pub(crate) mod windows {
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
         fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
         fn TerminateProcess(process: isize, exit_code: u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         fn CancelSynchronousIo(thread: isize) -> i32;
         fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
         fn ResumeThread(thread: isize) -> u32;
@@ -961,7 +961,7 @@ pub(crate) mod windows {
                     }
                 }
             }
-            let _ = CloseHandle(snap);
+            let _ = CloseHandle(snap as *mut std::ffi::c_void);
             if found == 0 {
                 return Err(ExecError::Io {
                     context: "resume suspended child",
@@ -973,7 +973,7 @@ pub(crate) mod windows {
                 return Err(job_setup_error());
             }
             let rc = ResumeThread(thread);
-            let _ = CloseHandle(thread);
+            let _ = CloseHandle(thread as *mut std::ffi::c_void);
             if rc == u32::MAX {
                 return Err(job_setup_error());
             }
@@ -985,7 +985,7 @@ pub(crate) mod windows {
         if handle != 0 {
             // SAFETY: `handle` is an owned kernel handle opened by this module.
             unsafe {
-                let _ = CloseHandle(handle);
+                let _ = CloseHandle(handle as *mut std::ffi::c_void);
             }
         }
     }
@@ -1032,7 +1032,7 @@ pub(crate) mod windows {
             let thread = OpenThread(THREAD_TERMINATE, 0, thread_id);
             if thread != 0 {
                 let _ = CancelSynchronousIo(thread);
-                let _ = CloseHandle(thread);
+                let _ = CloseHandle(thread as *mut std::ffi::c_void);
             }
         }
     }

@@ -390,6 +390,17 @@ pub fn umask(mask: Option<u32>) -> Result<u32, UnixError> {
     umask_for_role(false, mask)
 }
 
+/// Records an externally-changed process umask in the cached snapshot.
+///
+/// The `vael:fs` process-context path mutates the mask through rustix
+/// rather than this module, so it calls this after a successful
+/// set/read to keep `node:process.umask()` (which reads through here)
+/// in sync. No-op on non-Unix targets.
+#[cfg(unix)]
+pub(crate) fn note_umask_cache(mask: u32) {
+    unix_impl::store_cached_umask(mask);
+}
+
 /// Reads or updates the process file mode creation mask for a trusted host role.
 /// This entry point is also available without the optional filesystem feature.
 ///
@@ -430,6 +441,7 @@ mod unix_impl {
     use std::ptr;
     #[cfg(not(feature = "fs"))]
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
     use std::sync::{Condvar, Mutex as NssMutex, OnceLock};
 
     use super::{GroupEntry, LookupKey, PasswdEntry, UnixError};
@@ -467,6 +479,21 @@ mod unix_impl {
 
     #[cfg(not(feature = "fs"))]
     static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Last observed process umask (`u32::MAX` = uninitialized). Updated on
+    /// every main-thread read/write so worker reads on platforms without a
+    /// read-only probe (macOS has no `/proc/self/status`) can return the
+    /// snapshot instead of mutating the host mask or failing.
+    static CACHED_UMASK: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    fn cached_umask() -> Option<u32> {
+        let value = CACHED_UMASK.load(std::sync::atomic::Ordering::Acquire);
+        if value == u32::MAX { None } else { Some(value) }
+    }
+
+    pub(super) fn store_cached_umask(mask: u32) {
+        CACHED_UMASK.store(mask & 0o777, std::sync::atomic::Ordering::Release);
+    }
 
     pub(super) fn uid() -> u32 {
         // SAFETY: `getuid` has no preconditions and cannot fail.
@@ -711,19 +738,36 @@ mod unix_impl {
                     .map_err(|_| UnixError::InvalidInput("umask out of range"))?;
                 // SAFETY: `umask` is always safe and serialized by the mask gate.
                 let prev = unsafe { libc::umask(raw) };
+                store_cached_umask(m);
                 Ok(u32::from(prev))
             }
             None => {
                 if let Some(mask) = read_proc_umask() {
+                    store_cached_umask(mask);
                     return Ok(mask);
                 }
                 #[cfg(target_os = "freebsd")]
                 if let Some(mask) = read_sysctl_umask() {
+                    store_cached_umask(mask);
                     return Ok(mask);
                 }
-                // Workers must not mutate the host umask. Without a read-only
-                // probe, refuse rather than calling `umask(0777)`.
+                // No read-only probe on this platform (e.g. macOS, which
+                // has no `/proc/self/status`): only a WORKER thread on a
+                // non-Linux Unix may fall back to the snapshot captured by
+                // an earlier main-thread call (engine hosts prime it via a
+                // main-thread `umask_for_role(false, None)` read before
+                // spawning a worker). Workers must not mutate the host
+                // umask, and without a read-only probe or a primed
+                // snapshot they refuse rather than calling `umask(0777)`.
+                // A main-thread read NEVER serves the stale cache: it
+                // always probes the real POSIX mask below and refreshes
+                // the snapshot with the freshly read value.
                 if is_worker {
+                    if !cfg!(target_os = "linux")
+                        && let Some(mask) = cached_umask()
+                    {
+                        return Ok(mask);
+                    }
                     return Err(UnixError::PermissionDenied(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "workers cannot probe umask by mutating it",
@@ -735,6 +779,7 @@ mod unix_impl {
                     libc::umask(cur);
                     cur
                 };
+                store_cached_umask(u32::from(prev));
                 Ok(u32::from(prev))
             }
         }

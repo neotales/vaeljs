@@ -1921,22 +1921,22 @@ fn read_substitution_chunk_windows(
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn PeekNamedPipe(
-            handle: isize,
-            buffer: *mut u8,
+            handle: *mut std::ffi::c_void,
+            buffer: *mut std::ffi::c_void,
             buffer_size: u32,
             bytes_read: *mut u32,
             total_avail: *mut u32,
             bytes_left: *mut u32,
         ) -> i32;
         fn ReadFile(
-            handle: isize,
+            handle: *mut std::ffi::c_void,
             buffer: *mut u8,
             bytes_to_read: u32,
             bytes_read: *mut u32,
-            overlapped: *mut u8,
+            overlapped: *mut std::ffi::c_void,
         ) -> i32;
     }
-    let handle = stdout.as_raw_handle() as isize;
+    let handle = stdout.as_raw_handle();
     let wait = deadline.saturating_duration_since(Instant::now());
     let slice = wait.min(Duration::from_millis(50));
     if slice.is_zero() && Instant::now() >= deadline {
@@ -2070,7 +2070,7 @@ fn assign_substitution_job(child: &std::process::Child) -> isize {
         fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
         fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     use std::os::windows::io::AsRawHandle as _;
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -2082,7 +2082,7 @@ fn assign_substitution_job(child: &std::process::Child) -> isize {
     let configured = unsafe { SetInformationJobObject(job, 9, info.as_ptr(), info.len() as u32) };
     if configured == 0 {
         unsafe {
-            let _ = CloseHandle(job);
+            let _ = CloseHandle(job as *mut std::ffi::c_void);
         }
         return 0;
     }
@@ -2090,7 +2090,7 @@ fn assign_substitution_job(child: &std::process::Child) -> isize {
     let assigned = unsafe { AssignProcessToJobObject(job, process) };
     if assigned == 0 {
         unsafe {
-            let _ = CloseHandle(job);
+            let _ = CloseHandle(job as *mut std::ffi::c_void);
         }
         return 0;
     }
@@ -2107,7 +2107,7 @@ fn resume_substitution_thread(pid: u32) -> Result<(), StdEnvError> {
         fn Thread32Next(snap: isize, entry: *mut ThreadEntry) -> i32;
         fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
         fn ResumeThread(thread: isize) -> u32;
-        fn CloseHandle(handle: isize) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     #[repr(C)]
     struct ThreadEntry {
@@ -2151,7 +2151,7 @@ fn resume_substitution_thread(pid: u32) -> Result<(), StdEnvError> {
                 }
             }
         }
-        let _ = CloseHandle(snap);
+        let _ = CloseHandle(snap as *mut std::ffi::c_void);
         if found == 0 {
             return Err(fail());
         }
@@ -2160,7 +2160,7 @@ fn resume_substitution_thread(pid: u32) -> Result<(), StdEnvError> {
             return Err(fail());
         }
         let rc = ResumeThread(thread);
-        let _ = CloseHandle(thread);
+        let _ = CloseHandle(thread as *mut std::ffi::c_void);
         if rc == u32::MAX {
             return Err(fail());
         }
@@ -2183,9 +2183,9 @@ unsafe fn terminate_substitution_job(job: isize) -> i32 {
 unsafe fn close_substitution_job(job: isize) -> i32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CloseHandle(handle: isize) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
-    unsafe { CloseHandle(job) }
+    unsafe { CloseHandle(job as *mut std::ffi::c_void) }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

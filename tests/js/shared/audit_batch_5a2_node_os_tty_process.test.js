@@ -787,13 +787,20 @@ test("R2-SEC-H2: worker threads reject abort/umask-write/credential changes", ()
                 ["abort", () => process.abort()],
                 ["umaskSet", () => process.umask(0o22)],
                 ["umaskGet", () => process.umask()],
-                ["setuid", () => process.setuid(1000)],
-                ["seteuid", () => process.seteuid(1000)],
-                ["setgid", () => process.setgid(1000)],
-                ["setegid", () => process.setegid(1000)],
-                ["setgroups", () => process.setgroups([])],
-                ["initgroups", () => process.initgroups("root", 0)],
             ];
+            // POSIX credential setters are intentionally undefined (not
+            // exposed) on Windows, matching Node.js; only exercise them
+            // where they exist.
+            if (process.platform !== "win32") {
+                ops.push(
+                    ["setuid", () => process.setuid(1000)],
+                    ["seteuid", () => process.seteuid(1000)],
+                    ["setgid", () => process.setgid(1000)],
+                    ["setegid", () => process.setegid(1000)],
+                    ["setgroups", () => process.setgroups([])],
+                    ["initgroups", () => process.initgroups("root", 0)],
+                );
+            }
             for (const [name, fn] of ops) {
                 try { results[name] = "ok"; fn(); } catch (e) { results[name] = e.code; }
             }
@@ -810,7 +817,11 @@ test("R2-SEC-H2: worker threads reject abort/umask-write/credential changes", ()
         const line = result.stdout.trim().split("\n").find((l) => l.startsWith("{"));
         assert.ok(line, result.stdout);
         const results = JSON.parse(line);
-        for (const name of ["abort", "umaskSet", "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups"]) {
+        const rejected = ["abort", "umaskSet"];
+        if (process.platform !== "win32") {
+            rejected.push("setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups");
+        }
+        for (const name of rejected) {
             assert.equal(results[name], "ERR_WORKER_UNSUPPORTED_OPERATION", name);
         }
         assert.equal(results.umaskGet, "ok");

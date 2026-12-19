@@ -6011,11 +6011,25 @@ async fn op_node_child_wait(
     })
 }
 
-#[op2(fast)]
-fn op_node_child_kill(state: &mut OpState, #[smi] id: u32) -> bool {
+#[op2]
+fn op_node_child_kill(
+    state: &mut OpState,
+    #[smi] id: u32,
+    #[string] signal: Option<String>,
+) -> Result<bool, NodeOpError> {
     state
         .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
-        .kill(id)
+        .kill(id, signal.as_deref())
+        .map_err(|code| {
+            // Sec M1-residual: never echo an unbounded attacker string;
+            // signals longer than 16 bytes get a static message without
+            // copying/formatting the input.
+            let message = match signal.as_deref() {
+                Some(sig) if sig.len() <= 16 => format!("Unknown signal: {sig}"),
+                _ => "Unknown signal".to_owned(),
+            };
+            NodeOpError::new("TypeError", Some(code), message)
+        })
 }
 
 #[op2(fast)]
@@ -11444,7 +11458,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             trackChildPromise(id, p);
             return p;
         }},
-        childKill: (id) => ops.op_node_child_kill(id),
+        childKill: (id, signal) => ops.op_node_child_kill(id, signal),
         childRelease: (id) => {{
             mapDelete(childRefStates, id);
             ops.op_node_child_release(id);

@@ -7968,14 +7968,32 @@ fn host_child_wait<'js>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn host_child_kill(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) -> bool {
+fn host_child_kill<'js>(
+    ctx: &Ctx<'js>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    signal: Option<Value<'js>>,
+) -> Result<bool> {
     let Some(child_id) = child_id_from_f64(id) else {
-        return false;
+        return Ok(false);
     };
+    let signal = signal
+        .as_ref()
+        .and_then(|value| value.as_string().and_then(|text| text.to_string().ok()));
     table
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .kill(child_id)
+        .kill(child_id, signal.as_deref())
+        .map_err(|code| {
+            // Sec M1-residual: never echo an unbounded attacker string;
+            // signals longer than 16 bytes get a static message without
+            // copying/formatting the input.
+            let message = match signal.as_deref() {
+                Some(sig) if sig.len() <= 16 => format!("Unknown signal: {sig}"),
+                _ => "Unknown signal".to_owned(),
+            };
+            throw_with_code(ctx, Some("TypeError"), Some(code), &message)
+        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -11713,7 +11731,12 @@ pub(super) fn install<'js>(
             let table = Arc::clone(&child_table);
             host.set(
                 "childKill",
-                Function::new(ctx.clone(), move |id: f64| host_child_kill(&table, id))?,
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>, id: f64, signal: Option<Value<'js>>| {
+                        host_child_kill(&ctx, &table, id, signal)
+                    },
+                )?,
             )?;
             let table = Arc::clone(&child_table);
             host.set(

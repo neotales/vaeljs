@@ -3296,25 +3296,30 @@ mod tests {
         assert_eq!(basename(Style::Posix, "///", Some("x")).unwrap(), "///");
 
         // NPATH-04/05: cross-platform resolve with a POSIX host cwd and a
-        // foreign-drive cwd.
+        // foreign-drive cwd. Drive-relative segments consult the `=C:` env
+        // entry, which Windows shells always set (PowerShell maintains a
+        // per-drive cwd), so resolve through a clean injected lookup to
+        // keep the expectations identical on Linux and Windows.
         assert_eq!(
-            resolve(Style::Win32, "/home/dev/work", &["a"]).unwrap(),
+            resolve_with_env_lookup(Style::Win32, "/home/dev/work", &["a"], &mut |_| None).unwrap(),
             "\\home\\dev\\work\\a"
         );
         assert_eq!(
-            resolve(Style::Win32, "/home/dev/work", &["/a"]).unwrap(),
+            resolve_with_env_lookup(Style::Win32, "/home/dev/work", &["/a"], &mut |_| None)
+                .unwrap(),
             "\\a"
         );
         assert_eq!(
-            resolve(Style::Win32, "/home/dev/work", &["C:foo"]).unwrap(),
+            resolve_with_env_lookup(Style::Win32, "/home/dev/work", &["C:foo"], &mut |_| None)
+                .unwrap(),
             "C:\\home\\dev\\work\\foo"
         );
         assert_eq!(
-            resolve(Style::Win32, "D:\\work", &["C:foo"]).unwrap(),
+            resolve_with_env_lookup(Style::Win32, "D:\\work", &["C:foo"], &mut |_| None).unwrap(),
             "C:\\foo"
         );
         assert_eq!(
-            resolve(Style::Win32, "/home/dev/work", &[]).unwrap(),
+            resolve_with_env_lookup(Style::Win32, "/home/dev/work", &[], &mut |_| None).unwrap(),
             "\\home\\dev\\work"
         );
 

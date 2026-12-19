@@ -3494,7 +3494,7 @@ try {
             throw new Error(`missing default export on ${spec}`);
         }
         const exported = Object.keys(ns).filter((k) => k !== "default").sort();
-        const posixOnlyProcess = ["getuid", "geteuid", "getgid", "getegid", "getgroups"];
+        const posixOnlyProcess = ["getuid", "geteuid", "getgid", "getegid", "getgroups", "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups"];
         const winProcess = spec === "node:process" && ns.default.platform === "win32";
         // `node:constants`'s static ESM wrapper exports the union of all
         // cross-OS constant names (`CONSTANTS_EXPORTS`), so host-absent

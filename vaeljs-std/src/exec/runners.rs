@@ -271,6 +271,7 @@ fn create_temp_script(source: &str, extension: &str) -> Result<TempScriptGuard, 
     let mut dir: Option<PathBuf> = None;
     for _ in 0..32 {
         let candidate = base.join(format!("vaeljs-run-{}", random_hex()?));
+        #[allow(unused_mut)]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1662,6 +1663,7 @@ mod tests {
             &spec,
         )
         .expect("prepare");
+        let _ = &prepared;
         #[cfg(unix)]
         assert_eq!(prepared.program(), "python3");
     }

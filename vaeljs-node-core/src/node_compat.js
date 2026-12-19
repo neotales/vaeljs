@@ -3981,9 +3981,15 @@
     defineDataProp(osConstants, "errno", makeOsConstantsTable(osIsWindows
         ? osWindowsErrno
         : osIsBsd ? osBsdErrno : osLinuxErrno));
-    defineDataProp(osConstants, "signals", objectFreeze(makeOsConstantsTable(osIsWindows
+    // Private frozen boot-time signal table (Sec M1-residual): the same
+    // frozen null-prototype table is exposed as `os.constants.signals`,
+    // but internal consumers (child_process kill validation) read ONLY
+    // this private binding, never the mutable container property, so a
+    // guest replacing `os.constants.signals` cannot widen the allowlist.
+    const osSignals = objectFreeze(makeOsConstantsTable(osIsWindows
         ? osWindowsSignals
-        : osIsBsd ? osBsdSignals : osLinuxSignals)));
+        : osIsBsd ? osBsdSignals : osLinuxSignals));
+    defineDataProp(osConstants, "signals", osSignals);
     defineDataProp(osConstants, "priority", makeOsConstantsTable({
         PRIORITY_LOW: 19,
         PRIORITY_BELOW_NORMAL: 10,
