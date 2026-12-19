@@ -10586,11 +10586,20 @@ pub(super) fn install<'js>(
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Array<'js>> {
                 let out = Array::new(ctx.clone())?;
                 for (index, key) in keys_assets.keys().enumerate() {
-                    out.set(index, JsString::from_str(ctx.clone(), key)?)?;
+                    // R3 (Sec L1): define an own indexed element so a
+                    // pre-load `Object.prototype[0]` setter cannot
+                    // intercept `seaGetAssetKeys()`.
+                    crate::native::define_own_index(
+                        &ctx,
+                        out.as_object(),
+                        index as u32,
+                        JsString::from_str(ctx.clone(), key)?.into_value(),
+                    )?;
                 }
                 Ok(out)
             })?,
         )?;
+        let length_assets = Arc::clone(&assets);
         host.set(
             "seaGetRawAsset",
             Function::new(
@@ -10602,6 +10611,12 @@ pub(super) fn install<'js>(
                     }
                 },
             )?,
+        )?;
+        host.set(
+            "seaAssetLength",
+            Function::new(ctx.clone(), move |key: String| -> Option<usize> {
+                length_assets.byte_len(&key)
+            })?,
         )?;
     }
     #[cfg(not(target_arch = "wasm32"))]

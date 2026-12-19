@@ -27,9 +27,8 @@ deno_core::extension!(
 pub(super) struct SqliteState {
     opened: std::rc::Rc<Cell<usize>>,
     pub(super) memory_only: bool,
-    /// Stable raw isolate pointer captured at runtime construction. Callbacks
-    /// only run synchronously on this isolate's thread while an op executes.
-    pub(super) isolate: Option<v8::UnsafeRawIsolatePtr>,
+    /// Thread-safe isolate handle for termination checks from callbacks.
+    pub(super) isolate_handle: Option<v8::IsolateHandle>,
     pub(super) context: Option<v8::Global<v8::Context>>,
 }
 
@@ -58,24 +57,46 @@ thread_local! {
 
 struct DispatchFrame {
     function: v8::Global<v8::Function>,
+    /// The reentrant op's `PinScope`, captured with full provenance via
+    /// `std::ptr::from_mut` at the op entry point (R2). The pointer is
+    /// valid only while the guard that pushed this frame is alive on the
+    /// stack, which is exactly the window in which SQLite can invoke
+    /// JavaScript callbacks synchronously; the guard's phantom lifetime
+    /// binds the frame to that window. Lifetimes are erased to `'static`
+    /// solely so the frame can live in the thread-local stack — the
+    /// guard, not the frame, is what enforces the real lifetimes.
+    scope: std::ptr::NonNull<v8::PinScope<'static, 'static>>,
 }
 
-struct DispatchGuard {
+struct DispatchGuard<'a, 's, 'i> {
     pushed: bool,
+    _scope: std::marker::PhantomData<&'a mut v8::PinScope<'s, 'i>>,
 }
 
-impl DispatchGuard {
+impl<'a, 's, 'i> DispatchGuard<'a, 's, 'i> {
     fn enter(
-        isolate: &mut v8::Isolate,
+        scope: &'a mut v8::PinScope<'s, 'i>,
         dispatch: v8::Local<v8::Function>,
     ) -> Result<Self, NodeOpError> {
-        let function = v8::Global::new(isolate, dispatch);
-        DISPATCH_STACK.with(|stack| stack.borrow_mut().push(DispatchFrame { function }));
-        Ok(Self { pushed: true })
+        let function = v8::Global::new(scope, dispatch);
+        let pointer: std::ptr::NonNull<v8::PinScope<'s, 'i>> =
+            std::ptr::NonNull::new(std::ptr::from_mut(scope))
+                .ok_or_else(|| state_error("SQLite callback dispatch is unavailable"))?;
+        let stored = pointer.cast::<v8::PinScope<'static, 'static>>();
+        DISPATCH_STACK.with(|stack| {
+            stack.borrow_mut().push(DispatchFrame {
+                function,
+                scope: stored,
+            });
+        });
+        Ok(Self {
+            pushed: true,
+            _scope: std::marker::PhantomData,
+        })
     }
 }
 
-impl Drop for DispatchGuard {
+impl<'a, 's, 'i> Drop for DispatchGuard<'a, 's, 'i> {
     fn drop(&mut self) {
         if self.pushed {
             DISPATCH_STACK.with(|stack| {
@@ -86,7 +107,7 @@ impl Drop for DispatchGuard {
 }
 
 struct JsCallbacks {
-    isolate: v8::UnsafeRawIsolatePtr,
+    isolate_handle: v8::IsolateHandle,
     context: v8::Global<v8::Context>,
 }
 
@@ -97,64 +118,102 @@ unsafe impl Send for JsCallbacks {}
 unsafe impl Sync for JsCallbacks {}
 
 impl JsCallbacks {
-    fn call(&self, kind: &str, id: u32, payload: &str) -> Result<String, String> {
-        let function = DISPATCH_STACK
-            .with(|stack| stack.borrow().last().map(|frame| frame.function.clone()))
-            .ok_or_else(|| "SQLite callback dispatch is unavailable".to_owned())?;
-        // SAFETY: the isolate is live and current; the engine invokes callbacks
-        // synchronously on the isolate thread during an active op. The `&mut`
-        // borrow is confined to this callback and dropped before returning to
-        // the engine, so no nested op observes it.
-        let mut raw = self.isolate;
-        // SAFETY: the raw isolate pointer is live for the runtime lifetime.
-        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
-        if isolate.is_execution_terminating() {
-            return Err("SQLite callback execution was terminated".to_owned());
+    fn call(
+        &self,
+        kind: &str,
+        id: u32,
+        payload: &str,
+    ) -> std::result::Result<String, vaeljs_sqlite::CallbackFailure> {
+        use vaeljs_sqlite::CallbackFailure;
+        let (function, scope_pointer) = DISPATCH_STACK
+            .with(|stack| {
+                stack
+                    .borrow()
+                    .last()
+                    .map(|frame| (frame.function.clone(), frame.scope))
+            })
+            .ok_or_else(|| CallbackFailure::new("SQLite callback dispatch is unavailable"))?;
+        if self.isolate_handle.is_execution_terminating() {
+            return Err(CallbackFailure::new(
+                "SQLite callback execution was terminated",
+            ));
         }
-        v8::scope_with_context!(let outer, isolate, &self.context);
-        let context = outer.get_current_context();
-        let callback_storage = std::pin::pin!(unsafe { v8::CallbackScope::new(context) });
-        let mut callback_scope = callback_storage.init();
-        let catch_storage = std::pin::pin!(v8::TryCatch::new(&mut callback_scope));
+        // NSQL-07/R2: build nested scopes from the reentrant op's own
+        // `PinScope` (pushed by `DispatchGuard`) instead of fabricating a
+        // second `&mut v8::Isolate` from a raw pointer while deno_core owns
+        // the isolate for the op, and without a redundant `CallbackScope`:
+        // `outer` already carries the isolate and context, so it goes
+        // straight into `TryCatch`. The guard is alive on the stack for
+        // the whole engine call, so the scope pointer is valid here; the
+        // original `&mut PinScope` in the op frame is not used again while
+        // the engine runs, and this callback runs synchronously on the
+        // same thread inside that window.
+        let mut scope_pointer = scope_pointer;
+        // SAFETY: see the invariant above; `scope_pointer` was captured
+        // from the live op `PinScope` by the still-alive guard.
+        let pin_scope: &mut v8::PinScope<'_, '_> = unsafe { scope_pointer.as_mut() };
+        v8::scope_with_context!(let outer, pin_scope, &self.context);
+        let catch_storage = std::pin::pin!(v8::TryCatch::new(outer));
         let mut try_catch = catch_storage.init();
         let function = v8::Local::new(&try_catch, &function);
         let kind: v8::Local<v8::Value> = v8::String::new(&try_catch, kind)
-            .ok_or_else(|| "SQLite callback dispatch failed".to_owned())?
+            .ok_or_else(|| CallbackFailure::new("SQLite callback dispatch failed"))?
             .into();
         let id: v8::Local<v8::Value> = v8::Number::new(&try_catch, f64::from(id)).into();
         let payload: v8::Local<v8::Value> = v8::String::new(&try_catch, payload)
-            .ok_or_else(|| "SQLite callback dispatch failed".to_owned())?
+            .ok_or_else(|| CallbackFailure::new("SQLite callback dispatch failed"))?
             .into();
         let receiver = v8::undefined(&try_catch).into();
         let Some(value) = function.call(&try_catch, receiver, &[kind, id, payload]) else {
             if try_catch.has_terminated() {
-                return Err("SQLite callback execution was terminated".to_owned());
+                return Err(CallbackFailure::new(
+                    "SQLite callback execution was terminated",
+                ));
             }
-            let message = try_catch
+            // NSQL-04: preserve ERR_OUT_OF_RANGE raised inside the JS
+            // dispatch (e.g. encodeCallback's budget check) as a typed
+            // backend failure instead of flattening it to a generic
+            // callback error.
+            let (message, out_of_range) = try_catch
                 .exception()
-                .and_then(|exception| {
-                    let object_message = if exception.is_object() {
-                        exception
-                            .to_object(&try_catch)
-                            .and_then(|object| {
-                                let key = v8::String::new(&try_catch, "message")?;
-                                object.get(&try_catch, key.into())
-                            })
-                            .and_then(|value| value.to_string(&try_catch))
-                    } else {
-                        None
-                    };
-                    object_message.or_else(|| exception.to_string(&try_catch))
+                .map(|exception| {
+                    let mut out_of_range = false;
+                    let mut message = None;
+                    if exception.is_object()
+                        && let Some(object) = exception.to_object(&try_catch)
+                    {
+                        if let Some(key) = v8::String::new(&try_catch, "code")
+                            && let Some(code) = object
+                                .get(&try_catch, key.into())
+                                .and_then(|value| value.to_string(&try_catch))
+                            && code.to_rust_string_lossy(&try_catch) == "ERR_OUT_OF_RANGE"
+                        {
+                            out_of_range = true;
+                        }
+                        if let Some(key) = v8::String::new(&try_catch, "message") {
+                            message = object
+                                .get(&try_catch, key.into())
+                                .and_then(|value| value.to_string(&try_catch));
+                        }
+                    }
+                    let message = message
+                        .or_else(|| exception.to_string(&try_catch))
+                        .map(|string| string.to_rust_string_lossy(&try_catch))
+                        .unwrap_or_else(|| "SQLite callback threw".to_owned());
+                    (message, out_of_range)
                 })
-                .map(|string| string.to_rust_string_lossy(&try_catch))
-                .unwrap_or_else(|| "SQLite callback threw".to_owned());
+                .unwrap_or_else(|| ("SQLite callback threw".to_owned(), false));
             try_catch.reset();
-            return Err(message);
+            return Err(if out_of_range {
+                CallbackFailure::with_kind(ErrorKind::OutOfRange, message)
+            } else {
+                CallbackFailure::new(message)
+            });
         };
         value
             .to_string(&try_catch)
             .map(|string| string.to_rust_string_lossy(&try_catch))
-            .ok_or_else(|| "SQLite callback must return a string".to_owned())
+            .ok_or_else(|| CallbackFailure::new("SQLite callback must return a string"))
     }
 
     fn authorize(&self, id: u32, event: AuthEvent) -> Result<i32, String> {
@@ -166,19 +225,41 @@ impl JsCallbacks {
             event.accessor,
         ))
         .map_err(|error| error.to_string())?;
-        self.call("authorize", id, &payload)?
+        self.call("authorize", id, &payload)
+            .map_err(|failure| failure.message().to_owned())?
             .trim()
             .parse::<i32>()
             .map_err(|_| "Authorizer callback returned an invalid authorization code".to_owned())
     }
 
-    fn value_call(&self, kind: &str, id: u32, value: &[SqlValue]) -> Result<SqlValue, String> {
-        let payload =
-            serde_json::to_string(&JsonValue::list(value)).map_err(|error| error.to_string())?;
+    fn value_call(
+        &self,
+        kind: &str,
+        id: u32,
+        value: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
+        use vaeljs_sqlite::CallbackFailure;
+        let payload = serde_json::to_string(&JsonValue::list(value))
+            .map_err(|error| CallbackFailure::new(error.to_string()))?;
         let response = self.call(kind, id, &payload)?;
+        // R2 (Sec M2): bound the response before JSON/base64 decoding so
+        // an oversized callback payload cannot force a giant allocation
+        // past the 32 MiB value budget (48 MiB covers base64 overhead).
+        if response.len() > vaeljs_sqlite::MAX_CALLBACK_JSON_BYTES {
+            return Err(CallbackFailure::with_kind(
+                ErrorKind::OutOfRange,
+                "SQLite callback value exceeds 32 MiB",
+            ));
+        }
         let parsed = serde_json::from_str::<JsonValue>(&response)
-            .map_err(|_| "SQLite callback returned an invalid value".to_owned())?;
-        parsed.into_sql().map_err(|error| error.to_string())
+            .map_err(|_| CallbackFailure::new("SQLite callback returned an invalid value"))?;
+        parsed.into_sql().map_err(|error| {
+            if error.code == Some("ERR_OUT_OF_RANGE") {
+                CallbackFailure::with_kind(ErrorKind::OutOfRange, error.to_string())
+            } else {
+                CallbackFailure::new(error.to_string())
+            }
+        })
     }
 }
 
@@ -239,12 +320,29 @@ impl JsonValue {
             Self::Infinity => SqlValue::Real(f64::INFINITY),
             Self::NegativeInfinity => SqlValue::Real(f64::NEG_INFINITY),
             Self::NaN => SqlValue::Real(f64::NAN),
-            Self::Text { v } => SqlValue::Text(v),
-            Self::Blob { v } => SqlValue::Blob(
-                base64::engine::general_purpose::STANDARD
+            Self::Text { v } => {
+                // NSQL-04: charge callback returns against MAX_BYTES here
+                // too (the backend re-checks with a typed error kind).
+                if v.len() > vaeljs_sqlite::MAX_BYTES {
+                    return Err(NodeOpError::range_err(
+                        Some("ERR_OUT_OF_RANGE"),
+                        "SQLite callback value exceeds 32 MiB",
+                    ));
+                }
+                SqlValue::Text(v)
+            }
+            Self::Blob { v } => {
+                let bytes = base64::engine::general_purpose::STANDARD
                     .decode(v)
-                    .map_err(|_| NodeOpError::type_err("Invalid SQLite blob value"))?,
-            ),
+                    .map_err(|_| NodeOpError::type_err("Invalid SQLite blob value"))?;
+                if bytes.len() > vaeljs_sqlite::MAX_BYTES {
+                    return Err(NodeOpError::range_err(
+                        Some("ERR_OUT_OF_RANGE"),
+                        "SQLite callback value exceeds 32 MiB",
+                    ));
+                }
+                SqlValue::Blob(bytes)
+            }
         })
     }
 }
@@ -255,7 +353,10 @@ struct JsonScalar {
 }
 
 impl ScalarCallback for JsonScalar {
-    fn call(&self, args: &[SqlValue]) -> Result<SqlValue, String> {
+    fn call(
+        &self,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         self.js.value_call("scalar", self.id, args)
     }
 }
@@ -266,26 +367,38 @@ struct JsonAggregate {
 }
 
 impl AggregateCallback for JsonAggregate {
-    fn start(&self) -> Result<SqlValue, String> {
+    fn start(&self) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         self.js.value_call("aggregateStart", self.id, &[])
     }
 
-    fn step(&self, acc: SqlValue, args: &[SqlValue]) -> Result<SqlValue, String> {
+    fn step(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(acc);
+        values.push(acc.clone());
         values.extend_from_slice(args);
         self.js.value_call("aggregateStep", self.id, &values)
     }
 
-    fn inverse(&self, acc: SqlValue, args: &[SqlValue]) -> Result<SqlValue, String> {
+    fn inverse(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(acc);
+        values.push(acc.clone());
         values.extend_from_slice(args);
         self.js.value_call("aggregateInverse", self.id, &values)
     }
 
-    fn result(&self, acc: SqlValue) -> Result<SqlValue, String> {
-        self.js.value_call("aggregateResult", self.id, &[acc])
+    fn result(
+        &self,
+        acc: &SqlValue,
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
+        self.js
+            .value_call("aggregateResult", self.id, std::slice::from_ref(acc))
     }
 }
 
@@ -362,6 +475,7 @@ struct WireBindings {
     big_ints: bool,
     allow_unknown: bool,
     instance: u64,
+    cursor_id: u64,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +546,7 @@ impl WireBindings {
             big_ints: self.big_ints,
             allow_unknown: self.allow_unknown,
             instance: self.instance,
+            cursor_id: self.cursor_id,
         })
     }
 }
@@ -448,6 +563,7 @@ struct Extra {
     counter: Option<String>,
     reset_stats: bool,
     instance: u64,
+    cursor_id: u64,
 }
 
 #[derive(Serialize)]
@@ -471,16 +587,18 @@ enum OutValue {
 }
 
 impl OutValue {
-    fn from_sql(value: &SqlValue) -> Self {
+    /// Consumes the backend value so text/blob payloads move into the wire
+    /// representation instead of being cloned a second time (NSQL-06).
+    fn from_sql(value: SqlValue) -> Self {
         match value {
             SqlValue::Null => Self::Null,
             SqlValue::Integer(value) => Self::Integer {
                 v: value.to_string(),
             },
-            SqlValue::Real(value) => Self::Real { v: *value },
-            SqlValue::Text(value) => Self::Text { v: value.clone() },
+            SqlValue::Real(value) => Self::Real { v: value },
+            SqlValue::Text(value) => Self::Text { v: value },
             SqlValue::Blob(value) => Self::Blob {
-                v: ToJsBuffer::from(value.clone()),
+                v: ToJsBuffer::from(value),
             },
         }
     }
@@ -524,11 +642,11 @@ impl WireOutput {
             names: output.names,
             rows: output
                 .rows
-                .iter()
-                .map(|row| row.iter().map(OutValue::from_sql).collect())
+                .into_iter()
+                .map(|row| row.into_iter().map(OutValue::from_sql).collect())
                 .collect(),
-            changes: output.changes.as_ref().map(OutValue::from_sql),
-            last_insert_rowid: output.last_insert_rowid.as_ref().map(OutValue::from_sql),
+            changes: output.changes.map(OutValue::from_sql),
+            last_insert_rowid: output.last_insert_rowid.map(OutValue::from_sql),
             ..Self::default()
         }
     }
@@ -574,26 +692,24 @@ unsafe impl v8::cppgc::GarbageCollected for Database {
 #[op2]
 #[cppgc]
 pub(super) fn op_node_sqlite_open(
+    scope: &mut v8::PinScope<'_, '_>,
     state: &OpState,
     #[string] path: &str,
     #[serde] options: Options,
     _dispatch: v8::Local<v8::Function>,
 ) -> Result<Database, NodeOpError> {
     let state = state.borrow::<SqliteState>();
-    if state.opened.get() >= vaeljs_sqlite::MAX_OPEN_DBS
-        && let Some(mut raw_isolate) = state.isolate
-    {
+    if state.opened.get() >= vaeljs_sqlite::MAX_OPEN_DBS {
         // Unclosed `DatabaseSync` objects may still be awaiting collection.
         // Force a full GC before refusing the connection so their cppgc
-        // `Database` (and its MAX_OPEN_DBS slot) is reclaimed.
-        // SAFETY: the isolate is live and current on this thread.
-        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw_isolate) };
-        isolate.low_memory_notification();
+        // `Database` (and its MAX_OPEN_DBS slot) is reclaimed. The op's
+        // own `PinScope` carries the isolate, so no raw pointer is needed.
+        scope.low_memory_notification();
     }
     if state.opened.get() >= vaeljs_sqlite::MAX_OPEN_DBS {
         return Err(limit_error());
     }
-    let Some(raw_isolate) = state.isolate else {
+    let Some(isolate_handle) = state.isolate_handle.clone() else {
         return Err(state_error("SQLite backend is unavailable"));
     };
     let open_options = OpenOptions {
@@ -612,7 +728,7 @@ pub(super) fn op_node_sqlite_open(
         .ok_or_else(|| state_error("SQLite backend is unavailable"))?
         .clone();
     let js = Arc::new(JsCallbacks {
-        isolate: raw_isolate,
+        isolate_handle,
         context,
     });
     state.opened.set(state.opened.get() + 1);
@@ -626,6 +742,7 @@ pub(super) fn op_node_sqlite_open(
 #[op2(reentrant)]
 #[serde]
 pub(super) fn op_node_sqlite(
+    scope: &mut v8::PinScope<'_, '_>,
     #[cppgc] database: &Database,
     #[string] action: &str,
     #[string] sql: &str,
@@ -640,12 +757,7 @@ pub(super) fn op_node_sqlite(
     let Some(opened) = slot.as_mut() else {
         return Err(state_error("database is not open"));
     };
-    let isolate_ptr = opened.js.isolate;
-    // SAFETY: the op is running on the isolate thread while the runtime keeps
-    // the isolate alive; the guard drops before this op returns.
-    let mut raw = isolate_ptr;
-    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
-    let _guard = DispatchGuard::enter(isolate, dispatch)?;
+    let _guard = DispatchGuard::enter(scope, dispatch)?;
     let connection = &mut opened.engine;
     let mut output = WireOutput::default();
     match action {
@@ -690,6 +802,36 @@ pub(super) fn op_node_sqlite(
                     .query(QueryKind::Columns, sql, &bindings.bindings()?, false)
                     .map_err(engine_error)?,
             );
+        }
+        "expanded" => {
+            // NSQL-02: lazy expandedSQL backing for StatementSync.expandedSQL.
+            output.expanded = connection
+                .expanded_sql(sql, &bindings.bindings()?)
+                .map_err(engine_error)?;
+        }
+        "iterateStart" => {
+            output = WireOutput::from_output(
+                connection
+                    .cursor_start(sql, &bindings.bindings()?)
+                    .map_err(engine_error)?,
+            );
+        }
+        "iterateNext" => {
+            let cursor_id = if bindings.cursor_id != 0 {
+                bindings.cursor_id
+            } else {
+                extra.cursor_id
+            };
+            output =
+                WireOutput::from_output(connection.cursor_next(cursor_id).map_err(engine_error)?);
+        }
+        "iterateClose" => {
+            let cursor_id = if bindings.cursor_id != 0 {
+                bindings.cursor_id
+            } else {
+                extra.cursor_id
+            };
+            connection.cursor_close(cursor_id);
         }
         "stat" => {
             let counter = extra
@@ -866,15 +1008,19 @@ struct BackupOptions {
 
 #[op2(reentrant)]
 pub(super) fn op_node_sqlite_backup(
+    scope: &mut v8::PinScope<'_, '_>,
     #[cppgc] database: &Database,
     #[string] path: &str,
     #[serde] options: BackupOptions,
     #[smi] progress_id: i32,
     dispatch: v8::Local<v8::Function>,
 ) -> Result<u32, NodeOpError> {
+    // R2 (Sec L2): a mutable borrow, matching QuickJS and `op_node_sqlite`,
+    // so a reentrant `backup()`/`setAuthorizer()` from inside a progress
+    // callback is refused instead of aliasing the live backup.
     let slot = database
         .0
-        .try_borrow()
+        .try_borrow_mut()
         .map_err(|_| state_error("Database is busy"))?;
     let opened = slot
         .as_ref()
@@ -885,11 +1031,7 @@ pub(super) fn op_node_sqlite_backup(
             "The \"options.rate\" argument must be a positive integer.",
         ));
     }
-    let mut raw = opened.js.isolate;
-    // SAFETY: the op runs on the isolate thread and the runtime keeps the
-    // isolate alive; the guard drops before returning.
-    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut raw) };
-    let _guard = DispatchGuard::enter(isolate, dispatch)?;
+    let _guard = DispatchGuard::enter(scope, dispatch)?;
     let js = Arc::clone(&opened.js);
     opened
         .engine
@@ -902,8 +1044,8 @@ pub(super) fn op_node_sqlite_backup(
                 if progress_id >= 0 {
                     let payload = format!("[{total},{remaining}]");
                     js.call("progress", progress_id as u32, &payload)
-                        .map_err(|message| {
-                            vaeljs_sqlite::Error::new(ErrorKind::Callback, message)
+                        .map_err(|failure| {
+                            vaeljs_sqlite::Error::new(failure.kind(), failure.message().to_owned())
                         })?;
                 }
                 Ok(())

@@ -406,7 +406,7 @@ macro_rules! lazy_group_factory {
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
-        BigInt, TextDecoder, queueMicrotask
+        BigInt, TextDecoder, textDecoderDecode, queueMicrotask
     } = deps;
     const isBuiltinBlockedFn = typeof _isBuiltinBlocked === "function" ? _isBuiltinBlocked : null;
 "#,
@@ -698,6 +698,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Request: webFetchExports.Request,
         URL, WritableStream,
         TextDecoder: web.encoding.TextDecoder,
+        // R3 (Sec M1): capture `decode` at boot, before any guest code can
+        // replace `TextDecoder.prototype.decode`; lazy `node:sea` must use
+        // this capture rather than binding whatever is installed when the
+        // group first loads.
+        textDecoderDecode: web.encoding && web.encoding.TextDecoder && web.encoding.TextDecoder.prototype && typeof web.encoding.TextDecoder.prototype.decode === "function" ? fnCallBind(web.encoding.TextDecoder.prototype.decode) : undefined,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind, bootFnBind,

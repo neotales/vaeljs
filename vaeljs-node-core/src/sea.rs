@@ -15,9 +15,19 @@
 //!
 //! An embedder may inject assets up to [`MAX_SEA_ASSET_BYTES`] (128 MiB), but
 //! the JavaScript `node:sea` accessors are bounded by the runtime's shared
-//! 64 MiB Blob/`TextDecoder` byte limit (`MAX_BLOB_BYTES`). `getRawAsset()`
+//! 64 MiB Blob/`TextDecoder` byte limit ([`MAX_SEA_READ_BYTES`]). `getRawAsset()`
 //! still copies assets larger than that, while `getAsset(key, encoding)` and
-//! `getAssetAsBlob()` throw a `RangeError` for an asset above 64 MiB.
+//! `getAssetAsBlob()` throw a `RangeError` (`ERR_OUT_OF_RANGE`) for an asset
+//! above 64 MiB, checked against the asset length before any bytes are copied.
+//! Node itself has no such cap; this is a documented VaelJS hardening limit.
+//!
+//! # Embedding only
+//!
+//! VaelJS SEA is embedder-only: there is no `--experimental-sea-config`
+//! flow, no blob trailer writer, and no injection step, so `isSea()` can
+//! only become `true` when a Rust embedder injects a bundle through
+//! `RuntimeOptions::with_sea_assets`. The shipped `vjs`/`vjs-lite` binaries
+//! always report `isSea() === false`.
 
 use std::sync::Arc;
 
@@ -27,10 +37,20 @@ pub const MAX_SEA_ASSETS: usize = 1024;
 /// Maximum length of an asset key in bytes.
 pub const MAX_SEA_ASSET_KEY_BYTES: usize = 512;
 
+/// Maximum size of one decoded/`Blob`-read asset in bytes (64 MiB).
+///
+/// This is the VaelJS hardening bound shared by `getAsset(key, encoding)`
+/// and `getAssetAsBlob()` (the JavaScript side reads the same value as
+/// `MAX_TO_BYTES`). It is compile-time coupled to the Web `TextDecoder`
+/// input cap below so the two documented limits cannot drift apart.
+pub const MAX_SEA_READ_BYTES: usize = 64 * 1024 * 1024;
+
+const _: () = assert!(MAX_SEA_READ_BYTES == vaeljs_builtins::web_intrinsics::MAX_TEXT_DECODE_BYTES);
+
 /// Maximum size of one asset in bytes (128 MiB).
 ///
 /// `node:sea`'s `getAsset(key, encoding)` and `getAssetAsBlob()` read through
-/// the runtime's 64 MiB Blob/`TextDecoder` budget (`MAX_BLOB_BYTES`), so an
+/// the runtime's 64 MiB Blob/`TextDecoder` budget ([`MAX_SEA_READ_BYTES`]), so an
 /// asset between 64 MiB and this limit can only be read with `getRawAsset()`.
 pub const MAX_SEA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 
@@ -160,6 +180,16 @@ impl SeaAssets {
             .iter()
             .find_map(|(existing, bytes)| (existing == key).then_some(bytes.as_ref()))
     }
+
+    /// Returns the byte length of `key` without copying its bytes, or `None`
+    /// when absent. Hosts expose this so `getAsset(key, encoding)` and
+    /// `getAssetAsBlob()` can enforce [`MAX_SEA_READ_BYTES`] before copying.
+    #[must_use]
+    pub fn byte_len(&self, key: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .find_map(|(existing, bytes)| (existing == key).then_some(bytes.len()))
+    }
 }
 
 #[cfg(test)]
@@ -178,6 +208,12 @@ mod tests {
         assert_eq!(assets.get("missing"), None);
         let clone = assets.clone();
         assert_eq!(clone, assets);
+        assert_eq!(assets.byte_len("a"), Some(2));
+        assert_eq!(assets.byte_len("missing"), None);
+        assert_eq!(
+            MAX_SEA_READ_BYTES,
+            vaeljs_builtins::web_intrinsics::MAX_TEXT_DECODE_BYTES
+        );
     }
 
     #[test]

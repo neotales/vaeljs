@@ -8740,23 +8740,44 @@ fn op_node_sea_get_asset_keys(state: &OpState) -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 struct SeaRawAssetDto {
     found: bool,
+    byte_length: Option<usize>,
     bytes: Option<ToJsBuffer>,
 }
 
 #[op2]
 #[serde]
 fn op_node_sea_get_raw_asset(state: &OpState, #[string] key: &str) -> SeaRawAssetDto {
-    let bytes = state.try_borrow::<SeaRuntimeState>().and_then(|state| {
+    let asset = state.try_borrow::<SeaRuntimeState>().and_then(|state| {
         state
             .assets
             .as_ref()
-            .and_then(|assets| assets.get(key))
-            .map(|bytes| deno_core::ToJsBuffer::from(bytes.to_vec()))
+            .and_then(|assets| assets.get(key).map(|bytes| (bytes.len(), bytes.to_vec())))
     });
-    SeaRawAssetDto {
-        found: bytes.is_some(),
-        bytes,
+    match asset {
+        Some((len, bytes)) => SeaRawAssetDto {
+            found: true,
+            byte_length: Some(len),
+            bytes: Some(ToJsBuffer::from(bytes)),
+        },
+        None => SeaRawAssetDto {
+            found: false,
+            byte_length: None,
+            bytes: None,
+        },
     }
+}
+
+/// Returns the asset length without copying any bytes, so the JS layer can
+/// enforce the 64 MiB decode/Blob bound before allocating a copy.
+#[op2]
+#[serde]
+fn op_node_sea_asset_length(state: &OpState, #[string] key: &str) -> Option<usize> {
+    state.try_borrow::<SeaRuntimeState>().and_then(|state| {
+        state
+            .assets
+            .as_ref()
+            .and_then(|assets| assets.byte_len(key))
+    })
 }
 
 #[op2(reentrant)]
@@ -8815,6 +8836,7 @@ deno_core::extension!(
         op_node_sea_is_sea,
         op_node_sea_get_asset_keys,
         op_node_sea_get_raw_asset,
+        op_node_sea_asset_length,
         op_node_test_managed,
         op_node_test_on_entry_done,
         op_node_v8_heap,
@@ -11331,6 +11353,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         vmCall: ops.op_node_vm_call,
         seaIsSea: ops.op_node_sea_is_sea,
         seaGetAssetKeys: ops.op_node_sea_get_asset_keys,
+        seaAssetLength: ops.op_node_sea_asset_length,
         seaGetRawAsset: (key) => {{
             const asset = ops.op_node_sea_get_raw_asset(key);
             return asset.found ? asset.bytes : null;
@@ -12485,8 +12508,7 @@ pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
     let mut sqlite = sqlite::SqliteState::default();
     sqlite.memory_only = memory_only;
     let isolate: &mut deno_core::v8::Isolate = js.v8_isolate();
-    // SAFETY: the runtime owns the isolate for its whole lifetime.
-    sqlite.isolate = Some(unsafe { isolate.as_raw_isolate_ptr() });
+    sqlite.isolate_handle = Some(isolate.thread_safe_handle());
     sqlite.context = Some(js.main_context());
     js.op_state().borrow_mut().put(sqlite);
 }

@@ -8,18 +8,82 @@
         const sqliteJsonStringify = typeof jsonStringify === "undefined" ? JSON.stringify : jsonStringify;
         const sqliteNumber = typeof numberCoerce === "undefined" ? Number : numberCoerce;
         const sqliteBigInt = typeof BigIntCtor === "undefined" ? BigInt : BigIntCtor;
+        // R2 (Sec L3): boot-captured intrinsics for every prototype
+        // dispatch this module performs. `bootProtos` carries the
+        // factory-time captures in both eager and lazy evaluation;
+        // the fnCallBind fallbacks only serve bare stand-alone harnesses.
+        const sqliteBootProtos = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
+        const sqliteFnCallBind = typeof fnCallBind === "function"
+            ? fnCallBind
+            : (fn) => Function.prototype.call.bind(fn);
+        const sqliteReflectApply = typeof reflectApplyIntrinsic === "function"
+            ? reflectApplyIntrinsic
+            : Reflect.apply;
+        const sqliteMapGet = sqliteBootProtos && typeof sqliteBootProtos.mapGetIntrinsic === "function"
+            ? sqliteBootProtos.mapGetIntrinsic
+            : sqliteFnCallBind(sqliteMap.prototype.get);
+        const sqliteMapSet = sqliteBootProtos && typeof sqliteBootProtos.mapSetIntrinsic === "function"
+            ? sqliteBootProtos.mapSetIntrinsic
+            : sqliteFnCallBind(sqliteMap.prototype.set);
+        const sqliteMapDelete = sqliteBootProtos && typeof sqliteBootProtos.mapDeleteIntrinsic === "function"
+            ? sqliteBootProtos.mapDeleteIntrinsic
+            : sqliteFnCallBind(sqliteMap.prototype.delete);
+        const sqliteMapClear = sqliteBootProtos && typeof sqliteBootProtos.mapClearIntrinsic === "function"
+            ? sqliteBootProtos.mapClearIntrinsic
+            : sqliteFnCallBind(sqliteMap.prototype.clear);
+        const sqliteMapForEach = sqliteBootProtos && typeof sqliteBootProtos.mapForEach === "function"
+            ? sqliteBootProtos.mapForEach
+            : sqliteFnCallBind(sqliteMap.prototype.forEach);
+        const sqliteMapSizeGet = sqliteBootProtos && typeof sqliteBootProtos.mapSizeGet === "function"
+            ? sqliteBootProtos.mapSizeGet
+            : typeof getOwnPropertyDescriptor === "function"
+                ? sqliteFnCallBind(getOwnPropertyDescriptor(sqliteMap.prototype, "size").get)
+                : (map) => map.size;
+        const sqliteSetHas = sqliteBootProtos && typeof sqliteBootProtos.setHasIntrinsic === "function"
+            ? sqliteBootProtos.setHasIntrinsic
+            : typeof bootSetHas === "function"
+                ? bootSetHas
+                : sqliteFnCallBind(sqliteSet.prototype.has);
+        const sqliteStringIndexOf = typeof stringIndexOf === "function"
+            ? stringIndexOf
+            : (value, needle) => value.indexOf(needle);
+        const sqliteStringCharCodeAt = typeof bootStringCharCodeAt === "function"
+            ? bootStringCharCodeAt
+            : (value, index) => value.charCodeAt(index);
+        const sqliteStringFromCharCode = typeof stringFromCharCode === "function"
+            ? stringFromCharCode
+            : String.fromCharCode;
+        // ASCII-only canonicalisation for function-name keys: SQLite
+        // function names are ASCII case-insensitive (the Rust engine
+        // lowercases with `to_ascii_lowercase`).
+        function sqliteCanonicalName(name) {
+            let out = "";
+            for (let i = 0; i < name.length; i++) {
+                const code = sqliteStringCharCodeAt(name, i);
+                out += code >= 65 && code <= 90 ? sqliteStringFromCharCode(code + 32) : name[i];
+            }
+            return out;
+        }
         const token = Symbol();
         const kLimits = Symbol("limits");
         const kBackup = Symbol("backup");
         const kCall = Symbol("call");
         const kGeneration = Symbol("generation");
+        const kStatementCount = Symbol("statementCount");
+        const kNextId = Symbol("nextId");
         const maxBytes = 32 * 1024 * 1024;
         const maxStatements = 256;
         const limitNames = [
             "length", "sqlLength", "column", "exprDepth", "compoundSelect", "vdbeOp",
             "functionArg", "attach", "likePatternLength", "variableNumber", "triggerDepth",
         ];
-        const limitNameSet = new sqliteSet(limitNames);
+        // R3 (Sec L2): populate without `Set` constructor iterable
+        // dispatch (`Array.prototype[Symbol.iterator]`/`Set.prototype.add`
+        // may be polluted before this lazy group loads).
+        const limitNameSet = new sqliteSet();
+        for (let i = 0; i < limitNames.length; i++) {
+            bootProtos.setAddIntrinsic(limitNameSet, limitNames[i]);
+        }
         const typeError = (message) => makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", message);
         const valueError = (message) => makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", message);
         const rangeError = (message) => makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", message);
@@ -27,7 +91,7 @@
         const notImplemented = (message) => makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", message);
         const checkString = (value, name) => {
             if (typeof value !== "string") throw typeError(`The "${name}" argument must be a string.`);
-            if (value.includes("\0")) throw valueError(`The "${name}" argument cannot contain NUL.`);
+            if (sqliteStringIndexOf(value, "\0") !== -1) throw valueError(`The "${name}" argument cannot contain NUL.`);
             return value;
         };
         const checkBoolean = (value, name) => {
@@ -53,9 +117,10 @@
                 if (held.state.handle !== null) {
                     try {
                         host.sqlite(held.state.handle, "closeStatement", "", {
+                            __proto__: null,
                             named: [], positional: [], bare: true, bigInts: false,
                             allowUnknown: false, instance: 0,
-                        }, { instance: held.instance }, held.dispatch);
+                        }, { __proto__: null, instance: held.instance }, held.dispatch);
                     } catch {}
                 }
             });
@@ -68,25 +133,35 @@
         // Callback wire format shared with the Rust backend. Blobs are base64 so
         // both engines can use the same dispatcher contract. Non-finite reals
         // use explicit tags because JSON cannot represent them.
+        // R2 (Sec M2): wire objects are null-prototype so a polluted
+        // `Object.prototype.toJSON` can never hijack callback
+        // serialisation (or smuggle a small payload past the 32 MiB
+        // pre-check below) when the dispatch stringifies the result.
         function encodeCallback(value) {
-            if (value === undefined || value === null) return { k: "null" };
-            if (typeof value === "boolean") return { k: "integer", v: value ? "1" : "0" };
+            if (value === undefined || value === null) return { __proto__: null, k: "null" };
+            if (typeof value === "boolean") return { __proto__: null, k: "integer", v: value ? "1" : "0" };
             if (typeof value === "number") {
-                if (value !== value) return { k: "nan" };
-                if (value === Infinity) return { k: "infinity" };
-                if (value === -Infinity) return { k: "negativeInfinity" };
-                if (bootNumberIsSafeInteger(value)) return { k: "integer", v: String(value) };
-                return { k: "real", v: value };
+                if (value !== value) return { __proto__: null, k: "nan" };
+                if (value === Infinity) return { __proto__: null, k: "infinity" };
+                if (value === -Infinity) return { __proto__: null, k: "negativeInfinity" };
+                if (bootNumberIsSafeInteger(value)) return { __proto__: null, k: "integer", v: String(value) };
+                return { __proto__: null, k: "real", v: value };
             }
             if (typeof value === "bigint") {
                 if (value < -9223372036854775808n || value > 9223372036854775807n) {
                     throw rangeError("BigInt value is too large to bind.");
                 }
-                return { k: "integer", v: String(value) };
+                return { __proto__: null, k: "integer", v: String(value) };
             }
-            if (typeof value === "string") return { k: "text", v: value };
+            if (typeof value === "string") {
+                // NSQL-04: callback return values (and aggregate
+                // accumulators, which flow through here) are charged
+                // against the same 32 MiB budget as binding arguments.
+                if (value.length * 3 > maxBytes) throw rangeError("SQLite callback value exceeds 32 MiB");
+                return { __proto__: null, k: "text", v: value };
+            }
             const bytes = copyBindBytes(value);
-            if (bytes !== null) return { k: "blob", v: host.bufferEncode(bytes, "base64") };
+            if (bytes !== null) return { __proto__: null, k: "blob", v: host.bufferEncode(bytes, "base64") };
             throw typeError("SQLite callback values must be primitive or binary.");
         }
         function decodeCallback(value, useBigInt) {
@@ -108,35 +183,37 @@
             throw typeError("SQLite callback returned an invalid value.");
         }
         function decodeCallbackList(list, useBigInt) {
-            const out = new Array(list.length);
-            for (let i = 0; i < list.length; i++) out[i] = decodeCallback(list[i], useBigInt);
+            const out = [];
+            for (let i = 0; i < list.length; i++) {
+                defineDataProp(out, i, decodeCallback(list[i], useBigInt));
+            }
             return out;
         }
         function encodeBindingsValue(value, charge) {
-            if (value === undefined || value === null) return { k: "null" };
-            if (typeof value === "boolean") return { k: "integer", v: value ? "1" : "0" };
+            if (value === undefined || value === null) return { __proto__: null, k: "null" };
+            if (typeof value === "boolean") return { __proto__: null, k: "integer", v: value ? "1" : "0" };
             if (typeof value === "number") {
-                if (value !== value) return { k: "nan" };
-                if (value === Infinity) return { k: "infinity" };
-                if (value === -Infinity) return { k: "negativeInfinity" };
-                if (bootNumberIsSafeInteger(value)) return { k: "integer", v: String(value) };
-                return { k: "real", v: value };
+                if (value !== value) return { __proto__: null, k: "nan" };
+                if (value === Infinity) return { __proto__: null, k: "infinity" };
+                if (value === -Infinity) return { __proto__: null, k: "negativeInfinity" };
+                if (bootNumberIsSafeInteger(value)) return { __proto__: null, k: "integer", v: String(value) };
+                return { __proto__: null, k: "real", v: value };
             }
             if (typeof value === "bigint") {
                 if (value < -9223372036854775808n || value > 9223372036854775807n) {
                     throw rangeError("BigInt value is too large to bind.");
                 }
-                return { k: "integer", v: String(value) };
+                return { __proto__: null, k: "integer", v: String(value) };
             }
             if (typeof value === "string") {
                 charge(value.length * 3);
-                return { k: "text", v: value };
+                return { __proto__: null, k: "text", v: value };
             }
             const bytes = copyBindBytes(value);
             if (bytes !== null) {
                 // Charge the original byte length before base64 expands it.
                 charge(bytes.byteLength);
-                return { k: "blob", v: host.bufferEncode(bytes, "base64") };
+                return { __proto__: null, k: "blob", v: host.bufferEncode(bytes, "base64") };
             }
             throw typeError("SQLite values must be null, Number, BigInt, string, boolean, or binary data.");
         }
@@ -163,21 +240,93 @@
                 charge(24);
                 return encodeBindingsValue(value, charge);
             }
-            let named = [];
+            // R2 (Sec L3): indexed defineDataProp loops instead of
+            // `.map`/`.slice` prototype dispatch, and each named
+            // parameter value is read exactly once via ownOpt.
+            const named = [];
+            let positionalStart = 0;
             if (args.length > 0) {
                 const first = args[0];
                 if (first !== null && typeof first === "object" && !bootArrayBufferIsView(first)
                     && !isRealArrayBuffer(first) && !isSharedArrayBuffer(first)) {
-                    named = objectKeys(first).map((key) => {
+                    const keys = objectKeys(first);
+                    let namedCount = 0;
+                    for (let i = 0; i < keys.length; i++) {
+                        const key = keys[i];
                         charge(key.length * 3);
-                        return [checkString(key, "parameter name"), encode(ownOpt(first, key))];
-                    });
-                    args = args.slice(1);
+                        const checkedKey = checkString(key, "parameter name");
+                        const pair = [];
+                        defineDataProp(pair, 0, checkedKey);
+                        defineDataProp(pair, 1, encode(ownOpt(first, key)));
+                        defineDataProp(named, namedCount, pair);
+                        namedCount++;
+                    }
+                    positionalStart = 1;
                 }
             }
-            return { named, positional: args.map(encode), bare: true, bigInts: false, allowUnknown: false, instance: 0 };
+            const positional = [];
+            let positionalCount = 0;
+            for (let i = positionalStart; i < args.length; i++) {
+                defineDataProp(positional, positionalCount, encode(args[i]));
+                positionalCount++;
+            }
+            const bindings = objectCreate(null);
+            defineDataProp(bindings, "named", named);
+            defineDataProp(bindings, "positional", positional);
+            defineDataProp(bindings, "bare", true);
+            defineDataProp(bindings, "bigInts", false);
+            defineDataProp(bindings, "allowUnknown", false);
+            defineDataProp(bindings, "instance", 0);
+            defineDataProp(bindings, "cursorId", 0);
+            return bindings;
+        }
+        // R2 (Rev #2): snapshot the encoded wire bindings. Encoded
+        // values are primitives (text/blob base64 strings, numbers),
+        // so copying the wire objects freezes the exact bytes bound
+        // at execution time; later caller mutation of a Uint8Array or
+        // of the named-parameter object cannot change `expandedSQL`.
+        function snapshotWireValue(value) {
+            const copy = objectCreate(null);
+            defineDataProp(copy, "k", value.k);
+            if (hasOwn(value, "v")) defineDataProp(copy, "v", value.v);
+            return copy;
+        }
+        function snapshotBindings(bindings) {
+            const named = [];
+            for (let i = 0; i < bindings.named.length; i++) {
+                const pair = [];
+                defineDataProp(pair, 0, bindings.named[i][0]);
+                defineDataProp(pair, 1, snapshotWireValue(bindings.named[i][1]));
+                defineDataProp(named, i, pair);
+            }
+            const positional = [];
+            for (let i = 0; i < bindings.positional.length; i++) {
+                defineDataProp(positional, i, snapshotWireValue(bindings.positional[i]));
+            }
+            const snapshot = objectCreate(null);
+            defineDataProp(snapshot, "named", named);
+            defineDataProp(snapshot, "positional", positional);
+            return snapshot;
+        }
+        function bindingsFromSnapshot(snapshot) {
+            const bindings = objectCreate(null);
+            defineDataProp(bindings, "named", snapshot.named);
+            defineDataProp(bindings, "positional", snapshot.positional);
+            defineDataProp(bindings, "bare", true);
+            defineDataProp(bindings, "bigInts", false);
+            defineDataProp(bindings, "allowUnknown", false);
+            defineDataProp(bindings, "instance", 0);
+            defineDataProp(bindings, "cursorId", 0);
+            return bindings;
         }
         function decodeValue(value) {
+            // NSQL-15: the QuickJS host returns typed primitives directly
+            // (null, number incl. NaN/Infinity, string, BigInt, typed-array
+            // blob); only the V8 host uses tagged {k, v} wire objects.
+            if (value === null || typeof value === "number" || typeof value === "string"
+                || typeof value === "bigint" || bootArrayBufferIsView(value)) {
+                return value;
+            }
             if (value.k === "null") return null;
             if (value.k === "integer") return sqliteBigInt(value.v);
             if (value.k === "real") return value.v;
@@ -186,16 +335,24 @@
         }
         function decodeRows(out, returnArrays) {
             if (!out || !out.rows) return [];
-            return out.rows.map((values) => {
+            const rows = [];
+            for (let r = 0; r < out.rows.length; r++) {
+                const values = out.rows[r];
                 if (returnArrays) {
-                    const row = new Array(out.names.length);
-                    for (let i = 0; i < out.names.length; i++) row[i] = decodeValue(values[i]);
-                    return row;
+                    const row = [];
+                    for (let i = 0; i < out.names.length; i++) {
+                        defineDataProp(row, i, decodeValue(values[i]));
+                    }
+                    defineDataProp(rows, r, row);
+                } else {
+                    const row = objectCreate(null);
+                    for (let i = 0; i < out.names.length; i++) {
+                        defineDataProp(row, out.names[i], decodeValue(values[i]));
+                    }
+                    defineDataProp(rows, r, row);
                 }
-                const row = objectCreate(null);
-                for (let i = 0; i < out.names.length; i++) row[out.names[i]] = decodeValue(values[i]);
-                return row;
-            });
+            }
+            return rows;
         }
 
         function checkLimitValue(value) {
@@ -218,25 +375,45 @@
             #nextId = 1;
             #generation = 0;
             #functions = new sqliteMap();
+            // R2 (Rev #1): canonical `(name, arity, kind)` -> live
+            // callback id, so a replacement registration can delete the
+            // superseded closure from #functions instead of leaking it.
+            #functionKeys = new sqliteMap();
             #authorizer = null;
             #limits = null;
             #dispatch;
             constructor(location, options = {}) {
                 this.#path = checkString(location, "location");
                 checkObject(options, "options");
-                for (const key of [
-                    "open", "readOnly", "enableForeignKeyConstraints",
-                    "enableDoubleQuotedStringLiterals", "enableLoadExtension",
-                    "allowExtension", "defensive", "readBigInts", "returnArrays",
-                    "allowBareNamedParameters", "allowUnknownNamedParameters",
-                ]) {
-                    const value = ownOpt(options, key);
-                    if (value !== undefined) checkBoolean(value, `options.${key}`);
-                }
-                if (ownOpt(options, "enableLoadExtension") === true) {
+                // R2 (Sec L3): every option is read exactly once via
+                // ownOpt; validation and #options both use the locals,
+                // so a getter cannot change its value between checks.
+                const optOpen = ownOpt(options, "open");
+                if (optOpen !== undefined) checkBoolean(optOpen, "options.open");
+                const optReadOnly = ownOpt(options, "readOnly");
+                if (optReadOnly !== undefined) checkBoolean(optReadOnly, "options.readOnly");
+                const optForeignKeys = ownOpt(options, "enableForeignKeyConstraints");
+                if (optForeignKeys !== undefined) checkBoolean(optForeignKeys, "options.enableForeignKeyConstraints");
+                const optDoubleQuotes = ownOpt(options, "enableDoubleQuotedStringLiterals");
+                if (optDoubleQuotes !== undefined) checkBoolean(optDoubleQuotes, "options.enableDoubleQuotedStringLiterals");
+                const optEnableLoadExtension = ownOpt(options, "enableLoadExtension");
+                if (optEnableLoadExtension !== undefined) checkBoolean(optEnableLoadExtension, "options.enableLoadExtension");
+                const optAllowExtension = ownOpt(options, "allowExtension");
+                if (optAllowExtension !== undefined) checkBoolean(optAllowExtension, "options.allowExtension");
+                const optDefensive = ownOpt(options, "defensive");
+                if (optDefensive !== undefined) checkBoolean(optDefensive, "options.defensive");
+                const optReadBigInts = ownOpt(options, "readBigInts");
+                if (optReadBigInts !== undefined) checkBoolean(optReadBigInts, "options.readBigInts");
+                const optReturnArrays = ownOpt(options, "returnArrays");
+                if (optReturnArrays !== undefined) checkBoolean(optReturnArrays, "options.returnArrays");
+                const optAllowBare = ownOpt(options, "allowBareNamedParameters");
+                if (optAllowBare !== undefined) checkBoolean(optAllowBare, "options.allowBareNamedParameters");
+                const optAllowUnknown = ownOpt(options, "allowUnknownNamedParameters");
+                if (optAllowUnknown !== undefined) checkBoolean(optAllowUnknown, "options.allowUnknownNamedParameters");
+                if (optEnableLoadExtension === true) {
                     throw stateError("Cannot enable extension loading because it was disabled at database creation.");
                 }
-                if (ownOpt(options, "allowExtension") === true) {
+                if (optAllowExtension === true) {
                     throw makeNodeError(makeError, "ERR_SQLITE_EXTENSION_DISABLED", "SQLite extensions are disabled");
                 }
                 const timeout = ownOpt(options, "timeout") ?? 0;
@@ -247,67 +424,80 @@
                 const requestedLimits = ownOpt(options, "limits");
                 if (requestedLimits !== undefined) {
                     checkObject(requestedLimits, "options.limits");
-                    for (const name of limitNames) {
+                    for (let i = 0; i < limitNames.length; i++) {
+                        const name = limitNames[i];
                         const value = ownOpt(requestedLimits, name);
                         if (value === undefined) continue;
-                        limits[name] = checkLimitValue(value);
+                        defineDataProp(limits, name, checkLimitValue(value));
                     }
                 }
                 this.#options = {
                     __proto__: null,
-                    readOnly: ownOpt(options, "readOnly") ?? false,
-                    foreignKeys: ownOpt(options, "enableForeignKeyConstraints") ?? true,
-                    doubleQuotes: ownOpt(options, "enableDoubleQuotedStringLiterals") ?? false,
+                    readOnly: optReadOnly ?? false,
+                    foreignKeys: optForeignKeys ?? true,
+                    doubleQuotes: optDoubleQuotes ?? false,
                     timeout,
-                    defensive: ownOpt(options, "defensive") ?? true,
+                    defensive: optDefensive ?? true,
                     limits,
-                    open: ownOpt(options, "open") ?? true,
-                    readBigInts: ownOpt(options, "readBigInts") ?? false,
-                    returnArrays: ownOpt(options, "returnArrays") ?? false,
-                    allowBareNamedParameters: ownOpt(options, "allowBareNamedParameters") ?? true,
-                    allowUnknownNamedParameters: ownOpt(options, "allowUnknownNamedParameters") ?? false,
+                    open: optOpen ?? true,
+                    readBigInts: optReadBigInts ?? false,
+                    returnArrays: optReturnArrays ?? false,
+                    allowBareNamedParameters: optAllowBare ?? true,
+                    allowUnknownNamedParameters: optAllowUnknown ?? false,
                 };
                 this.#state = { handle: null, statements: 0 };
                 this.#dispatch = (kind, id, payload) => this.#dispatchCall(kind, id, payload);
                 if (this.#options.open) this.open();
             }
-            [kCall](action, sql = "", bindings = { named: [], positional: [], bare: true, bigInts: false, allowUnknown: false, instance: 0 }, extra = {}) {
+            // R3 (Sec M2): every `bindings`/`extra` literal forwarded to
+            // `host.sqlite*` (here and at the `sqliteOpen`/`sqliteBackup`/
+            // `sqliteFunction`/`sqliteAggregate` call sites) is
+            // null-prototype, so `Object.prototype.reset`/`cursorId`
+            // pollution can never smuggle wire fields past the host reads.
+            [kCall](action, sql = "", bindings = { __proto__: null, named: [], positional: [], bare: true, bigInts: false, allowUnknown: false, instance: 0, cursorId: 0 }, extra = { __proto__: null }) {
                 if (!this.isOpen) throw stateError("database is not open");
                 return host.sqlite(this.#state.handle, action, sql, bindings, extra, this.#dispatch);
             }
             [kGeneration]() { return this.#generation; }
+            [kStatementCount]() { return this.#state.statements; }
+            [kNextId]() { return this.#nextId++; }
             #dispatchCall(kind, id, payload) {
                 const args = sqliteJsonParse(payload);
                 if (kind === "scalar") {
-                    const entry = this.#functions.get(id);
+                    const entry = sqliteMapGet(this.#functions, id);
                     if (entry === undefined || entry.type !== "scalar") throw typeError("Unknown SQLite function");
-                    const result = entry.fn(...decodeCallbackList(args, entry.useBigIntArguments));
+                    const result = sqliteReflectApply(entry.fn, undefined, decodeCallbackList(args, entry.useBigIntArguments));
                     return sqliteJsonStringify(encodeCallback(result));
                 }
                 if (kind === "aggregateStart") {
-                    const entry = this.#functions.get(id);
+                    const entry = sqliteMapGet(this.#functions, id);
                     if (entry === undefined || entry.type !== "aggregate") throw typeError("Unknown SQLite aggregate");
                     const value = typeof entry.start === "function" ? entry.start() : entry.start;
                     return sqliteJsonStringify(encodeCallback(value));
                 }
                 if (kind === "aggregateStep" || kind === "aggregateInverse") {
-                    const entry = this.#functions.get(id);
+                    const entry = sqliteMapGet(this.#functions, id);
                     if (entry === undefined || entry.type !== "aggregate") throw typeError("Unknown SQLite aggregate");
+                    // values[0] is the accumulator; step/inverse receive
+                    // (acc, ...rest) without a prototype-dispatched shift.
                     const values = decodeCallbackList(args, entry.useBigIntArguments);
-                    const acc = values.shift();
                     const fn = kind === "aggregateStep" ? entry.step : entry.inverse;
-                    return sqliteJsonStringify(encodeCallback(fn(acc, ...values)));
+                    return sqliteJsonStringify(encodeCallback(sqliteReflectApply(fn, undefined, values)));
                 }
                 if (kind === "aggregateResult") {
-                    const entry = this.#functions.get(id);
+                    const entry = sqliteMapGet(this.#functions, id);
                     if (entry === undefined || entry.type !== "aggregate") throw typeError("Unknown SQLite aggregate");
-                    const acc = decodeCallback(sqliteJsonParse(payload)[0] ?? { k: "null" }, entry.useBigIntArguments);
+                    const acc = decodeCallback(args[0] ?? { __proto__: null, k: "null" }, entry.useBigIntArguments);
                     return sqliteJsonStringify(encodeCallback(entry.result === undefined ? acc : entry.result(acc)));
                 }
                 if (kind === "authorize") {
                     const cb = this.#authorizer;
                     if (cb === null) return "0";
-                    const [action, arg1, arg2, database, accessor] = args;
+                    const action = args[0];
+                    const arg1 = args[1];
+                    const arg2 = args[2];
+                    const database = args[3];
+                    const accessor = args[4];
                     const code = cb(action, arg1, arg2, database, accessor);
                     if (code !== 0 && code !== 1 && code !== 2) {
                         throw rangeError("Authorizer callback returned a invalid authorization code");
@@ -315,7 +505,7 @@
                     return String(code);
                 }
                 if (kind === "progress") {
-                    const entry = this.#functions.get(id);
+                    const entry = sqliteMapGet(this.#functions, id);
                     if (entry !== undefined) entry.fn({ totalPages: args[0], remainingPages: args[1] });
                     return "null";
                 }
@@ -324,6 +514,7 @@
             open() {
                 if (this.isOpen) throw stateError("database is already open");
                 const opened = host.sqliteOpen(this.#path, {
+                    __proto__: null,
                     readOnly: this.#options.readOnly,
                     foreignKeys: this.#options.foreignKeys,
                     doubleQuotes: this.#options.doubleQuotes,
@@ -344,7 +535,8 @@
                 if (!this.isOpen) throw stateError("database is not open");
                 this[kCall]("close");
                 this.#state.handle = null;
-                this.#functions.clear();
+                sqliteMapClear(this.#functions);
+                sqliteMapClear(this.#functionKeys);
                 this.#authorizer = null;
                 this.#generation++;
             }
@@ -358,32 +550,36 @@
                 return this.#limits;
             }
             [kLimits]() {
-                const get = (name) => this[kCall]("limitGet", "", undefined, { name }).limit;
+                const get = (name) => this[kCall]("limitGet", "", undefined, { __proto__: null, name }).limit;
                 const set = (name, value) => {
                     if (value === null) throw typeError("Limit value must be a non-negative integer or Infinity.");
                     const checked = checkLimitValue(value);
                     this[kCall]("limitSet", "", undefined,
-                        checked === Infinity ? { name, reset: true } : { name, value: checked });
+                        checked === Infinity ? { __proto__: null, name, reset: true } : { __proto__: null, name, value: checked });
                 };
                 const target = objectCreate(null);
                 return new Proxy(target, {
                     get(_target, property) {
-                        if (typeof property !== "string" || !limitNameSet.has(property)) return undefined;
+                        if (typeof property !== "string" || !sqliteSetHas(limitNameSet, property)) return undefined;
                         return get(property);
                     },
                     set(_target, property, value) {
-                        if (typeof property !== "string" || !limitNameSet.has(property)) return true;
+                        if (typeof property !== "string" || !sqliteSetHas(limitNameSet, property)) return true;
                         set(property, value);
                         return true;
                     },
-                    has(_target, property) { return typeof property === "string" && limitNameSet.has(property); },
-                    ownKeys() { return limitNames.slice(); },
+                    has(_target, property) { return typeof property === "string" && sqliteSetHas(limitNameSet, property); },
+                    ownKeys() {
+                        const keys = [];
+                        for (let i = 0; i < limitNames.length; i++) defineDataProp(keys, i, limitNames[i]);
+                        return keys;
+                    },
                     getOwnPropertyDescriptor(_target, property) {
-                        if (typeof property !== "string" || !limitNameSet.has(property)) return undefined;
+                        if (typeof property !== "string" || !sqliteSetHas(limitNameSet, property)) return undefined;
                         return { value: get(property), writable: true, enumerable: true, configurable: true };
                     },
                     defineProperty(_target, property, descriptor) {
-                        if (typeof property !== "string" || !limitNameSet.has(property)) return true;
+                        if (typeof property !== "string" || !sqliteSetHas(limitNameSet, property)) return true;
                         if ("value" in descriptor) set(property, descriptor.value);
                         return true;
                     },
@@ -406,12 +602,12 @@
                 let progressId = -1;
                 if (progress !== undefined) {
                     progressId = this.#nextId++;
-                    this.#functions.set(progressId, { type: "progress", fn: progress });
+                    sqliteMapSet(this.#functions, progressId, { type: "progress", fn: progress });
                 }
                 try {
-                    return host.sqliteBackup(this.#state.handle, path, { rate, source, target }, progressId, this.#dispatch);
+                    return host.sqliteBackup(this.#state.handle, path, { __proto__: null, rate, source, target }, progressId, this.#dispatch);
                 } finally {
-                    if (progressId >= 0) this.#functions.delete(progressId);
+                    if (progressId >= 0) sqliteMapDelete(this.#functions, progressId);
                 }
             }
             exec(sql) {
@@ -422,22 +618,31 @@
             prepare(sql, options = {}) {
                 checkString(sql, "sql");
                 checkObject(options, "options");
-                for (const key of ["readBigInts", "returnArrays", "allowBareNamedParameters", "allowUnknownNamedParameters", "persistent"]) {
-                    const value = ownOpt(options, key);
-                    if (value !== undefined) checkBoolean(value, `options.${key}`);
-                }
+                // R2 (Sec L3): single-read locals, reused below.
+                const optReadBigInts = ownOpt(options, "readBigInts");
+                if (optReadBigInts !== undefined) checkBoolean(optReadBigInts, "options.readBigInts");
+                const optReturnArrays = ownOpt(options, "returnArrays");
+                if (optReturnArrays !== undefined) checkBoolean(optReturnArrays, "options.returnArrays");
+                const optAllowBare = ownOpt(options, "allowBareNamedParameters");
+                if (optAllowBare !== undefined) checkBoolean(optAllowBare, "options.allowBareNamedParameters");
+                const optAllowUnknown = ownOpt(options, "allowUnknownNamedParameters");
+                if (optAllowUnknown !== undefined) checkBoolean(optAllowUnknown, "options.allowUnknownNamedParameters");
+                const optPersistent = ownOpt(options, "persistent");
+                if (optPersistent !== undefined) checkBoolean(optPersistent, "options.persistent");
                 if (!this.isOpen) throw stateError("database is not open");
                 if (this.#state.statements >= maxStatements) throw rangeError("SQLite statement limit exceeded");
                 const out = this[kCall]("prepare", sql);
                 const instance = this.#nextId++;
-                const statement = new StatementSync(token, this, this.#state, out.source ?? sql, out.expanded ?? null, {
-                    bigInts: ownOpt(options, "readBigInts") ?? this.#options.readBigInts,
-                    returnArrays: ownOpt(options, "returnArrays") ?? this.#options.returnArrays,
-                    bare: ownOpt(options, "allowBareNamedParameters") ?? this.#options.allowBareNamedParameters,
-                    allowUnknown: ownOpt(options, "allowUnknownNamedParameters") ?? this.#options.allowUnknownNamedParameters,
+                const statement = new StatementSync(token, this, this.#state, out.source ?? sql, {
+                    bigInts: optReadBigInts ?? this.#options.readBigInts,
+                    returnArrays: optReturnArrays ?? this.#options.returnArrays,
+                    bare: optAllowBare ?? this.#options.allowBareNamedParameters,
+                    allowUnknown: optAllowUnknown ?? this.#options.allowUnknownNamedParameters,
                     instance,
                 });
-                if (statementFinalizer) {
+                // NSQL-11: `persistent: true` statements are not finalized
+                // by garbage collection; the caller must close() them.
+                if (statementFinalizer && optPersistent !== true) {
                     finalizationRegister(statementFinalizer, statement, {
                         state: this.#state,
                         instance,
@@ -449,7 +654,7 @@
             location(dbName = "main") { return this[kCall]("location", checkString(dbName, "dbName")).location; }
             enableDefensive(active) {
                 checkBoolean(active, "active");
-                this[kCall]("defensive", "", undefined, { active });
+                this[kCall]("defensive", "", undefined, { __proto__: null, active });
             }
             function(name, optionsOrFunction, maybeFunction) {
                 if (!this.isOpen) throw stateError("database is not open");
@@ -467,59 +672,93 @@
                 }
                 checkString(name, "name");
                 checkFunction(fn, "function");
-                for (const key of ["deterministic", "directOnly", "useBigIntArguments", "varargs"]) {
-                    const value = ownOpt(options, key);
-                    if (value !== undefined) checkBoolean(value, `options.${key}`);
-                }
+                // R2 (Sec L3): single-read option locals.
+                const optDeterministic = ownOpt(options, "deterministic");
+                if (optDeterministic !== undefined) checkBoolean(optDeterministic, "options.deterministic");
+                const optDirectOnly = ownOpt(options, "directOnly");
+                if (optDirectOnly !== undefined) checkBoolean(optDirectOnly, "options.directOnly");
+                const optUseBigIntArguments = ownOpt(options, "useBigIntArguments");
+                if (optUseBigIntArguments !== undefined) checkBoolean(optUseBigIntArguments, "options.useBigIntArguments");
+                const optVarargs = ownOpt(options, "varargs");
+                if (optVarargs !== undefined) checkBoolean(optVarargs, "options.varargs");
+                const nArg = optVarargs === true ? -1 : fn.length;
+                const functionKey = sqliteCanonicalName(name) + "\0" + nArg + "\0scalar";
                 const id = this.#nextId++;
-                this.#functions.set(id, { type: "scalar", fn, useBigIntArguments: ownOpt(options, "useBigIntArguments") === true });
+                sqliteMapSet(this.#functions, id, { type: "scalar", fn, useBigIntArguments: optUseBigIntArguments === true });
                 try {
                     host.sqliteFunction(this.#state.handle, name, {
-                        deterministic: ownOpt(options, "deterministic") === true,
-                        directOnly: ownOpt(options, "directOnly") === true,
-                        varargs: ownOpt(options, "varargs") === true,
-                        nArg: ownOpt(options, "varargs") === true ? -1 : fn.length,
+                        __proto__: null,
+                        deterministic: optDeterministic === true,
+                        directOnly: optDirectOnly === true,
+                        varargs: optVarargs === true,
+                        nArg,
                         window: false,
                     }, id);
                 } catch (error) {
-                    this.#functions.delete(id);
+                    sqliteMapDelete(this.#functions, id);
                     throw error;
                 }
+                // R2 (Rev #1): the engine replaced any previous scalar
+                // with this canonical key; drop its JS closure too.
+                const replacedId = sqliteMapGet(this.#functionKeys, functionKey);
+                if (replacedId !== undefined && replacedId !== id) {
+                    sqliteMapDelete(this.#functions, replacedId);
+                }
+                sqliteMapSet(this.#functionKeys, functionKey, id);
             }
             aggregate(name, options) {
                 if (!this.isOpen) throw stateError("database is not open");
                 checkString(name, "name");
                 checkObject(options, "options");
                 if (!hasOwn(options, "start")) throw typeError('The "options.start" argument must be a function or a primitive value.');
-                if (ownOpt(options, "step") === undefined) throw typeError('The "options.step" argument must be a function.');
-                checkFunction(ownOpt(options, "step"), "options.step");
-                if (ownOpt(options, "result") !== undefined) checkFunction(ownOpt(options, "result"), "options.result");
-                if (ownOpt(options, "inverse") !== undefined) checkFunction(ownOpt(options, "inverse"), "options.inverse");
-                for (const key of ["deterministic", "directOnly", "useBigIntArguments", "varargs"]) {
-                    const value = ownOpt(options, key);
-                    if (value !== undefined) checkBoolean(value, `options.${key}`);
-                }
+                // R2 (Sec L3): each option read exactly once via ownOpt.
+                const start = ownOpt(options, "start");
+                const step = ownOpt(options, "step");
+                if (step === undefined) throw typeError('The "options.step" argument must be a function.');
+                checkFunction(step, "options.step");
+                const resultOption = ownOpt(options, "result");
+                if (resultOption !== undefined) checkFunction(resultOption, "options.result");
+                const inverseOption = ownOpt(options, "inverse");
+                if (inverseOption !== undefined) checkFunction(inverseOption, "options.inverse");
+                const optDeterministic = ownOpt(options, "deterministic");
+                if (optDeterministic !== undefined) checkBoolean(optDeterministic, "options.deterministic");
+                const optDirectOnly = ownOpt(options, "directOnly");
+                if (optDirectOnly !== undefined) checkBoolean(optDirectOnly, "options.directOnly");
+                const optUseBigIntArguments = ownOpt(options, "useBigIntArguments");
+                if (optUseBigIntArguments !== undefined) checkBoolean(optUseBigIntArguments, "options.useBigIntArguments");
+                const optVarargs = ownOpt(options, "varargs");
+                if (optVarargs !== undefined) checkBoolean(optVarargs, "options.varargs");
+                const isWindow = inverseOption !== undefined;
+                const nArg = optVarargs === true ? -1 : (step.length > 1 ? step.length - 1 : 0);
+                const functionKey = sqliteCanonicalName(name) + "\0" + nArg + "\0" + (isWindow ? "window" : "aggregate");
                 const id = this.#nextId++;
-                this.#functions.set(id, {
+                sqliteMapSet(this.#functions, id, {
                     type: "aggregate",
-                    start: ownOpt(options, "start"),
-                    step: ownOpt(options, "step"),
-                    useBigIntArguments: ownOpt(options, "useBigIntArguments") === true,
-                    result: ownOpt(options, "result"),
-                    inverse: ownOpt(options, "inverse") ?? (() => { throw typeError("SQLite aggregate has no inverse"); }),
+                    start,
+                    step,
+                    useBigIntArguments: optUseBigIntArguments === true,
+                    result: resultOption,
+                    inverse: inverseOption ?? (() => { throw typeError("SQLite aggregate has no inverse"); }),
                 });
                 try {
                     host.sqliteAggregate(this.#state.handle, name, {
-                        deterministic: ownOpt(options, "deterministic") === true,
-                        directOnly: ownOpt(options, "directOnly") === true,
-                        varargs: ownOpt(options, "varargs") === true,
-                        nArg: ownOpt(options, "varargs") === true ? -1 : Math.max(ownOpt(options, "step").length - 1, 0),
-                        window: ownOpt(options, "inverse") !== undefined,
+                        __proto__: null,
+                        deterministic: optDeterministic === true,
+                        directOnly: optDirectOnly === true,
+                        varargs: optVarargs === true,
+                        nArg,
+                        window: isWindow,
                     }, id);
                 } catch (error) {
-                    this.#functions.delete(id);
+                    sqliteMapDelete(this.#functions, id);
                     throw error;
                 }
+                // R2 (Rev #1): drop the replaced aggregate closure.
+                const replacedId = sqliteMapGet(this.#functionKeys, functionKey);
+                if (replacedId !== undefined && replacedId !== id) {
+                    sqliteMapDelete(this.#functions, replacedId);
+                }
+                sqliteMapSet(this.#functionKeys, functionKey, id);
             }
             setAuthorizer(callback) {
                 if (!this.isOpen) throw stateError("database is not open");
@@ -542,7 +781,7 @@
                 checkString(dbName, "options.db");
                 const bytes = copyBindBytes(buffer);
                 if (bytes === null) throw typeError('The "buffer" argument must be an ArrayBuffer or ArrayBufferView.');
-                this[kCall]("deserialize", dbName, undefined, { buffer: host.bufferEncode(bytes, "base64") });
+                this[kCall]("deserialize", dbName, undefined, { __proto__: null, buffer: host.bufferEncode(bytes, "base64") });
             }
             createTagStore(maxSize = 1000) {
                 if (!bootNumberIsSafeInteger(maxSize) || maxSize <= 0) {
@@ -575,18 +814,25 @@
             #state;
             #source;
             #expanded;
+            #expandedDirty = true;
+            // R2 (Rev #2): encoded-bindings snapshot for lazy
+            // expandedSQL, immune to later caller mutation.
+            #lastBindings = null;
+            // R2 (Rev #3): cursor id of the one active iterate()
+            // iterator on this statement, 0 when none is active.
+            #activeCursorId = 0;
             #bigInts;
             #returnArrays;
             #bare;
             #allowUnknown;
             #instance;
-            constructor(secret, database, databaseState, source, expanded, options) {
+            constructor(secret, database, databaseState, source, options) {
                 if (secret !== token) throw typeError("Illegal constructor");
                 this.#database = database;
                 this.#databaseState = databaseState;
                 this.#state = options;
                 this.#source = source;
-                this.#expanded = expanded;
+                this.#expanded = null;
                 this.#bigInts = options.bigInts;
                 this.#returnArrays = options.returnArrays;
                 this.#bare = options.bare;
@@ -601,10 +847,24 @@
             }
             close() {
                 this.#require();
+                // Finalize any live iterate() cursor first (NSQL-03).
+                try {
+                    this.#database[kCall]("iterateClose", "", undefined, {
+                        __proto__: null,
+                        instance: this.#instance,
+                        cursorId: this.#activeCursorId,
+                    });
+                } catch {}
                 this.#state = null;
+                // R2 (Rev #3): release retained execution buffers (up to
+                // the 32 MiB binding budget) and cursor state on close.
+                this.#lastBindings = null;
+                this.#expanded = null;
+                this.#expandedDirty = true;
+                this.#activeCursorId = 0;
                 if (statementFinalizer) finalizationUnregister(statementFinalizer, this);
                 try {
-                    this.#database[kCall]("closeStatement", "", undefined, { instance: this.#instance });
+                    this.#database[kCall]("closeStatement", "", undefined, { __proto__: null, instance: this.#instance });
                 } finally {
                     this.#databaseState.statements--;
                 }
@@ -617,8 +877,18 @@
                 bindings.bigInts = this.#bigInts;
                 bindings.allowUnknown = this.#allowUnknown;
                 bindings.instance = this.#instance;
+                bindings.cursorId = 0;
                 const out = this.#database[kCall](action, this.#source, bindings);
-                if (action !== "columns" && typeof out.expanded === "string") this.#expanded = out.expanded;
+                // NSQL-02/R2: remember an encoded snapshot of the
+                // bindings for a lazy expandedSQL read instead of
+                // expanding (and retaining) on every call. The snapshot
+                // is taken from the encoded wire values, so caller-side
+                // mutation after execution cannot change the expansion.
+                if (action !== "columns") {
+                    this.#lastBindings = snapshotBindings(bindings);
+                    this.#expanded = null;
+                    this.#expandedDirty = true;
+                }
                 return out;
             }
             all(...params) { return decodeRows(this.#call("all", params), this.#returnArrays); }
@@ -627,28 +897,150 @@
                 const out = this.#call("run", params);
                 return { changes: decodeValue(out.changes), lastInsertRowid: decodeValue(out.lastInsertRowid) };
             }
-            iterate(...params) { return this.all(...params)[Symbol.iterator](); }
+            iterate(...params) {
+                this.#require();
+                const statement = this;
+                // R2 (Rev #3): each iterate() allocates a fresh monotonic
+                // cursor id and becomes the statement's one active
+                // cursor. Starting a new iterator closes the previous
+                // host cursor; the previous JS iterator is invalidated
+                // and its next()/return() throw ERR_INVALID_STATE.
+                const cursorId = statement.#database[kNextId]();
+                const previousCursorId = statement.#activeCursorId;
+                statement.#activeCursorId = cursorId;
+                if (previousCursorId !== 0) {
+                    try {
+                        statement.#database[kCall]("iterateClose", "", undefined, {
+                            __proto__: null,
+                            instance: statement.#instance,
+                            cursorId: previousCursorId,
+                        });
+                    } catch {}
+                }
+                let started = false;
+                let finished = false;
+                const clearActive = () => {
+                    if (statement.#activeCursorId === cursorId) statement.#activeCursorId = 0;
+                };
+                const assertActive = () => {
+                    if (statement.#activeCursorId !== cursorId) {
+                        throw stateError("iterator was invalidated");
+                    }
+                };
+                const callCursor = (action, args) => {
+                    statement.#require();
+                    const bindings = encodeBindings(args);
+                    bindings.bare = statement.#bare;
+                    bindings.bigInts = statement.#bigInts;
+                    bindings.allowUnknown = statement.#allowUnknown;
+                    bindings.instance = statement.#instance;
+                    bindings.cursorId = cursorId;
+                    const snapshot = action === "iterateStart" ? snapshotBindings(bindings) : null;
+                    const out = statement.#database[kCall](action, statement.#source, bindings);
+                    if (snapshot !== null) {
+                        statement.#lastBindings = snapshot;
+                        statement.#expanded = null;
+                        statement.#expandedDirty = true;
+                    }
+                    return out;
+                };
+                const closeCursor = () => {
+                    if (finished) return;
+                    finished = true;
+                    clearActive();
+                    if (started) {
+                        try { callCursor("iterateClose", []); } catch {}
+                    }
+                };
+                // NSQL-03: true streaming — prepare+bind once on start, then
+                // one host step per row. Breaking out of for..of (or
+                // return()/throw()) finalizes the cursor immediately.
+                return {
+                    next() {
+                        if (finished) return { value: undefined, done: true };
+                        assertActive();
+                        try {
+                            for (;;) {
+                                const wasStarted = started;
+                                const out = callCursor(
+                                    wasStarted ? "iterateNext" : "iterateStart",
+                                    wasStarted ? [] : params,
+                                );
+                                if (!wasStarted) started = true;
+                                if (out.rows && out.rows.length > 0) {
+                                    return { value: decodeRows(out, statement.#returnArrays)[0], done: false };
+                                }
+                                if (wasStarted) {
+                                    finished = true;
+                                    clearActive();
+                                    return { value: undefined, done: true };
+                                }
+                            }
+                        } catch (error) {
+                            closeCursor();
+                            throw error;
+                        }
+                    },
+                    return(value) {
+                        if (!finished) assertActive();
+                        closeCursor();
+                        return { value, done: true };
+                    },
+                    throw(error) {
+                        closeCursor();
+                        throw error;
+                    },
+                    [Symbol.iterator]() { return this; },
+                };
+            }
             columns() {
-                return this.#call("columns", []).columns.map((info) => {
+                const infos = this.#call("columns", []).columns;
+                const columns = [];
+                for (let i = 0; i < infos.length; i++) {
+                    const info = infos[i];
                     const column = objectCreate(null);
-                    for (const key of objectKeys(info)) column[key] = info[key];
-                    return column;
-                });
+                    const keys = objectKeys(info);
+                    for (let j = 0; j < keys.length; j++) {
+                        defineDataProp(column, keys[j], info[keys[j]]);
+                    }
+                    defineDataProp(columns, i, column);
+                }
+                return columns;
             }
             stat(counter) {
                 this.#require();
                 if (typeof counter !== "string") throw typeError('The "counter" argument must be a string.');
                 const out = this.#database[kCall]("stat", this.#source, undefined,
-                    { counter, resetStats: false, instance: this.#instance });
+                    { __proto__: null, counter, resetStats: false, instance: this.#instance });
                 return out.stat;
             }
             resetStats() {
                 this.#require();
                 this.#database[kCall]("resetStats", this.#source, undefined,
-                    { instance: this.#instance });
+                    { __proto__: null, instance: this.#instance });
             }
             get sourceSQL() { this.#require(); return this.#source; }
-            get expandedSQL() { this.#require(); return this.#expanded; }
+            get expandedSQL() {
+                this.#require();
+                if (this.#expandedDirty) {
+                    // NSQL-02/R2: expand lazily from the encoded snapshot
+                    // taken at execution time; a null result (expansion
+                    // unavailable/too large) clears the value instead of
+                    // retaining a stale one.
+                    const bindings = this.#lastBindings !== null
+                        ? bindingsFromSnapshot(this.#lastBindings)
+                        : encodeBindings([]);
+                    bindings.bare = this.#bare;
+                    bindings.bigInts = this.#bigInts;
+                    bindings.allowUnknown = this.#allowUnknown;
+                    bindings.instance = this.#instance;
+                    bindings.cursorId = 0;
+                    const out = this.#database[kCall]("expanded", this.#source, bindings);
+                    this.#expanded = typeof out.expanded === "string" ? out.expanded : null;
+                    this.#expandedDirty = false;
+                }
+                return this.#expanded;
+            }
             setAllowBareNamedParameters(value) {
                 this.#require();
                 checkBoolean(value, "enabled");
@@ -679,18 +1071,21 @@
             constructor(database, capacity, secret) {
                 if (secret !== token) throw typeError("Illegal constructor");
                 this.#database = database;
-                this.#capacity = capacity;
+                // NSQL-01: the store can never hold more live statements
+                // than the per-database budget, so clamp capacity to it
+                // (the previous 1000 default always threw at template 257).
+                this.#capacity = capacity < maxStatements ? capacity : maxStatements;
                 this.#generation = database[kGeneration]();
             }
             get capacity() { return this.#capacity; }
-            get size() { return this.#cache.size; }
+            get size() { return sqliteMapSizeGet(this.#cache); }
             get db() { return this.#database; }
             #checkGeneration() {
                 const generation = this.#database[kGeneration]();
                 if (generation !== this.#generation) {
                     // Statements prepared before close/open belong to the old
                     // database generation and must never be reused.
-                    this.#cache.clear();
+                    sqliteMapClear(this.#cache);
                     this.#generation = generation;
                 }
             }
@@ -709,32 +1104,50 @@
                     if (typeof segment !== "string") throw typeError("SQL template segments must be strings.");
                     sql += "?" + segment;
                 }
-                let statement = this.#cache.get(sql);
+                let statement = sqliteMapGet(this.#cache, sql);
                 if (statement !== undefined) {
-                    this.#cache.delete(sql);
+                    sqliteMapDelete(this.#cache, sql);
                 } else {
-                    if (this.#cache.size >= this.#capacity) {
-                        const oldest = this.#cache.keys().next().value;
-                        const evicted = this.#cache.get(oldest);
-                        this.#cache.delete(oldest);
+                    // Evict on either bound (NSQL-01): the store capacity,
+                    // or the live-statement budget once statements prepared
+                    // outside this store consume part of it. The oldest
+                    // key is the first insertion-ordered forEach entry —
+                    // no iterator-protocol dispatch is involved (R2).
+                    while (
+                        sqliteMapSizeGet(this.#cache) > 0
+                        && (sqliteMapSizeGet(this.#cache) >= this.#capacity
+                            || this.#database[kStatementCount]() >= maxStatements)
+                    ) {
+                        let oldest;
+                        sqliteMapForEach(this.#cache, (_value, key) => {
+                            if (oldest === undefined) oldest = key;
+                        });
+                        const evicted = sqliteMapGet(this.#cache, oldest);
+                        sqliteMapDelete(this.#cache, oldest);
                         if (evicted !== undefined) {
                             try { evicted.close(); } catch {}
                         }
                     }
                     statement = this.#database.prepare(sql);
                 }
-                this.#cache.set(sql, statement);
+                sqliteMapSet(this.#cache, sql, statement);
                 return statement;
             }
-            all(strings, ...values) { return this.#prepare(strings, values).all(...values); }
-            get(strings, ...values) { return this.#prepare(strings, values).get(...values); }
-            run(strings, ...values) { return this.#prepare(strings, values).run(...values); }
-            iterate(strings, ...values) { return this.#prepare(strings, values).iterate(...values); }
+            all(strings, ...values) { const stmt = this.#prepare(strings, values); return sqliteReflectApply(stmt.all, stmt, values); }
+            get(strings, ...values) { const stmt = this.#prepare(strings, values); return sqliteReflectApply(stmt.get, stmt, values); }
+            run(strings, ...values) { const stmt = this.#prepare(strings, values); return sqliteReflectApply(stmt.run, stmt, values); }
+            iterate(strings, ...values) { const stmt = this.#prepare(strings, values); return sqliteReflectApply(stmt.iterate, stmt, values); }
             clear() {
-                for (const statement of this.#cache.values()) {
-                    try { statement.close(); } catch {}
+                const statements = [];
+                let count = 0;
+                sqliteMapForEach(this.#cache, (statement) => {
+                    defineDataProp(statements, count, statement);
+                    count++;
+                });
+                for (let i = 0; i < statements.length; i++) {
+                    try { statements[i].close(); } catch {}
                 }
-                this.#cache.clear();
+                sqliteMapClear(this.#cache);
             }
         }
 

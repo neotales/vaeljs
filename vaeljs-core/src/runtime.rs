@@ -1968,6 +1968,18 @@ impl RuntimeOptions {
         self
     }
 
+    /// Worker-inheritance form of [`Self::with_sea_assets`]: shares the
+    /// parent runtime's bundle by refcount instead of cloning it.
+    #[cfg(feature = "node-compat")]
+    #[must_use]
+    pub(crate) fn with_sea_assets_arc(
+        mut self,
+        assets: Arc<vaeljs_node_core::sea::SeaAssets>,
+    ) -> Self {
+        self.sea_assets = Some(assets);
+        self
+    }
+
     /// Enables or disables opt-in Node.js globals on `globalThis`.
     ///
     /// Defaults to `false`. When `false`, this runtime does not evaluate the
@@ -3546,6 +3558,7 @@ impl Runtime {
                             true
                         }
                     },
+                    host_config.sea_assets.clone(),
                 );
                 crate::node_compat::install(
                     js,

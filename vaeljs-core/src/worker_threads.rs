@@ -89,6 +89,8 @@ struct InstallConfig {
     entry_policy: WorkerEntryPolicy,
     blocked_builtins: Vec<String>,
     ffi_allowed: bool,
+    /// SEA bundle inherited by every worker this runtime spawns (NSEA-04).
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
 }
 
 thread_local! {
@@ -114,6 +116,7 @@ pub(crate) fn install_context(
     entry_policy: WorkerEntryPolicy,
     blocked_builtins: Vec<String>,
     ffi_allowed: bool,
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
 ) -> InstallContextGuard {
     let config = InstallConfig {
         host_enabled,
@@ -122,6 +125,7 @@ pub(crate) fn install_context(
         entry_policy,
         blocked_builtins,
         ffi_allowed,
+        sea_assets,
     };
     let previous = INSTALL_CONFIG.with(|slot| slot.replace(Some(config)));
     InstallContextGuard { previous }
@@ -278,6 +282,9 @@ struct WorkerRuntimeRole {
     /// Native FFI policy inherited from the spawning runtime. Workers must
     /// never widen it back to the default-allow value.
     ffi_allowed: bool,
+    /// SEA bundle inherited from the parent runtime (NSEA-04): workers see
+    /// the same `node:sea` assets as their parent.
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     /// Parent runtime stdout/stderr sinks so worker console/stdio output stays
     /// inside embedder capture.
     stdout: Option<crate::host_bridge::OutputSink>,
@@ -682,6 +689,7 @@ pub fn spawn_worker(
         None,
         Vec::new(),
         Vec::new(),
+        None,
     )
 }
 
@@ -718,6 +726,7 @@ pub fn spawn_worker_with_policy(
         None,
         Vec::new(),
         Vec::new(),
+        None,
     )
 }
 
@@ -756,6 +765,7 @@ fn spawn_worker_inner(
     force_tty: Option<bool>,
     argv: Vec<String>,
     exec_argv: Vec<String>,
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -814,6 +824,7 @@ fn spawn_worker_inner(
                 entry_policy,
                 blocked_builtins,
                 ffi_allowed,
+                sea_assets,
                 stdout,
                 stderr,
                 force_tty,
@@ -1004,6 +1015,12 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
     if let Some(force_tty) = role.force_tty {
         runtime_options = runtime_options.with_force_tty(force_tty);
     }
+    // NSEA-04: workers inherit the parent's SEA bundle (process-global in
+    // Node), shared by refcount rather than copied.
+    #[cfg(feature = "node-compat")]
+    if let Some(assets) = &role.sea_assets {
+        runtime_options = runtime_options.with_sea_assets_arc(Arc::clone(assets));
+    }
     runtime_options = runtime_options
         .with_script_argv(role.script_argv.clone())
         .with_exec_argv(role.exec_argv.clone());
@@ -1163,6 +1180,8 @@ pub(crate) struct WorkerHostState {
     environment: WorkerEnvironmentData,
     blocked_builtins: Vec<String>,
     ffi_allowed: bool,
+    /// SEA bundle this isolate inherited (NSEA-04), forwarded to children.
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     /// This isolate's broadcast subscriptions (NWT-14): subscription id
     /// -> (channel name, wakeup). Presence in this map is the ownership
     /// proof for post/receive/close ops in this isolate.
@@ -1287,6 +1306,7 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
             entry_policy: WorkerEntryPolicy::deny_all(),
             blocked_builtins: Vec::new(),
             ffi_allowed: false,
+            sea_assets: None,
         });
     let role = current_role();
     // R3 H2-B: capture RegExp flag getters at bootstrap, before guest
@@ -1328,6 +1348,9 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
                     |r| r.blocked_builtins.clone(),
                 ),
                 ffi_allowed: role.as_ref().map_or(config.ffi_allowed, |r| r.ffi_allowed),
+                sea_assets: role
+                    .as_ref()
+                    .map_or_else(|| config.sea_assets.clone(), |r| r.sea_assets.clone()),
                 broadcast_notifies: RefCell::new(HashMap::new()),
                 broadcast_token: role
                     .as_ref()
@@ -1936,6 +1959,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         entry_policy,
         blocked_builtins,
         ffi_allowed,
+        sea_assets,
     ) = {
         let borrowed = state.borrow();
         let host = match borrowed.try_borrow::<WorkerHostState>() {
@@ -1976,6 +2000,10 @@ fn op_vael_worker_spawn<'s, 'i>(
             host.entry_policy,
             host.blocked_builtins.clone(),
             host.ffi_allowed,
+            match role.as_ref() {
+                Some(role) => role.sea_assets.clone(),
+                None => host.sea_assets.clone(),
+            },
         )
     };
     if blocked_builtins
@@ -2026,6 +2054,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         parent_force_tty,
         descriptor.argv,
         worker_exec_argv,
+        sea_assets,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();
@@ -4945,6 +4974,7 @@ mod worker_host_regression_tests {
             environment: WorkerEnvironmentData::default(),
             blocked_builtins: Vec::new(),
             ffi_allowed: true,
+            sea_assets: None,
             broadcast_notifies: RefCell::new(HashMap::new()),
             broadcast_token: next_broadcast_token(),
             regexp_flag_getters: std::array::from_fn(|_| None),

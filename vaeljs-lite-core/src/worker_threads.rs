@@ -2062,6 +2062,9 @@ pub(crate) struct WorkerPolicy {
     /// Parent runtime exec argv (NWT-02); a worker's exec argv is this
     /// followed by its own `options.execArgv`.
     exec_argv: Vec<String>,
+    /// SEA bundle inherited from the parent runtime (NSEA-04), shared by
+    /// refcount across the whole worker tree.
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
 }
 
 impl WorkerPolicy {
@@ -2091,7 +2094,20 @@ impl WorkerPolicy {
             stderr: None,
             force_tty: None,
             exec_argv: Vec::new(),
+            sea_assets: None,
         }
+    }
+
+    /// Sets the SEA bundle workers inherit from this runtime (NSEA-04).
+    #[must_use]
+    pub(crate) fn with_sea_assets(
+        mut self,
+        assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    ) -> Self {
+        if assets.is_some() {
+            self.sea_assets = assets;
+        }
+        self
     }
 
     /// Sets the inherited native FFI capability.
@@ -2151,6 +2167,7 @@ impl WorkerPolicy {
             stderr: self.stderr.clone(),
             force_tty: self.force_tty,
             exec_argv: self.exec_argv.clone(),
+            sea_assets: self.sea_assets.clone(),
         }
     }
 }
@@ -4184,6 +4201,12 @@ fn run_worker_thread(record: &Arc<WorkerRecord>, role: Arc<WorkerRuntimeRole>, e
     }
     if let Some(limit) = policy.memory_limit {
         options = options.with_memory_limit(limit);
+    }
+    // NSEA-04: workers inherit the parent's SEA bundle (process-global in
+    // Node), shared by refcount rather than copied.
+    #[cfg(feature = "node-compat")]
+    if let Some(assets) = &policy.sea_assets {
+        options = options.with_sea_assets_arc(Arc::clone(assets));
     }
 
     let mut failure: Option<(String, String, Option<String>)> = None;

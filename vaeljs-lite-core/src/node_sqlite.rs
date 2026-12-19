@@ -51,13 +51,19 @@ unsafe impl Send for JsCallbacks {}
 unsafe impl Sync for JsCallbacks {}
 
 impl JsCallbacks {
-    fn call(&self, kind: &str, id: u32, payload: &str) -> std::result::Result<String, String> {
+    fn call(
+        &self,
+        kind: &str,
+        id: u32,
+        payload: &str,
+    ) -> std::result::Result<String, vaeljs_sqlite::CallbackFailure> {
+        use vaeljs_sqlite::CallbackFailure;
         // SAFETY: the context is live and entered; callbacks only run
         // synchronously from the engine during this op.
         let ctx = unsafe { Ctx::from_raw(self.ctx) };
         let raw = CURRENT_DISPATCH
             .with(|slot| *slot.borrow())
-            .ok_or_else(|| "SQLite callback dispatch is unavailable".to_owned())?;
+            .ok_or_else(|| CallbackFailure::new("SQLite callback dispatch is unavailable"))?;
         // SAFETY: duplicate the dispatcher reference because `Value::from_raw`
         // takes ownership of the reference it wraps. The argument stays alive
         // on the JavaScript stack for the duration of this synchronous call.
@@ -65,22 +71,34 @@ impl JsCallbacks {
         let value = unsafe { Value::from_raw(ctx.clone(), raw) };
         let function = value
             .into_function()
-            .ok_or_else(|| "SQLite callback dispatch is not a function".to_owned())?;
+            .ok_or_else(|| CallbackFailure::new("SQLite callback dispatch is not a function"))?;
         match function.call::<_, Value>((kind.to_owned(), id, payload.to_owned())) {
             Ok(value) => value
                 .get::<String>()
-                .map_err(|_| "SQLite callback must return a string".to_owned()),
+                .map_err(|_| CallbackFailure::new("SQLite callback must return a string")),
             Err(_) => {
                 let exception = ctx.catch();
                 // Uncatchable errors (interrupt handler, stack overflow) must
                 // not be flattened into a catchable callback message.
                 if exception.is_uncatchable_error() {
-                    return Err(ctx.throw(exception).to_string());
+                    return Err(CallbackFailure::new(ctx.throw(exception).to_string()));
                 }
-                Err(exception
+                // NSQL-04: preserve ERR_OUT_OF_RANGE raised inside the JS
+                // dispatch (encodeCallback's budget check) as a typed
+                // backend failure instead of a generic callback error.
+                let out_of_range = exception
+                    .as_object()
+                    .and_then(|object| object.get::<_, String>("code").ok())
+                    .is_some_and(|code| code == "ERR_OUT_OF_RANGE");
+                let message = exception
                     .as_exception()
                     .and_then(|exception| exception.message())
-                    .unwrap_or_else(|| "SQLite callback threw".to_owned()))
+                    .unwrap_or_else(|| "SQLite callback threw".to_owned());
+                Err(if out_of_range {
+                    CallbackFailure::with_kind(ErrorKind::OutOfRange, message)
+                } else {
+                    CallbackFailure::new(message)
+                })
             }
         }
     }
@@ -94,7 +112,8 @@ impl JsCallbacks {
             event.accessor,
         ))
         .map_err(|error| error.to_string())?;
-        self.call("authorize", id, &payload)?
+        self.call("authorize", id, &payload)
+            .map_err(|failure| failure.message().to_owned())?
             .trim()
             .parse::<i32>()
             .map_err(|_| "Authorizer callback returned an invalid authorization code".to_owned())
@@ -105,12 +124,22 @@ impl JsCallbacks {
         kind: &str,
         id: u32,
         values: &[SqlValue],
-    ) -> std::result::Result<SqlValue, String> {
-        let payload =
-            serde_json::to_string(&JsonValue::list(values)).map_err(|error| error.to_string())?;
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
+        use vaeljs_sqlite::CallbackFailure;
+        let payload = serde_json::to_string(&JsonValue::list(values))
+            .map_err(|error| CallbackFailure::new(error.to_string()))?;
         let response = self.call(kind, id, &payload)?;
+        // R2 (Sec M2): bound the response before JSON/base64 decoding so
+        // an oversized callback payload cannot force a giant allocation
+        // past the 32 MiB value budget (48 MiB covers base64 overhead).
+        if response.len() > vaeljs_sqlite::MAX_CALLBACK_JSON_BYTES {
+            return Err(CallbackFailure::with_kind(
+                ErrorKind::OutOfRange,
+                "SQLite callback value exceeds 32 MiB",
+            ));
+        }
         let parsed = serde_json::from_str::<JsonValue>(&response)
-            .map_err(|_| "SQLite callback returned an invalid value".to_owned())?;
+            .map_err(|_| CallbackFailure::new("SQLite callback returned an invalid value"))?;
         parsed.into_sql()
     }
 }
@@ -159,22 +188,44 @@ impl JsonValue {
         }
     }
 
-    fn into_sql(self) -> std::result::Result<SqlValue, String> {
+    fn into_sql(self) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
+        use vaeljs_sqlite::CallbackFailure;
         Ok(match self {
             Self::Null => SqlValue::Null,
             Self::Integer { v } => v.parse::<i64>().map(SqlValue::Integer).map_err(|_| {
-                "SQLite callback returned an integer outside the signed 64-bit range".to_owned()
+                CallbackFailure::new(
+                    "SQLite callback returned an integer outside the signed 64-bit range",
+                )
             })?,
             Self::Real { v } => SqlValue::Real(v),
             Self::Infinity => SqlValue::Real(f64::INFINITY),
             Self::NegativeInfinity => SqlValue::Real(f64::NEG_INFINITY),
             Self::NaN => SqlValue::Real(f64::NAN),
-            Self::Text { v } => SqlValue::Text(v),
-            Self::Blob { v } => SqlValue::Blob(
-                base64::engine::general_purpose::STANDARD
+            Self::Text { v } => {
+                // NSQL-04: charge callback returns against MAX_BYTES here
+                // too (the backend re-checks with a typed error kind).
+                if v.len() > vaeljs_sqlite::MAX_BYTES {
+                    return Err(CallbackFailure::with_kind(
+                        ErrorKind::OutOfRange,
+                        "SQLite callback value exceeds 32 MiB",
+                    ));
+                }
+                SqlValue::Text(v)
+            }
+            Self::Blob { v } => {
+                let bytes = base64::engine::general_purpose::STANDARD
                     .decode(v)
-                    .map_err(|_| "SQLite callback returned an invalid base64 blob".to_owned())?,
-            ),
+                    .map_err(|_| {
+                        CallbackFailure::new("SQLite callback returned an invalid base64 blob")
+                    })?;
+                if bytes.len() > vaeljs_sqlite::MAX_BYTES {
+                    return Err(CallbackFailure::with_kind(
+                        ErrorKind::OutOfRange,
+                        "SQLite callback value exceeds 32 MiB",
+                    ));
+                }
+                SqlValue::Blob(bytes)
+            }
         })
     }
 }
@@ -185,7 +236,10 @@ struct JsonScalar {
 }
 
 impl ScalarCallback for JsonScalar {
-    fn call(&self, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+    fn call(
+        &self,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         self.js.value_call("scalar", self.id, args)
     }
 }
@@ -196,26 +250,38 @@ struct JsonAggregate {
 }
 
 impl AggregateCallback for JsonAggregate {
-    fn start(&self) -> std::result::Result<SqlValue, String> {
+    fn start(&self) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         self.js.value_call("aggregateStart", self.id, &[])
     }
 
-    fn step(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+    fn step(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(acc);
+        values.push(acc.clone());
         values.extend_from_slice(args);
         self.js.value_call("aggregateStep", self.id, &values)
     }
 
-    fn inverse(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+    fn inverse(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
         let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(acc);
+        values.push(acc.clone());
         values.extend_from_slice(args);
         self.js.value_call("aggregateInverse", self.id, &values)
     }
 
-    fn result(&self, acc: SqlValue) -> std::result::Result<SqlValue, String> {
-        self.js.value_call("aggregateResult", self.id, &[acc])
+    fn result(
+        &self,
+        acc: &SqlValue,
+    ) -> std::result::Result<SqlValue, vaeljs_sqlite::CallbackFailure> {
+        self.js
+            .value_call("aggregateResult", self.id, std::slice::from_ref(acc))
     }
 }
 
@@ -489,10 +555,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, memory_only: bool
                                         ));
                                     match result {
                                         Ok(Ok(_)) => {}
-                                        Ok(Err(message)) => {
+                                        Ok(Err(failure)) => {
                                             return Err(vaeljs_sqlite::Error::new(
-                                                ErrorKind::Callback,
-                                                message,
+                                                failure.kind(),
+                                                failure.message().to_owned(),
                                             ));
                                         }
                                         Err(_) => {
@@ -551,17 +617,42 @@ fn not_open_error(ctx: &Ctx<'_>) -> rquickjs::Error {
     )
 }
 
+/// Own-property presence via one `JS_GetOwnProperty` probe (null
+/// descriptor), without materialising the object's whole key list
+/// (NSQL-13). Never invokes a getter or setter.
+fn own_present(object: &Object<'_>, name: &str) -> Result<bool> {
+    let ctx = object.ctx();
+    let raw = ctx.as_raw().as_ptr();
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        return Ok(false);
+    };
+    // SAFETY: `raw` is the live context of `object`; the atom is created
+    // and freed exactly once on every path.
+    let atom = unsafe { qjs::JS_NewAtom(raw, cname.as_ptr()) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(rquickjs::Error::Unknown);
+    }
+    let found = unsafe { qjs::JS_GetOwnProperty(raw, std::ptr::null_mut(), object.as_raw(), atom) };
+    unsafe { qjs::JS_FreeAtom(raw, atom) };
+    if found < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(found == 1)
+}
+
 /// Reads an own enumerable property, ignoring `Object.prototype` pollution.
 fn own_option<'js, T>(object: &Object<'js>, name: &str) -> Result<Option<T>>
 where
     T: rquickjs::FromJs<'js>,
 {
-    for key in object.keys::<String>() {
-        if key? == name {
-            return object.get::<_, Option<T>>(name);
-        }
+    if !own_present(object, name)? {
+        return Ok(None);
     }
-    Ok(None)
+    object.get::<_, Option<T>>(name)
 }
 
 fn parse_open_options(
@@ -743,6 +834,7 @@ fn parse_bindings<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Bindings> {
         big_ints: own_option(object, "bigInts")?.unwrap_or(false),
         allow_unknown: own_option(object, "allowUnknown")?.unwrap_or(false),
         instance: own_option::<f64>(object, "instance")?.map_or(0, |value| value as u64),
+        cursor_id: own_option::<f64>(object, "cursorId")?.map_or(0, |value| value as u64),
     })
 }
 
@@ -785,35 +877,78 @@ fn call<'js>(
             let result = engine
                 .query(QueryKind::Prepare, sql, &Bindings::default(), false)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
-            output.copy_output(&result);
+            output = OutputBuilder::from_output(result);
         }
         "all" | "iterate" => {
             let bindings = parse_bindings(ctx, bindings)?;
             let result = engine
                 .query(QueryKind::All, sql, &bindings, false)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
-            output.copy_output(&result);
+            output = OutputBuilder::from_output(result);
         }
         "get" => {
             let bindings = parse_bindings(ctx, bindings)?;
             let result = engine
                 .query(QueryKind::Get, sql, &bindings, false)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
-            output.copy_output(&result);
+            output = OutputBuilder::from_output(result);
         }
         "run" => {
             let bindings = parse_bindings(ctx, bindings)?;
             let result = engine
                 .query(QueryKind::Run, sql, &bindings, false)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
-            output.copy_output(&result);
+            output = OutputBuilder::from_output(result);
         }
         "columns" => {
             let bindings = parse_bindings(ctx, bindings)?;
             let result = engine
                 .query(QueryKind::Columns, sql, &bindings, false)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
-            output.copy_output(&result);
+            output = OutputBuilder::from_output(result);
+        }
+        "expanded" => {
+            // NSQL-02: lazy expandedSQL backing for StatementSync.expandedSQL.
+            let bindings = parse_bindings(ctx, bindings)?;
+            output.expanded = engine
+                .expanded_sql(sql, &bindings)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+        }
+        "iterateStart" => {
+            let bindings = parse_bindings(ctx, bindings)?;
+            let result = engine
+                .cursor_start(sql, &bindings)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output = OutputBuilder::from_output(result);
+        }
+        "iterateNext" => {
+            let parsed = parse_bindings(ctx, bindings)?;
+            let cursor_id = if parsed.cursor_id != 0 {
+                parsed.cursor_id
+            } else {
+                extra
+                    .as_ref()
+                    .and_then(|object| own_value(object, "cursorId"))
+                    .and_then(|value| value.get::<f64>().ok())
+                    .map_or(0, |value| value as u64)
+            };
+            let result = engine
+                .cursor_next(cursor_id)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output = OutputBuilder::from_output(result);
+        }
+        "iterateClose" => {
+            let parsed = parse_bindings(ctx, bindings).unwrap_or_default();
+            let cursor_id = if parsed.cursor_id != 0 {
+                parsed.cursor_id
+            } else {
+                extra
+                    .as_ref()
+                    .and_then(|object| own_value(object, "cursorId"))
+                    .and_then(|value| value.get::<f64>().ok())
+                    .map_or(0, |value| value as u64)
+            };
+            engine.cursor_close(cursor_id);
         }
         "stat" => {
             let counter = field("counter")
@@ -922,12 +1057,10 @@ fn call<'js>(
 }
 
 fn own_value<'js>(object: &Object<'js>, name: &str) -> Option<Value<'js>> {
-    for key in object.keys::<String>() {
-        if key.ok().as_deref() == Some(name) {
-            return object.get(name).ok();
-        }
+    if !own_present(object, name).ok()? {
+        return None;
     }
-    None
+    object.get(name).ok()
 }
 
 #[derive(Default)]
@@ -947,16 +1080,22 @@ struct OutputBuilder {
 }
 
 impl OutputBuilder {
-    fn copy_output(&mut self, output: &vaeljs_sqlite::Output) {
-        self.transaction = output.transaction;
-        self.location = output.location.clone();
-        self.source = output.source.clone();
-        self.expanded = output.expanded.clone();
-        self.columns = output.columns.clone();
-        self.names = output.names.clone();
-        self.rows = output.rows.clone();
-        self.changes = output.changes.clone();
-        self.last_insert_rowid = output.last_insert_rowid.clone();
+    /// Consumes the engine `Output` by value (NSQL-06): the previous
+    /// `copy_output(&Output)` deep-cloned every row, string, and blob that
+    /// the query had just allocated, doubling peak payload per call.
+    fn from_output(output: vaeljs_sqlite::Output) -> Self {
+        Self {
+            transaction: output.transaction,
+            location: output.location,
+            source: output.source,
+            expanded: output.expanded,
+            columns: output.columns,
+            names: output.names,
+            rows: output.rows,
+            changes: output.changes,
+            last_insert_rowid: output.last_insert_rowid,
+            ..Self::default()
+        }
     }
 
     fn into_js<'js>(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
@@ -967,9 +1106,9 @@ impl OutputBuilder {
         set_optional_string(ctx, &object, "expanded", self.expanded.as_deref())?;
 
         let columns = Array::new(ctx.clone())?;
-        for (index, column) in self.columns.iter().enumerate() {
+        for (index, column) in self.columns.into_iter().enumerate() {
             let item = Object::new(ctx.clone())?;
-            define_own(ctx, &item, "name", column.name.clone())?;
+            define_own(ctx, &item, "name", column.name)?;
             set_optional_string_inner(ctx, &item, "column", column.column.as_deref())?;
             set_optional_string_inner(ctx, &item, "database", column.database.as_deref())?;
             set_optional_string_inner(ctx, &item, "table", column.table.as_deref())?;
@@ -979,28 +1118,23 @@ impl OutputBuilder {
         define_own(ctx, &object, "columns", columns)?;
 
         let names = Array::new(ctx.clone())?;
-        for (index, name) in self.names.iter().enumerate() {
-            define_array_item(ctx, &names, index, name.clone())?;
+        for (index, name) in self.names.into_iter().enumerate() {
+            define_array_item(ctx, &names, index, name)?;
         }
         define_own(ctx, &object, "names", names)?;
 
         let rows = Array::new(ctx.clone())?;
-        for (row_index, row) in self.rows.iter().enumerate() {
+        for (row_index, row) in self.rows.into_iter().enumerate() {
             let values = Array::new(ctx.clone())?;
-            for (index, value) in row.iter().enumerate() {
+            for (index, value) in row.into_iter().enumerate() {
                 define_array_item(ctx, &values, index, sql_value_to_js(ctx, value)?)?;
             }
             define_array_item(ctx, &rows, row_index, values)?;
         }
         define_own(ctx, &object, "rows", rows)?;
 
-        set_optional_value(ctx, &object, "changes", self.changes.as_ref())?;
-        set_optional_value(
-            ctx,
-            &object,
-            "lastInsertRowid",
-            self.last_insert_rowid.as_ref(),
-        )?;
+        set_optional_value(ctx, &object, "changes", self.changes)?;
+        set_optional_value(ctx, &object, "lastInsertRowid", self.last_insert_rowid)?;
         define_own(
             ctx,
             &object,
@@ -1083,7 +1217,7 @@ fn set_optional_value<'js>(
     ctx: &Ctx<'js>,
     object: &Object<'js>,
     name: &str,
-    value: Option<&SqlValue>,
+    value: Option<SqlValue>,
 ) -> Result<()> {
     match value {
         Some(value) => define_own(ctx, object, name, sql_value_to_js(ctx, value)?),
@@ -1091,35 +1225,21 @@ fn set_optional_value<'js>(
     }
 }
 
-fn sql_value_to_js<'js>(ctx: &Ctx<'js>, value: &SqlValue) -> Result<Value<'js>> {
-    let object = Object::new(ctx.clone())?;
-    match value {
-        SqlValue::Null => {
-            define_own(ctx, &object, "k", "null")?;
-        }
-        SqlValue::Integer(value) => {
-            define_own(ctx, &object, "k", "integer")?;
-            define_own(ctx, &object, "v", value.to_string())?;
-        }
-        SqlValue::Real(value) => {
-            define_own(ctx, &object, "k", "real")?;
-            define_own(ctx, &object, "v", *value)?;
-        }
-        SqlValue::Text(value) => {
-            define_own(ctx, &object, "k", "text")?;
-            define_own(ctx, &object, "v", value.clone())?;
-        }
-        SqlValue::Blob(value) => {
-            define_own(ctx, &object, "k", "blob")?;
-            define_own(
-                ctx,
-                &object,
-                "v",
-                TypedArray::<u8>::new(ctx.clone(), value.clone())?,
-            )?;
-        }
-    }
-    Ok(object.into_value())
+/// NSQL-15: cells convert directly to typed JavaScript values (null,
+/// number — including NaN/Infinity, which QuickJS represents natively —
+/// string, BigInt for readBigInts integers, owned `Uint8Array` blobs)
+/// instead of a `{k, v}` wire object per cell that JS then re-walks. The
+/// shared decoder distinguishes these primitives from the V8 tagged
+/// objects by type.
+fn sql_value_to_js<'js>(ctx: &Ctx<'js>, value: SqlValue) -> Result<Value<'js>> {
+    use rquickjs::IntoJs as _;
+    Ok(match value {
+        SqlValue::Null => Value::new_null(ctx.clone()),
+        SqlValue::Integer(value) => rquickjs::BigInt::from_i64(ctx.clone(), value)?.into_js(ctx)?,
+        SqlValue::Real(value) => Value::new_float(ctx.clone(), value),
+        SqlValue::Text(value) => value.into_js(ctx)?,
+        SqlValue::Blob(value) => TypedArray::<u8>::new(ctx.clone(), value)?.into_value(),
+    })
 }
 
 fn throw_engine_error(ctx: &Ctx<'_>, error: &vaeljs_sqlite::Error) -> rquickjs::Error {

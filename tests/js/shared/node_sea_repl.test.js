@@ -104,10 +104,18 @@ test("node:sea is prefix-only and standard execution reports no SEA", async () =
         () => getAsset(1),
         () => getAsset("key", 1),
         () => getRawAsset(null),
-        () => getAssetAsBlob("key", 1),
     ]) {
         const error = vaelAssert.throws(invalid, TypeError);
         vaelAssert.strictEquals(error.code, "ERR_INVALID_ARG_TYPE");
+    }
+
+    // NSEA-07: the asset is resolved before `options` is converted, so a
+    // non-SEA process reports ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION
+    // even for malformed options (matching Node), and null options are a
+    // legal empty dictionary.
+    for (const options of [1, null]) {
+        const error = vaelAssert.throws(() => getAssetAsBlob("key", options), Error);
+        vaelAssert.strictEquals(error.code, "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
     }
 
     vaelAssert.strictEquals(moduleMod.isBuiltin("node:sea"), true);

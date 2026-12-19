@@ -84,9 +84,17 @@ blob.close();
 
 const recursive = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ";
 const manyRows = db.prepare(`${recursive}100001) SELECT x FROM n`);
-for (const operation of ["run", "all", "iterate"]) {
+for (const operation of ["run", "all"]) {
     assert.throws(() => manyRows[operation](), { code: "ERR_OUT_OF_RANGE" });
 }
+// NSQL-03: iterate() streams instead of materialising, so it is not
+// subject to the 100,000-row cap above.
+let streamedRows = 0;
+for (const row of manyRows.iterate()) {
+    streamedRows++;
+    assert.equal(row.x, streamedRows);
+}
+assert.equal(streamedRows, 100001);
 manyRows.close();
 const expensive = `${recursive}2000000) SELECT sum(x) FROM n`;
 assert.throws(() => db.exec(expensive), { code: "ERR_SQLITE_ERROR" });

@@ -9,12 +9,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
@@ -28,6 +28,11 @@ use rusqlite::{Connection as SqliteConnection, OpenFlags, Statement, StatementSt
 pub const MAX_ROWS: usize = 100_000;
 /// Maximum binding and row payload bytes charged per call.
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum JSON response bytes accepted from a JavaScript callback before
+/// parsing. A 32 MiB blob expands to roughly 43 MiB of base64 plus JSON
+/// framing, so 48 MiB admits every in-budget callback value while rejecting
+/// oversized responses before `serde_json` or base64 decoding allocates.
+pub const MAX_CALLBACK_JSON_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum SQL text length in bytes.
 pub const MAX_SQL_BYTES: usize = 1024 * 1024;
 /// Maximum database file (or `:memory:` image) size in bytes.
@@ -349,6 +354,12 @@ pub struct Bindings {
     /// identical SQL use distinct prepared-statement cache entries so their
     /// statistics never alias. Zero means "no owner".
     pub instance: u64,
+    /// Unique monotonic streaming-cursor identifier for `iterate()`.
+    /// Distinct from `instance` (the statement owner): starting a new
+    /// cursor for the same statement invalidates the previous cursor id,
+    /// while statistics are still charged to `instance`. Zero means
+    /// "no cursor".
+    pub cursor_id: u64,
 }
 
 /// Statement operation requested by JavaScript.
@@ -419,22 +430,81 @@ pub struct FunctionOptions {
     pub n_arg: i32,
 }
 
+/// A JavaScript callback failure, carrying the `ErrorKind` the engine should
+/// surface (NSQL-04: oversized callback values are `OutOfRange`, not a
+/// generic callback error).
+#[derive(Clone, Debug)]
+pub struct CallbackFailure {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl CallbackFailure {
+    /// Creates an ordinary callback failure (`ErrorKind::Callback`).
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Callback,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a callback failure with an explicit error kind.
+    #[must_use]
+    pub fn with_kind(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Returns the error kind to surface.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the failure message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for CallbackFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CallbackFailure {}
+
 /// A JavaScript scalar callback.
 pub trait ScalarCallback: Send + Sync {
     /// Invokes the callback with SQLite arguments.
-    fn call(&self, args: &[SqlValue]) -> std::result::Result<SqlValue, String>;
+    fn call(&self, args: &[SqlValue]) -> std::result::Result<SqlValue, CallbackFailure>;
 }
 
-/// A JavaScript aggregate callback.
+/// A JavaScript aggregate callback. Accumulators are passed by reference so
+/// the backend never clones a (potentially large) accumulator per row; the
+/// engine adapters serialize it into the callback wire format as needed.
 pub trait AggregateCallback: Send + Sync {
     /// Produces the initial accumulator.
-    fn start(&self) -> std::result::Result<SqlValue, String>;
+    fn start(&self) -> std::result::Result<SqlValue, CallbackFailure>;
     /// Folds one row into the accumulator.
-    fn step(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String>;
+    fn step(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, CallbackFailure>;
     /// Removes one row from the accumulator.
-    fn inverse(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String>;
+    fn inverse(
+        &self,
+        acc: &SqlValue,
+        args: &[SqlValue],
+    ) -> std::result::Result<SqlValue, CallbackFailure>;
     /// Produces the final result.
-    fn result(&self, acc: SqlValue) -> std::result::Result<SqlValue, String>;
+    fn result(&self, acc: &SqlValue) -> std::result::Result<SqlValue, CallbackFailure>;
 }
 
 /// Authorizer request passed to a JavaScript callback.
@@ -459,6 +529,74 @@ struct AuthorizerSlot {
     /// Internal schema-restore operations (deserialize) are not guest SQL and
     /// bypass both the baseline and user policy for their duration.
     bypass: bool,
+    /// A single plain `VACUUM` statement is executing: its transient
+    /// empty-filename attach is allowed even on memory-only/read-only
+    /// connections (NSQL-08). Scoped by [`VacuumGuard`] to that one
+    /// statement; guest `ATTACH` stays denied everywhere else.
+    vacuum: bool,
+}
+
+/// Restores the previous `vacuum` flag on drop, including early returns.
+struct VacuumGuard {
+    slot: Arc<Mutex<AuthorizerSlot>>,
+    previous: bool,
+}
+
+impl VacuumGuard {
+    fn enter(slot: &Arc<Mutex<AuthorizerSlot>>) -> Self {
+        let previous = slot
+            .lock()
+            .map(|mut guard| {
+                let previous = guard.vacuum;
+                guard.vacuum = true;
+                previous
+            })
+            .unwrap_or(false);
+        Self {
+            slot: Arc::clone(slot),
+            previous,
+        }
+    }
+}
+
+impl Drop for VacuumGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.vacuum = self.previous;
+        }
+    }
+}
+
+/// Whether `statement` (a single statement, trailing `;` already removed by
+/// the caller where applicable) is a plain `VACUUM` or `VACUUM <schema>`.
+/// `VACUUM INTO ...` is deliberately not plain: its target attach must stay
+/// denied.
+fn is_plain_vacuum(statement: &str) -> bool {
+    let Some(prefix) = statement.get(..6) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("vacuum") {
+        return false;
+    }
+    let rest = statement[6..].trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.eq_ignore_ascii_case("into") {
+        return false;
+    }
+    rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_single_plain_vacuum(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    !trimmed.contains(';') && is_plain_vacuum(trimmed)
+}
+
+fn first_statement_is_plain_vacuum(sql: &str) -> bool {
+    let first = sql.split(';').next().unwrap_or("");
+    is_plain_vacuum(first.trim())
 }
 
 type CallbackError = Arc<Mutex<Option<Error>>>;
@@ -468,10 +606,58 @@ fn callback_error_slot() -> CallbackError {
 }
 
 fn set_callback_error(slot: &CallbackError, message: String) {
+    set_callback_error_with_kind(slot, ErrorKind::Callback, message);
+}
+
+fn set_callback_error_with_kind(slot: &CallbackError, kind: ErrorKind, message: String) {
     if let Ok(mut error) = slot.lock()
         && error.is_none()
     {
-        *error = Some(Error::new(ErrorKind::Callback, message));
+        *error = Some(Error::new(kind, message));
+    }
+}
+
+/// Distinct registered user functions, keyed by
+/// `(lower-cased name, effective arity, kind)` where kind is 0 = scalar,
+/// 1 = aggregate, 2 = window. Re-registering an existing key replaces the
+/// SQLite function without consuming another budget slot (NSQL-10).
+type FunctionKey = (String, i32, u8);
+
+/// A live streaming cursor for `StatementSync.iterate()` (NSQL-03). The
+/// prepared statement is held through a raw `sqlite3_stmt` pointer because
+/// rusqlite's `Statement` borrows the connection, which makes it impossible
+/// to park a half-stepped statement inside the `Connection` that owns it.
+/// The pointer is only dereferenced on the runtime thread while the owning
+/// `Connection` is alive; the cursor is finalized on cursor close, on
+/// statement close, and from `Connection::drop` at the latest.
+struct RawCursor {
+    stmt: std::ptr::NonNull<ffi::sqlite3_stmt>,
+    names: Vec<String>,
+    big_ints: bool,
+    /// Statement-owner instance id statistics are charged to.
+    owner: u64,
+}
+
+// SAFETY: same discipline as `JsCallbacks` in the engine crates — the raw
+// statement pointer is only touched synchronously on the thread that owns
+// the connection, never shared across threads.
+unsafe impl Send for RawCursor {}
+unsafe impl Sync for RawCursor {}
+
+impl RawCursor {
+    fn ptr(&self) -> *mut ffi::sqlite3_stmt {
+        self.stmt.as_ptr()
+    }
+}
+
+impl Drop for RawCursor {
+    fn drop(&mut self) {
+        // SAFETY: the statement is still owned by this cursor and its
+        // connection is alive (cursors are cleared in `Connection::drop`
+        // before the connection handle itself is dropped).
+        unsafe {
+            ffi::sqlite3_finalize(self.ptr());
+        }
     }
 }
 
@@ -485,7 +671,14 @@ pub struct Connection {
     progress: Arc<AtomicUsize>,
     authorizer: Arc<Mutex<AuthorizerSlot>>,
     callback_error: CallbackError,
-    functions: usize,
+    functions: HashSet<FunctionKey>,
+    /// Busy timeout configured at open; `backup()` re-reads the live
+    /// `PRAGMA busy_timeout` and only uses this as a fallback.
+    busy_timeout: Duration,
+    /// Live `iterate()` cursors keyed by unique monotonic cursor id
+    /// (NSQL-03, R2): at most one cursor per statement owner is active,
+    /// and the total is capped at `MAX_STATEMENTS`.
+    cursors: HashMap<u64, RawCursor>,
     /// Per-`StatementSync` execution counters. SQLite's own `stmt_status`
     /// values are per prepared statement, and the prepared-statement cache may
     /// share one statement between several JavaScript owners (or evict it), so
@@ -601,20 +794,46 @@ fn read_function_args(context: &FunctionContext<'_>) -> rusqlite::Result<Vec<Sql
     Ok(args)
 }
 
-fn user_function_error(error: CallbackError, message: String) -> rusqlite::Error {
-    set_callback_error(&error, message);
+fn user_function_error(error: CallbackError, failure: CallbackFailure) -> rusqlite::Error {
+    set_callback_error_with_kind(&error, failure.kind, failure.message);
     rusqlite::Error::SqliteFailure(
         ffi::Error::new(ffi::SQLITE_ERROR),
         Some("JavaScript function failed".to_owned()),
     )
 }
 
+/// Charges a value returned *from* JavaScript against the same `MAX_BYTES`
+/// budget that bounds arguments flowing into JavaScript (NSQL-04). An
+/// oversized scalar return or aggregate accumulator is rejected with
+/// `ERR_OUT_OF_RANGE` instead of being handed to SQLite unchecked.
+fn checked_callback_value(slot: &CallbackError, value: SqlValue) -> rusqlite::Result<SqlValue> {
+    let size = match &value {
+        SqlValue::Text(text) => text.len(),
+        SqlValue::Blob(bytes) => bytes.len(),
+        _ => 0,
+    };
+    if size > MAX_BYTES {
+        set_callback_error_with_kind(
+            slot,
+            ErrorKind::OutOfRange,
+            "SQLite callback value exceeds 32 MiB".to_owned(),
+        );
+        return Err(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_TOOBIG),
+            Some("SQLite callback value exceeds 32 MiB".to_owned()),
+        ));
+    }
+    Ok(value)
+}
+
 impl ScalarAdapter {
     fn invoke(&self, context: &FunctionContext<'_>) -> rusqlite::Result<SqlValue> {
         let args = read_function_args(context)?;
-        self.callback
+        let value = self
+            .callback
             .call(&args)
-            .map_err(|message| user_function_error(Arc::clone(&self.error), message))
+            .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+        checked_callback_value(&self.error, value)
     }
 }
 
@@ -632,9 +851,11 @@ struct AggregateAdapter {
 
 impl Aggregate<SqlValue, SqlValue> for AggregateAdapter {
     fn init(&self, _: &mut FunctionContext<'_>) -> rusqlite::Result<SqlValue> {
-        self.callback
+        let value = self
+            .callback
             .start()
-            .map_err(|message| user_function_error(Arc::clone(&self.error), message))
+            .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+        checked_callback_value(&self.error, value)
     }
 
     fn step(
@@ -643,10 +864,11 @@ impl Aggregate<SqlValue, SqlValue> for AggregateAdapter {
         accumulator: &mut SqlValue,
     ) -> rusqlite::Result<()> {
         let args = self.args(context)?;
-        *accumulator = self
+        let value = self
             .callback
-            .step(accumulator.clone(), &args)
-            .map_err(|message| user_function_error(Arc::clone(&self.error), message))?;
+            .step(accumulator, &args)
+            .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+        *accumulator = checked_callback_value(&self.error, value)?;
         Ok(())
     }
 
@@ -655,31 +877,42 @@ impl Aggregate<SqlValue, SqlValue> for AggregateAdapter {
         _: &mut FunctionContext<'_>,
         accumulator: Option<SqlValue>,
     ) -> rusqlite::Result<SqlValue> {
+        let started;
         let accumulator = match accumulator {
             Some(value) => value,
-            None => self
-                .callback
-                .start()
-                .map_err(|message| user_function_error(Arc::clone(&self.error), message))?,
+            None => {
+                started = self
+                    .callback
+                    .start()
+                    .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+                checked_callback_value(&self.error, started)?
+            }
         };
-        self.callback
-            .result(accumulator)
-            .map_err(|message| user_function_error(Arc::clone(&self.error), message))
+        let value = self
+            .callback
+            .result(&accumulator)
+            .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+        checked_callback_value(&self.error, value)
     }
 }
 
 impl WindowAggregate<SqlValue, SqlValue> for AggregateAdapter {
     fn value(&self, accumulator: Option<&mut SqlValue>) -> rusqlite::Result<SqlValue> {
-        let value = match accumulator {
-            Some(value) => value.clone(),
-            None => self
+        let started;
+        let accumulator: &SqlValue = if let Some(value) = accumulator {
+            value
+        } else {
+            started = self
                 .callback
                 .start()
-                .map_err(|message| user_function_error(Arc::clone(&self.error), message))?,
+                .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+            &started
         };
-        self.callback
-            .result(value)
-            .map_err(|message| user_function_error(Arc::clone(&self.error), message))
+        let value = self
+            .callback
+            .result(accumulator)
+            .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+        checked_callback_value(&self.error, value)
     }
 
     fn inverse(
@@ -689,12 +922,86 @@ impl WindowAggregate<SqlValue, SqlValue> for AggregateAdapter {
     ) -> rusqlite::Result<()> {
         let args = self.args(context)?;
         if self.window {
-            *accumulator = self
+            let value = self
                 .callback
-                .inverse(accumulator.clone(), &args)
-                .map_err(|message| user_function_error(Arc::clone(&self.error), message))?;
+                .inverse(accumulator, &args)
+                .map_err(|failure| user_function_error(Arc::clone(&self.error), failure))?;
+            *accumulator = checked_callback_value(&self.error, value)?;
         }
         Ok(())
+    }
+}
+
+fn function_key(name: &str, n_arg: i32, kind: u8) -> FunctionKey {
+    (name.to_ascii_lowercase(), n_arg, kind)
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Finalize every live iterate() cursor while the connection handle
+        // is still valid; field drops (which close the handle) run after.
+        self.cursors.clear();
+    }
+}
+
+/// Returns the live `PRAGMA busy_timeout` of a connection, falling back
+/// to `fallback` when the pragma cannot be read.
+fn pragma_busy_timeout(conn: &SqliteConnection, fallback: Duration) -> Duration {
+    conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+        .map(|ms| Duration::from_millis(ms.max(0) as u64))
+        .unwrap_or(fallback)
+}
+
+/// Temporarily clamps the busy timeouts of the backup source and target
+/// connections around a single `Backup::step` (R2), restoring the
+/// originals on drop. Without the clamp a step blocked on a locked
+/// database could sleep inside SQLite's busy handler far past the
+/// caller's overall backup deadline (the source connection may carry a
+/// user-configured timeout of up to 60 s).
+struct BusyTimeoutGuard {
+    source_handle: *mut ffi::sqlite3,
+    target_handle: *mut ffi::sqlite3,
+    source_original_ms: i32,
+    target_original_ms: i32,
+}
+
+fn duration_ms(timeout: Duration) -> i32 {
+    i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX)
+}
+
+impl BusyTimeoutGuard {
+    fn clamp(
+        source_handle: *mut ffi::sqlite3,
+        target_handle: *mut ffi::sqlite3,
+        source_original: Duration,
+        target_original: Duration,
+        clamp: Duration,
+    ) -> Self {
+        let clamp_ms = duration_ms(clamp);
+        // SAFETY: both handles are live for the whole backup (the guard
+        // is confined to a single step inside `Connection::backup`), and
+        // `sqlite3_busy_timeout` only sets the handle's busy handler.
+        unsafe {
+            ffi::sqlite3_busy_timeout(source_handle, clamp_ms);
+            ffi::sqlite3_busy_timeout(target_handle, clamp_ms);
+        }
+        Self {
+            source_handle,
+            target_handle,
+            source_original_ms: duration_ms(source_original),
+            target_original_ms: duration_ms(target_original),
+        }
+    }
+}
+
+impl Drop for BusyTimeoutGuard {
+    fn drop(&mut self) {
+        // SAFETY: same confinement as `clamp`; restoring the original
+        // busy handlers when the step scope exits, including on error.
+        unsafe {
+            ffi::sqlite3_busy_timeout(self.source_handle, self.source_original_ms);
+            ffi::sqlite3_busy_timeout(self.target_handle, self.target_original_ms);
+        }
     }
 }
 
@@ -763,6 +1070,7 @@ impl Connection {
         let authorizer = Arc::new(Mutex::new(AuthorizerSlot {
             user: None,
             bypass: false,
+            vacuum: false,
         }));
         let callback_error = callback_error_slot();
         install_limits(&conn, &options.limits, &ceilings)?;
@@ -800,7 +1108,9 @@ impl Connection {
             progress,
             authorizer,
             callback_error,
-            functions: 0,
+            functions: HashSet::new(),
+            busy_timeout: Duration::from_millis(u64::from(options.timeout_ms)),
+            cursors: HashMap::new(),
             statement_stats: HashMap::new(),
         })
     }
@@ -841,6 +1151,14 @@ impl Connection {
     /// Executes one or more SQL statements.
     pub fn exec(&mut self, sql: &str) -> Result<()> {
         self.prepare_reset(sql)?;
+        // NSQL-08: a lone plain VACUUM keeps its transient empty-name attach
+        // even on memory-only/read-only connections. The guard is scoped to
+        // this batch, which is exactly one VACUUM statement in that case.
+        let _vacuum_guard = if is_single_plain_vacuum(sql) {
+            Some(VacuumGuard::enter(&self.authorizer))
+        } else {
+            None
+        };
         let result = self.conn.execute_batch(sql).map_err(Error::from);
         self.finish_operation()?;
         result
@@ -891,6 +1209,16 @@ impl Connection {
             output.source = Some(source.to_owned());
         }
 
+        // NSQL-08: same scoped VACUUM allowance for the prepare/run path.
+        // The guard lives until this call returns (including the step loop
+        // below), so its transient attach is allowed while guest ATTACH in
+        // any other statement stays denied.
+        let _vacuum_guard = if first_statement_is_plain_vacuum(source) {
+            Some(VacuumGuard::enter(&self.authorizer))
+        } else {
+            None
+        };
+
         let mut cached;
         let mut uncached;
         let instance = bindings.instance;
@@ -902,7 +1230,8 @@ impl Connection {
             &mut cached
         };
         bind(statement, bindings)?;
-        output.expanded = statement.expanded_sql();
+        // NSQL-02: expanded SQL is computed lazily by `expanded_sql()` only
+        // when JavaScript reads `expandedSQL`; never on every statement call.
         if kind == QueryKind::Prepare {
             return self.finish_output(output);
         }
@@ -992,6 +1321,212 @@ impl Connection {
         self.finish_output(output)
     }
 
+    /// Computes the expanded SQL for `sql` bound with `bindings` (NSQL-02).
+    ///
+    /// This is the lazy backing for `StatementSync.expandedSQL`: it runs
+    /// only when JavaScript reads the getter, instead of on every statement
+    /// execution. Returns `None` when SQLite cannot produce an expansion
+    /// (for example past the length limit); callers must treat that as
+    /// "unavailable", never as "keep the previous value".
+    pub fn expanded_sql(&mut self, sql: &str, bindings: &Bindings) -> Result<Option<String>> {
+        let result = self.expanded_sql_inner(sql, bindings);
+        if let Some(error) = self.take_callback_error() {
+            return Err(error);
+        }
+        result
+    }
+
+    fn expanded_sql_inner(&mut self, sql: &str, bindings: &Bindings) -> Result<Option<String>> {
+        self.prepare_reset(sql)?;
+        let mut statement = self.conn.prepare_cached(sql)?;
+        bind(&mut statement, bindings)?;
+        Ok(statement.expanded_sql())
+    }
+
+    /// Starts a streaming `iterate()` cursor (NSQL-03, R2): prepares and
+    /// binds once, then each `cursor_next` steps exactly one row. The
+    /// cursor is keyed by `bindings.cursor_id`; starting a cursor for a
+    /// statement owner finalizes that owner's previous cursor.
+    pub fn cursor_start(&mut self, sql: &str, bindings: &Bindings) -> Result<Output> {
+        let result = self.cursor_start_inner(sql, bindings);
+        if let Some(error) = self.take_callback_error() {
+            return Err(error);
+        }
+        result
+    }
+
+    fn cursor_start_inner(&mut self, sql: &str, bindings: &Bindings) -> Result<Output> {
+        let cursor_id = bindings.cursor_id;
+        let owner = bindings.instance;
+        if cursor_id == 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "iterator was invalidated",
+            ));
+        }
+        // Cap live cursors at MAX_STATEMENTS (R2): a start that replaces
+        // the caller's own previous cursor does not grow the table.
+        let replacing = self.cursors.contains_key(&cursor_id)
+            || (owner != 0 && self.cursors.values().any(|c| c.owner == owner));
+        if self.cursors.len() >= MAX_STATEMENTS && !replacing {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "SQLite cursor limit exceeded",
+            ));
+        }
+        self.prepare_reset(sql)?;
+        let input = CString::new(sql)
+            .map_err(|_| Error::new(ErrorKind::InvalidArgType, "SQL text cannot contain NUL"))?;
+        let mut stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+        // SAFETY: the handle is live, the SQL is NUL-terminated, and SQLite
+        // owns the returned statement until it is finalized. The raw
+        // pointer is parked in a `RawCursor` (never aliased by a rusqlite
+        // `Statement`) precisely so it can outlive this call.
+        let code = unsafe {
+            ffi::sqlite3_prepare_v2(
+                self.conn.handle(),
+                input.as_ptr(),
+                -1,
+                &raw mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if code != ffi::SQLITE_OK {
+            return Err(sqlite_error(unsafe { self.conn.handle() }));
+        }
+        if stmt.is_null() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgValue,
+                "SQL text contains no statement",
+            ));
+        }
+        if let Some(old) = self.cursors.remove(&cursor_id) {
+            harvest_cursor_stats(&mut self.statement_stats, old.ptr(), old.owner);
+            drop(old);
+        }
+        // Starting a new cursor for this statement invalidates its
+        // previous cursor (R2), whatever id the old one carried.
+        if owner != 0 {
+            let replaced: Vec<u64> = self
+                .cursors
+                .iter()
+                .filter(|(_, cursor)| cursor.owner == owner)
+                .map(|(id, _)| *id)
+                .collect();
+            for replaced_id in replaced {
+                if let Some(old) = self.cursors.remove(&replaced_id) {
+                    harvest_cursor_stats(&mut self.statement_stats, old.ptr(), old.owner);
+                    drop(old);
+                }
+            }
+        }
+        if let Err(error) = bind_raw(&self.conn, stmt, bindings) {
+            // SAFETY: `stmt` is live and exclusively owned by this call here.
+            unsafe {
+                ffi::sqlite3_finalize(stmt);
+            }
+            return Err(error);
+        }
+        reset_cursor_stats(stmt);
+        let names = raw_column_names(stmt);
+        let cursor = RawCursor {
+            stmt: std::ptr::NonNull::new(stmt).ok_or_else(|| {
+                Error::new(ErrorKind::InvalidArgValue, "SQL text contains no statement")
+            })?,
+            names: names.clone(),
+            big_ints: bindings.big_ints,
+            owner,
+        };
+        self.cursors.insert(cursor_id, cursor);
+        Ok(Output {
+            names,
+            ..Output::default()
+        })
+    }
+
+    /// Steps a streaming cursor once. Returns one row, or an empty `rows`
+    /// (with the column names) when the cursor is exhausted and finalized.
+    /// There is no total row cap: only the per-row payload budget applies,
+    /// since each yielded row is released by JavaScript before the next.
+    pub fn cursor_next(&mut self, cursor_id: u64) -> Result<Output> {
+        let result = self.cursor_next_inner(cursor_id);
+        if let Some(error) = self.take_callback_error() {
+            return Err(error);
+        }
+        result
+    }
+
+    fn cursor_next_inner(&mut self, cursor_id: u64) -> Result<Output> {
+        self.reset_operation();
+        let (stmt, big_ints) = match self.cursors.get(&cursor_id) {
+            Some(cursor) => (cursor.ptr(), cursor.big_ints),
+            None => {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "iterator was invalidated",
+                ));
+            }
+        };
+        // SAFETY: the cursor owns the statement and the connection is alive;
+        // stepping may run JavaScript callbacks synchronously on this thread.
+        let code = unsafe { ffi::sqlite3_step(stmt) };
+        match code {
+            ffi::SQLITE_ROW => {
+                let mut budget = MAX_BYTES;
+                let row = read_raw_row(stmt, &mut budget, big_ints)?;
+                let names = self
+                    .cursors
+                    .get(&cursor_id)
+                    .map(|cursor| cursor.names.clone())
+                    .unwrap_or_default();
+                Ok(Output {
+                    names,
+                    rows: vec![row],
+                    ..Output::default()
+                })
+            }
+            ffi::SQLITE_DONE => {
+                let names = match self.cursors.remove(&cursor_id) {
+                    Some(cursor) => {
+                        harvest_cursor_stats(&mut self.statement_stats, cursor.ptr(), cursor.owner);
+                        let names = cursor.names.clone();
+                        drop(cursor);
+                        names
+                    }
+                    None => Vec::new(),
+                };
+                Ok(Output {
+                    names,
+                    ..Output::default()
+                })
+            }
+            _ => {
+                let error = sqlite_error(unsafe { self.conn.handle() });
+                if let Some(cursor) = self.cursors.remove(&cursor_id) {
+                    harvest_cursor_stats(&mut self.statement_stats, cursor.ptr(), cursor.owner);
+                    drop(cursor);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Finalizes a streaming cursor early (iterator `return()` / statement
+    /// close). A no-op when no cursor is active for the cursor id.
+    pub fn cursor_close(&mut self, cursor_id: u64) {
+        if let Some(cursor) = self.cursors.remove(&cursor_id) {
+            harvest_cursor_stats(&mut self.statement_stats, cursor.ptr(), cursor.owner);
+            drop(cursor);
+        }
+    }
+
+    fn reset_operation(&self) {
+        self.progress.store(PROGRESS_BUDGET, Ordering::Relaxed);
+        if let Ok(mut slot) = self.callback_error.lock() {
+            *slot = None;
+        }
+    }
+
     /// Returns a statement status counter, optionally resetting it.
     pub fn stat(&mut self, sql: &str, counter: &str, reset: bool, instance: u64) -> Result<i64> {
         self.prepare_reset(sql)?;
@@ -1072,6 +1607,21 @@ impl Connection {
 
     /// Drops the statistics accumulated for a finalized `StatementSync`.
     pub fn close_statement(&mut self, instance: u64) {
+        // A finalized statement can no longer be iterated (NSQL-03):
+        // drop any cursor it still owns, keyed now by cursor id.
+        if instance != 0 {
+            let owned: Vec<u64> = self
+                .cursors
+                .iter()
+                .filter(|(_, cursor)| cursor.owner == instance)
+                .map(|(id, _)| *id)
+                .collect();
+            for cursor_id in owned {
+                if let Some(cursor) = self.cursors.remove(&cursor_id) {
+                    drop(cursor);
+                }
+            }
+        }
         if instance != 0 {
             self.statement_stats.remove(&instance);
         }
@@ -1185,7 +1735,17 @@ impl Connection {
             slot.bypass = false;
         }
         result?;
-        enforce_size_limit(&self.conn)?;
+        // NSQL-09: the deserialized image may carry a different page size,
+        // so re-derive the page-count caps from the live page size. This is
+        // internal maintenance, so it runs under the same bypass.
+        if let Ok(mut slot) = self.authorizer.lock() {
+            slot.bypass = true;
+        }
+        let limits = apply_size_limits(&self.conn);
+        if let Ok(mut slot) = self.authorizer.lock() {
+            slot.bypass = false;
+        }
+        limits?;
         Ok(())
     }
 
@@ -1204,12 +1764,13 @@ impl Connection {
         options: FunctionOptions,
         callback: Arc<dyn ScalarCallback>,
     ) -> Result<()> {
-        self.check_function_budget(name)?;
         let n_arg = if options.varargs {
             -1
         } else {
             options.n_arg.max(0)
         };
+        let key = function_key(name, n_arg, 0);
+        self.check_function_budget(name, &key)?;
         let mut flags = FunctionFlags::default();
         if options.deterministic {
             flags |= FunctionFlags::SQLITE_DETERMINISTIC;
@@ -1223,7 +1784,7 @@ impl Connection {
         };
         self.conn
             .create_scalar_function(name, n_arg, flags, move |context| adapter.invoke(context))?;
-        self.functions += 1;
+        self.functions.insert(key);
         Ok(())
     }
 
@@ -1235,12 +1796,13 @@ impl Connection {
         window: bool,
         callback: Arc<dyn AggregateCallback>,
     ) -> Result<()> {
-        self.check_function_budget(name)?;
         let n_arg = if options.varargs {
             -1
         } else {
             options.n_arg.max(0)
         };
+        let key = function_key(name, n_arg, if window { 2 } else { 1 });
+        self.check_function_budget(name, &key)?;
         let mut flags = FunctionFlags::default();
         if options.deterministic {
             flags |= FunctionFlags::SQLITE_DETERMINISTIC;
@@ -1260,7 +1822,7 @@ impl Connection {
             self.conn
                 .create_aggregate_function(name, n_arg, flags, adapter)?;
         }
-        self.functions += 1;
+        self.functions.insert(key);
         Ok(())
     }
 
@@ -1296,12 +1858,25 @@ impl Connection {
             destination,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
-        target.pragma_update(None, "max_page_count", MAX_DB_PAGES as i64)?;
+        // NSQL-09: derive the target page cap from its live page size.
+        target.pragma_update(None, "max_page_count", max_pages(&target, "main"))?;
         target.set_prepared_statement_cache_capacity(0);
+        // Capture the live busy timeouts before the backup borrows the
+        // target, so each step can clamp them to the remaining deadline
+        // (R2) and restore them afterwards.
+        let target_original = pragma_busy_timeout(&target, Duration::ZERO);
+        let source_original = pragma_busy_timeout(&self.conn, self.busy_timeout);
+        // SAFETY: both handles stay live for the whole backup; the raw
+        // handles let the guard adjust busy timeouts between steps
+        // without aliasing the connection the backup borrows.
+        let source_handle = unsafe { self.conn.handle() };
+        let target_handle = unsafe { target.handle() };
         let backup = Backup::new_with_names(&self.conn, source_name, &mut target, target_name)?;
         let mut steps = 0usize;
-        let mut busy = 0usize;
         let mut backoff = 0u32;
+        // NSQL-12: busy/locked waits share one bounded deadline instead of
+        // an open-ended iteration count of thread sleeps (~33 s before).
+        let busy_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             steps += 1;
             if steps > MAX_BACKUP_STEPS {
@@ -1310,7 +1885,27 @@ impl Connection {
                     "SQLite backup step limit exceeded",
                 ));
             }
-            let result = backup.step(rate)?;
+            // R2: a single step must never block past the busy deadline
+            // inside SQLite's busy handler, whatever timeout the source
+            // connection carries. Clamp both connections to the time
+            // remaining (at most 5 s) for this step only; the guard
+            // restores the originals when the scope exits.
+            let remaining = busy_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(ErrorKind::Sqlite, "SQLite backup is busy"));
+            }
+            let clamp_ms = remaining.as_millis().min(5000);
+            let clamp = Duration::from_millis(u64::try_from(clamp_ms).unwrap_or(5000));
+            let result = {
+                let _busy_guard = BusyTimeoutGuard::clamp(
+                    source_handle,
+                    target_handle,
+                    source_original,
+                    target_original,
+                    clamp,
+                );
+                backup.step(rate)?
+            };
             let progress_state = backup.progress();
             progress(
                 u32::try_from(progress_state.pagecount).unwrap_or_default(),
@@ -1319,19 +1914,20 @@ impl Connection {
             match result {
                 StepResult::Done => break,
                 StepResult::More => {
-                    busy = 0;
                     backoff = 0;
                 }
                 StepResult::Busy | StepResult::Locked => {
-                    busy += 1;
-                    if busy > 2_000 {
+                    let now = Instant::now();
+                    if now >= busy_deadline {
                         return Err(Error::new(ErrorKind::Sqlite, "SQLite backup is busy"));
                     }
-                    // Yield instead of spinning. Capped exponential backoff
-                    // keeps the total wait bounded while another connection
-                    // finishes its write.
+                    // Yield instead of spinning, capped exponential backoff
+                    // within the shared busy deadline (NSQL-12).
                     backoff = backoff.saturating_add(1).min(64);
-                    std::thread::sleep(Duration::from_micros(u64::from(500 + backoff * 250)));
+                    let sleep = Duration::from_micros(u64::from(500 + backoff * 250))
+                        .min(Duration::from_millis(5))
+                        .min(busy_deadline - now);
+                    std::thread::sleep(sleep);
                 }
                 _ => {}
             }
@@ -1360,17 +1956,19 @@ impl Connection {
         &self.path
     }
 
-    fn check_function_budget(&mut self, name: &str) -> Result<()> {
-        if self.functions >= MAX_FUNCTIONS {
-            return Err(Error::new(
-                ErrorKind::OutOfRange,
-                format!("SQLite function limit ({MAX_FUNCTIONS}) exceeded"),
-            ));
-        }
+    fn check_function_budget(&self, name: &str, key: &FunctionKey) -> Result<()> {
         if name.is_empty() || name.contains('\0') {
             return Err(Error::new(
                 ErrorKind::InvalidArgValue,
                 "Function name must be a non-empty string without NUL",
+            ));
+        }
+        // NSQL-10: replacing an existing (name, arity, kind) registration is
+        // free; only distinct registrations count toward the budget.
+        if !self.functions.contains(key) && self.functions.len() >= MAX_FUNCTIONS {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                format!("SQLite function limit ({MAX_FUNCTIONS}) exceeded"),
             ));
         }
         Ok(())
@@ -1472,10 +2070,32 @@ fn enforce_size_limit(conn: &SqliteConnection) -> Result<()> {
 /// `SQLITE_FCNTL_SIZE_LIMIT` only bounds memdb `:memory:` databases, so
 /// `PRAGMA max_page_count` is also set as a connection-level hard cap that
 /// covers file-backed databases and btree-layered in-memory databases.
+/// The `temp` schema gets the same cap (NSQL-05): `max_page_count` is
+/// per-btree, and `temp_store = MEMORY` would otherwise let guest SQL grow
+/// the temp database without bound. Page caps are derived from each
+/// schema's live page size (NSQL-09) so the byte bound stays
+/// [`MAX_DB_FILE_BYTES`] regardless of 512 B…64 KiB pages.
 fn apply_size_limits(conn: &SqliteConnection) -> Result<()> {
     enforce_size_limit(conn)?;
-    conn.pragma_update(None, "max_page_count", MAX_DB_PAGES as i64)?;
+    conn.pragma_update(None, "max_page_count", max_pages(conn, "main"))?;
+    conn.pragma_update(Some("temp"), "max_page_count", max_pages(conn, "temp"))?;
     Ok(())
+}
+
+/// Live page size of a schema (`main`/`temp`), falling back to SQLite's
+/// 4096-byte default when the pragma cannot be read.
+fn page_size(conn: &SqliteConnection, schema: &str) -> u64 {
+    let sql = format!("PRAGMA {schema}.page_size");
+    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
+        .ok()
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value >= 512)
+        .unwrap_or(SQLITE_PAGE_SIZE)
+}
+
+/// Page-count cap that keeps one schema within [`MAX_DB_FILE_BYTES`].
+fn max_pages(conn: &SqliteConnection, schema: &str) -> i64 {
+    i64::try_from(MAX_DB_FILE_BYTES / page_size(conn, schema)).unwrap_or(MAX_DB_PAGES as i64)
 }
 
 /// Escapes a string as a single-quoted SQL string literal.
@@ -1646,7 +2266,10 @@ fn bind(statement: &mut Statement<'_>, bindings: &Bindings) -> Result<()> {
     Ok(())
 }
 
-fn charge(value: &SqlValue, budget: &mut usize) -> Result<Value> {
+/// Budgets one binding and converts it by reference (NSQL-14): text/blob
+/// payloads borrow the `SqlValue`'s existing buffer instead of cloning it
+/// into an owned `Value`. SQLite copies transient bindings during the call.
+fn charge<'a>(value: &'a SqlValue, budget: &mut usize) -> Result<ToSqlOutput<'a>> {
     let size = match value {
         SqlValue::Text(text) => text.len(),
         SqlValue::Blob(bytes) => bytes.len(),
@@ -1655,13 +2278,295 @@ fn charge(value: &SqlValue, budget: &mut usize) -> Result<Value> {
     *budget = budget
         .checked_sub(24 + size)
         .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "SQLite binding data exceeds 32 MiB"))?;
-    Ok(match value {
-        SqlValue::Null => Value::Null,
-        SqlValue::Integer(value) => Value::Integer(*value),
-        SqlValue::Real(value) => Value::Real(*value),
-        SqlValue::Text(value) => Value::Text(value.clone()),
-        SqlValue::Blob(value) => Value::Blob(value.clone()),
-    })
+    Ok(value.to_sql()?)
+}
+
+/// Converts a failed SQLite call on `handle` into a crate `Error` carrying
+/// the extended result code and SQLite's message.
+fn sqlite_error(handle: *mut ffi::sqlite3) -> Error {
+    // SAFETY: the handle is live; both calls only read connection state.
+    let (code, message) = unsafe {
+        let code = ffi::sqlite3_extended_errcode(handle);
+        let pointer = ffi::sqlite3_errmsg(handle);
+        let message = if pointer.is_null() {
+            sqlite_errstr(code)
+        } else {
+            std::ffi::CStr::from_ptr(pointer)
+                .to_string_lossy()
+                .into_owned()
+        };
+        (code, message)
+    };
+    Error::from(rusqlite::Error::SqliteFailure(
+        ffi::Error::new(code),
+        Some(message),
+    ))
+}
+
+fn statement_status_code(status: StatementStatus) -> i32 {
+    match status {
+        StatementStatus::FullscanStep => ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP,
+        StatementStatus::Sort => ffi::SQLITE_STMTSTATUS_SORT,
+        StatementStatus::AutoIndex => ffi::SQLITE_STMTSTATUS_AUTOINDEX,
+        StatementStatus::VmStep => ffi::SQLITE_STMTSTATUS_VM_STEP,
+        StatementStatus::RePrepare => ffi::SQLITE_STMTSTATUS_REPREPARE,
+        StatementStatus::Run => ffi::SQLITE_STMTSTATUS_RUN,
+        StatementStatus::FilterMiss => ffi::SQLITE_STMTSTATUS_FILTER_MISS,
+        StatementStatus::FilterHit => ffi::SQLITE_STMTSTATUS_FILTER_HIT,
+        StatementStatus::MemUsed => ffi::SQLITE_STMTSTATUS_MEMUSED,
+        _ => ffi::SQLITE_STMTSTATUS_RUN,
+    }
+}
+
+fn reset_cursor_stats(stmt: *mut ffi::sqlite3_stmt) {
+    for (_, status) in STATEMENT_COUNTERS {
+        // SAFETY: the statement is live and owned by the cursor.
+        unsafe {
+            ffi::sqlite3_stmt_status(stmt, statement_status_code(status), 1);
+        }
+    }
+}
+
+fn harvest_cursor_stats(
+    stats: &mut HashMap<u64, StatementCounters>,
+    stmt: *mut ffi::sqlite3_stmt,
+    instance: u64,
+) {
+    if instance == 0 {
+        return;
+    }
+    let mut deltas = StatementCounters::default();
+    for (name, status) in STATEMENT_COUNTERS {
+        // SAFETY: the statement is live and owned by the cursor.
+        let value = unsafe { ffi::sqlite3_stmt_status(stmt, statement_status_code(status), 0) };
+        if let Some(slot) = deltas.slot(name) {
+            *slot = i64::from(value);
+        }
+    }
+    stats.entry(instance).or_default().accumulate(&deltas);
+}
+
+fn raw_column_names(stmt: *mut ffi::sqlite3_stmt) -> Vec<String> {
+    // SAFETY: the statement is live; column names are owned by SQLite.
+    let count = unsafe { ffi::sqlite3_column_count(stmt) };
+    (0..count.max(0))
+        .map(|index| unsafe {
+            let pointer = ffi::sqlite3_column_name(stmt, index);
+            if pointer.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(pointer)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        })
+        .collect()
+}
+
+fn read_raw_row(
+    stmt: *mut ffi::sqlite3_stmt,
+    budget: &mut usize,
+    big_ints: bool,
+) -> Result<Vec<SqlValue>> {
+    // SAFETY: every call below touches only the live cursor statement, and
+    // the row is consumed before the next step.
+    let count = unsafe { ffi::sqlite3_column_count(stmt) };
+    let mut values = Vec::with_capacity(count.max(0) as usize);
+    for index in 0..count.max(0) {
+        let value = unsafe {
+            let kind = ffi::sqlite3_column_type(stmt, index);
+            match kind {
+                ffi::SQLITE_INTEGER => {
+                    let raw = ffi::sqlite3_column_int64(stmt, index);
+                    if !big_ints && raw.unsigned_abs() > (1u64 << 53) - 1 {
+                        return Err(Error::new(
+                            ErrorKind::OutOfRange,
+                            format!(
+                                "Value is too large to be represented as a JavaScript number: {raw}"
+                            ),
+                        ));
+                    }
+                    if big_ints {
+                        SqlValue::Integer(raw)
+                    } else {
+                        SqlValue::Real(raw as f64)
+                    }
+                }
+                ffi::SQLITE_FLOAT => SqlValue::Real(ffi::sqlite3_column_double(stmt, index)),
+                ffi::SQLITE_TEXT => {
+                    let pointer = ffi::sqlite3_column_text(stmt, index);
+                    let len =
+                        usize::try_from(ffi::sqlite3_column_bytes(stmt, index)).unwrap_or_default();
+                    *budget = budget.checked_sub(24 + len).ok_or_else(|| {
+                        Error::new(ErrorKind::OutOfRange, "SQLite payload exceeds 32 MiB")
+                    })?;
+                    if pointer.is_null() || len == 0 {
+                        SqlValue::Text(String::new())
+                    } else {
+                        let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), len);
+                        SqlValue::Text(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                }
+                ffi::SQLITE_BLOB => {
+                    let pointer = ffi::sqlite3_column_blob(stmt, index);
+                    let len =
+                        usize::try_from(ffi::sqlite3_column_bytes(stmt, index)).unwrap_or_default();
+                    *budget = budget.checked_sub(24 + len).ok_or_else(|| {
+                        Error::new(ErrorKind::OutOfRange, "SQLite payload exceeds 32 MiB")
+                    })?;
+                    if pointer.is_null() || len == 0 {
+                        SqlValue::Blob(Vec::new())
+                    } else {
+                        let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), len);
+                        SqlValue::Blob(bytes.to_vec())
+                    }
+                }
+                _ => SqlValue::Null,
+            }
+        };
+        if !matches!(value, SqlValue::Text(_) | SqlValue::Blob(_)) {
+            *budget = budget.checked_sub(24).ok_or_else(|| {
+                Error::new(ErrorKind::OutOfRange, "SQLite payload exceeds 32 MiB")
+            })?;
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn bind_raw_value(
+    handle: *mut ffi::sqlite3,
+    stmt: *mut ffi::sqlite3_stmt,
+    index: i32,
+    value: &SqlValue,
+    budget: &mut usize,
+) -> Result<()> {
+    let size = match value {
+        SqlValue::Text(text) => text.len(),
+        SqlValue::Blob(bytes) => bytes.len(),
+        _ => 0,
+    };
+    *budget = budget
+        .checked_sub(24 + size)
+        .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "SQLite binding data exceeds 32 MiB"))?;
+    // SAFETY: `stmt` is live; text/blob bytes borrow `value`, which outlives
+    // the call because SQLITE_TRANSIENT makes SQLite copy them.
+    let code = unsafe {
+        match value {
+            SqlValue::Null => ffi::sqlite3_bind_null(stmt, index),
+            SqlValue::Integer(v) => ffi::sqlite3_bind_int64(stmt, index, *v),
+            SqlValue::Real(v) => ffi::sqlite3_bind_double(stmt, index, *v),
+            SqlValue::Text(text) => ffi::sqlite3_bind_text64(
+                stmt,
+                index,
+                text.as_ptr().cast::<std::ffi::c_char>(),
+                text.len() as ffi::sqlite3_uint64,
+                ffi::SQLITE_TRANSIENT(),
+                ffi::SQLITE_UTF8 as std::ffi::c_uchar,
+            ),
+            SqlValue::Blob(bytes) => {
+                if bytes.is_empty() {
+                    ffi::sqlite3_bind_zeroblob64(stmt, index, 0)
+                } else {
+                    ffi::sqlite3_bind_blob64(
+                        stmt,
+                        index,
+                        bytes.as_ptr().cast::<std::ffi::c_void>(),
+                        bytes.len() as ffi::sqlite3_uint64,
+                        ffi::SQLITE_TRANSIENT(),
+                    )
+                }
+            }
+        }
+    };
+    if code != ffi::SQLITE_OK {
+        return Err(sqlite_error(handle));
+    }
+    Ok(())
+}
+
+/// Raw-statement twin of `bind()`: identical named/bare/positional
+/// resolution and budget accounting, against FFI parameter APIs.
+fn bind_raw(
+    conn: &SqliteConnection,
+    stmt: *mut ffi::sqlite3_stmt,
+    bindings: &Bindings,
+) -> Result<()> {
+    // SAFETY: the connection is live for this call.
+    let handle = unsafe { conn.handle() };
+    // SAFETY: the statement is live and exclusively owned by the caller.
+    let count = unsafe { ffi::sqlite3_bind_parameter_count(stmt) }.max(0);
+    let mut used = vec![false; (count as usize) + 1];
+    let mut budget = MAX_BYTES;
+    let parameter_name = |index: i32| -> Option<String> {
+        // SAFETY: the statement is live; the name is owned by SQLite.
+        let pointer = unsafe { ffi::sqlite3_bind_parameter_name(stmt, index) };
+        if pointer.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { std::ffi::CStr::from_ptr(pointer) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    };
+    for binding in &bindings.named {
+        budget = budget.checked_sub(binding.name.len()).ok_or_else(|| {
+            Error::new(ErrorKind::OutOfRange, "SQLite binding data exceeds 32 MiB")
+        })?;
+        let name = CString::new(binding.name.as_str()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidArgType,
+                "parameter name cannot contain NUL",
+            )
+        })?;
+        // SAFETY: `name` is NUL-terminated and the statement is live.
+        let mut index = unsafe { ffi::sqlite3_bind_parameter_index(stmt, name.as_ptr()) };
+        if index == 0 && bindings.bare && !binding.name.starts_with([':', '$', '@', '?']) {
+            let mut matches = (1..=count).filter(|&candidate| {
+                parameter_name(candidate).is_some_and(|parameter| {
+                    parameter.starts_with([':', '$', '@'])
+                        && parameter.get(1..) == Some(binding.name.as_str())
+                })
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "Ambiguous bare named SQLite parameter",
+                ));
+            }
+            index = first.unwrap_or(0);
+        }
+        if index == 0 {
+            if bindings.allow_unknown {
+                continue;
+            }
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                format!("Unknown named parameter '{}'", binding.name),
+            ));
+        }
+        used[index as usize] = true;
+        bind_raw_value(handle, stmt, index, &binding.value, &mut budget)?;
+    }
+    let mut positions = (1..=count)
+        .filter(|&index| {
+            !used[index as usize] && parameter_name(index).is_none_or(|name| name.starts_with('?'))
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    for value in &bindings.positional {
+        let Some(index) = positions.next() else {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "Too many positional SQLite parameters",
+            ));
+        };
+        bind_raw_value(handle, stmt, index, value, &mut budget)?;
+    }
+    Ok(())
 }
 
 fn authorize(
@@ -1671,14 +2576,14 @@ fn authorize(
     deny_attach: bool,
 ) -> Authorization {
     let event = auth_event(context);
-    let (bypass, user) = match slot.lock() {
-        Ok(slot) => (slot.bypass, slot.user.as_ref().map(Arc::clone)),
-        Err(_) => (false, None),
+    let (bypass, user, vacuum) = match slot.lock() {
+        Ok(slot) => (slot.bypass, slot.user.as_ref().map(Arc::clone), slot.vacuum),
+        Err(_) => (false, None, false),
     };
     if bypass {
         return Authorization::Allow;
     }
-    if baseline_denies(&event, deny_attach) {
+    if baseline_denies(&event, deny_attach, vacuum) {
         return Authorization::Deny;
     }
     let Some(user) = user else {
@@ -1702,14 +2607,16 @@ fn authorize(
     }
 }
 
-fn baseline_denies(event: &AuthEvent, deny_attach: bool) -> bool {
+fn baseline_denies(event: &AuthEvent, deny_attach: bool, vacuum: bool) -> bool {
     match event.action {
         // SQLite passes no filename for non-literal `ATTACH` targets (expressions,
         // bound parameters, function calls), so any `ATTACH` that is not the
         // empty-filename transient attach used internally by `VACUUM` is
         // rejected. Memory-only and read-only connections reject every
-        // `ATTACH`, including `VACUUM`'s transient attach.
-        ffi::SQLITE_ATTACH => deny_attach || event.arg1.as_deref() != Some(""),
+        // guest `ATTACH`; while a plain VACUUM executes (NSQL-08) its own
+        // transient empty-name attach is allowed, and `VACUUM INTO <path>`
+        // (non-empty target) stays denied.
+        ffi::SQLITE_ATTACH => (deny_attach && !vacuum) || event.arg1.as_deref() != Some(""),
         ffi::SQLITE_DETACH => true,
         ffi::SQLITE_PRAGMA => {
             let name = event.arg1.as_deref().unwrap_or_default();
@@ -2020,31 +2927,31 @@ mod tests {
     fn empty_table_aggregates_start_before_result() {
         struct Sum;
         impl AggregateCallback for Sum {
-            fn start(&self) -> std::result::Result<SqlValue, String> {
+            fn start(&self) -> std::result::Result<SqlValue, CallbackFailure> {
                 Ok(SqlValue::Integer(0))
             }
             fn step(
                 &self,
-                acc: SqlValue,
+                acc: &SqlValue,
                 args: &[SqlValue],
-            ) -> std::result::Result<SqlValue, String> {
+            ) -> std::result::Result<SqlValue, CallbackFailure> {
                 let SqlValue::Integer(total) = acc else {
-                    return Err("bad accumulator".to_owned());
+                    return Err(CallbackFailure::new("bad accumulator"));
                 };
                 let SqlValue::Integer(value) = args[0] else {
-                    return Err("bad value".to_owned());
+                    return Err(CallbackFailure::new("bad value"));
                 };
                 Ok(SqlValue::Integer(total + value))
             }
             fn inverse(
                 &self,
-                acc: SqlValue,
+                acc: &SqlValue,
                 args: &[SqlValue],
-            ) -> std::result::Result<SqlValue, String> {
+            ) -> std::result::Result<SqlValue, CallbackFailure> {
                 self.step(acc, args)
             }
-            fn result(&self, acc: SqlValue) -> std::result::Result<SqlValue, String> {
-                Ok(acc)
+            fn result(&self, acc: &SqlValue) -> std::result::Result<SqlValue, CallbackFailure> {
+                Ok(acc.clone())
             }
         }
 
@@ -2191,6 +3098,275 @@ mod tests {
             message.contains("full") || message.contains("too big"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn vacuum_works_on_memory_only_connections_but_attach_stays_denied() {
+        let mut conn = Connection::open(
+            ":memory:",
+            &OpenOptions {
+                memory_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        conn.exec("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1)")
+            .unwrap();
+        conn.exec("VACUUM").expect("plain VACUUM on :memory:");
+        conn.exec("VACUUM main").expect("schema VACUUM on :memory:");
+        assert!(
+            conn.exec("ATTACH '' AS attached").is_err(),
+            "guest ATTACH '' must stay denied on memory-only connections"
+        );
+        assert!(
+            conn.exec("VACUUM INTO '/tmp/vaeljs-vacuum-into-denied.db'")
+                .is_err(),
+            "VACUUM INTO a path must stay denied"
+        );
+        let out = conn
+            .query(QueryKind::Get, "VACUUM", &Bindings::default(), false)
+            .expect("VACUUM through the query path");
+        let _ = out;
+    }
+
+    #[test]
+    fn temp_schema_is_capped_like_main() {
+        let mut conn = memory();
+        if let Ok(mut slot) = conn.authorizer.lock() {
+            slot.bypass = true;
+        }
+        let temp_pages: i64 = conn
+            .conn
+            .query_row("PRAGMA temp.max_page_count", [], |row| row.get(0))
+            .expect("temp.max_page_count is readable");
+        assert_eq!(temp_pages, max_pages(&conn.conn, "temp"));
+        conn.conn
+            .pragma_update(Some("temp"), "max_page_count", 4)
+            .expect("lower temp max_page_count");
+        if let Ok(mut slot) = conn.authorizer.lock() {
+            slot.bypass = false;
+        }
+        conn.exec("CREATE TEMP TABLE payload (data BLOB)").unwrap();
+        let error = conn
+            .exec("INSERT INTO payload VALUES (zeroblob(65536))")
+            .expect_err("temp growth past its page cap must fail");
+        let message = error.message().to_ascii_lowercase();
+        assert!(
+            message.contains("full") || message.contains("too big"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn function_replacement_does_not_consume_budget() {
+        struct One;
+        impl ScalarCallback for One {
+            fn call(&self, _args: &[SqlValue]) -> std::result::Result<SqlValue, CallbackFailure> {
+                Ok(SqlValue::Integer(1))
+            }
+        }
+        let mut conn = memory();
+        for _ in 0..(MAX_FUNCTIONS + 10) {
+            conn.create_function(
+                "replaceable",
+                FunctionOptions {
+                    n_arg: 0,
+                    ..FunctionOptions::default()
+                },
+                Arc::new(One),
+            )
+            .expect("re-registering the same function must not throw");
+        }
+        for index in 0..MAX_FUNCTIONS {
+            let result = conn.create_function(
+                &format!("distinct_{index}"),
+                FunctionOptions {
+                    n_arg: 0,
+                    ..FunctionOptions::default()
+                },
+                Arc::new(One),
+            );
+            if index == 0 {
+                // 1 (replaceable) + 63 distinct fit; the 64th distinct fails.
+                result.unwrap();
+            }
+        }
+        let error = conn
+            .create_function(
+                "one_too_many",
+                FunctionOptions {
+                    n_arg: 0,
+                    ..FunctionOptions::default()
+                },
+                Arc::new(One),
+            )
+            .expect_err("65th distinct function must exceed the budget");
+        assert_eq!(error.kind(), ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn oversized_callback_values_are_rejected() {
+        struct Big;
+        impl ScalarCallback for Big {
+            fn call(&self, _args: &[SqlValue]) -> std::result::Result<SqlValue, CallbackFailure> {
+                Ok(SqlValue::Blob(vec![0; MAX_BYTES + 1]))
+            }
+        }
+        let mut conn = memory();
+        conn.create_function("big", FunctionOptions::default(), Arc::new(Big))
+            .unwrap();
+        let error = conn
+            .query(
+                QueryKind::Get,
+                "SELECT big() AS v",
+                &Bindings::default(),
+                false,
+            )
+            .expect_err("oversized scalar return must be rejected");
+        assert_eq!(error.kind(), ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn expanded_sql_is_lazy_and_available_on_demand() {
+        let mut conn = memory();
+        let bindings = Bindings {
+            positional: vec![SqlValue::Text("hello".to_owned())],
+            ..Bindings::default()
+        };
+        let out = conn
+            .query(QueryKind::Get, "SELECT ? AS v", &bindings, false)
+            .unwrap();
+        assert_eq!(out.expanded, None, "query must not expand eagerly");
+        let expanded = conn.expanded_sql("SELECT ? AS v", &bindings).unwrap();
+        assert_eq!(expanded.as_deref(), Some("SELECT 'hello' AS v"));
+    }
+
+    #[test]
+    fn cursor_streams_rows_without_materialising_or_row_cap() {
+        let mut conn = memory();
+        conn.exec(
+            "CREATE TABLE items (id INTEGER); \
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 100005) \
+             INSERT INTO items SELECT x FROM cnt",
+        )
+        .unwrap();
+        let bindings = Bindings {
+            instance: 7,
+            cursor_id: 42,
+            ..Bindings::default()
+        };
+        let started = conn
+            .cursor_start("SELECT id FROM items ORDER BY id", &bindings)
+            .unwrap();
+        assert_eq!(started.names, vec!["id".to_owned()]);
+        let first = conn.cursor_next(42).unwrap();
+        assert_eq!(first.rows, vec![vec![SqlValue::Real(1.0)]]);
+        conn.cursor_close(42);
+        assert!(conn.cursor_next(42).is_err(), "closed cursor must not step");
+
+        // Streaming past MAX_ROWS works when consumed lazily to completion.
+        let mut count = 0usize;
+        loop {
+            let out = conn.cursor_next(42).unwrap_or_else(|_| {
+                conn.cursor_start("SELECT id FROM items ORDER BY id", &bindings)
+                    .unwrap();
+                conn.cursor_next(42).unwrap()
+            });
+            if out.rows.is_empty() {
+                break;
+            }
+            count += 1;
+            if count > 100_005 {
+                break;
+            }
+        }
+        assert!(count >= 100_001, "streamed {count} rows");
+    }
+
+    #[test]
+    fn cursor_start_for_same_statement_invalidates_previous_cursor() {
+        let mut conn = memory();
+        conn.exec("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1), (2), (3)")
+            .unwrap();
+        let first = Bindings {
+            instance: 7,
+            cursor_id: 101,
+            ..Bindings::default()
+        };
+        let second = Bindings {
+            instance: 7,
+            cursor_id: 102,
+            ..Bindings::default()
+        };
+        conn.cursor_start("SELECT id FROM items ORDER BY id", &first)
+            .unwrap();
+        assert_eq!(
+            conn.cursor_next(101).unwrap().rows,
+            vec![vec![SqlValue::Real(1.0)]]
+        );
+        conn.cursor_start("SELECT id FROM items ORDER BY id", &second)
+            .unwrap();
+        let invalidated = conn
+            .cursor_next(101)
+            .expect_err("superseded cursor must not step");
+        assert_eq!(invalidated.kind(), ErrorKind::InvalidState);
+        assert!(
+            invalidated.message().contains("invalidated"),
+            "{}",
+            invalidated.message()
+        );
+        assert_eq!(
+            conn.cursor_next(102).unwrap().rows,
+            vec![vec![SqlValue::Real(1.0)]],
+            "replacement cursor streams from the start"
+        );
+        conn.close_statement(7);
+        assert!(
+            conn.cursor_next(102).is_err(),
+            "closing the statement finalizes its cursor"
+        );
+    }
+
+    #[test]
+    fn backup_into_locked_destination_is_bounded_by_busy_deadline() {
+        let source_path = temp_path("backup-deadline-source");
+        let dest_path = temp_path("backup-deadline-dest");
+        let source_text = source_path.to_string_lossy().into_owned();
+        let dest_text = dest_path.to_string_lossy().into_owned();
+        let mut conn = Connection::open(
+            &source_text,
+            &OpenOptions {
+                timeout_ms: 60_000,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        conn.exec("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2), (3)")
+            .unwrap();
+        let mut locker = Connection::open(&dest_text, &OpenOptions::default()).unwrap();
+        locker
+            .exec("CREATE TABLE t (id INTEGER); BEGIN EXCLUSIVE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        let started = Instant::now();
+        let result = conn.backup(&dest_text, "main", "main", 5, |_, _| Ok(()));
+        let elapsed = started.elapsed();
+        let _ = locker.exec("ROLLBACK");
+        drop(locker);
+        drop(conn);
+        assert!(
+            result.is_err(),
+            "backup into a locked destination must fail"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "backup must respect the 5s busy deadline, took {elapsed:?}"
+        );
+        for path in [&source_path, &dest_path] {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+            let _ = std::fs::remove_file(format!("{}-journal", path.display()));
+        }
     }
 
     #[test]

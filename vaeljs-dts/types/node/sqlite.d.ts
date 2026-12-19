@@ -6,6 +6,26 @@
  * sandbox authorizer cannot be relaxed by `setAuthorizer`, and the SQLite
  * session extension is not compiled in this build
  * (`createSession`/`applyChangeset` throw `ERR_NOT_IMPLEMENTED`).
+ *
+ * Resource limits (NSQL-16): every limit below throws `ERR_OUT_OF_RANGE`
+ * (or `ERR_INVALID_STATE` where noted) when exceeded, and is a VaelJS
+ * hardening bound rather than a Node behaviour —
+ * - at most 100,000 rows materialised by one `all()`/`get()` call
+ *   (`iterate()` streams and is not row-capped);
+ * - at most 32 MiB of binding + row payload per call, including values
+ *   returned from JavaScript callbacks and aggregate accumulators;
+ * - at most 256 live statements per database (tag-store capacity is
+ *   clamped to this budget);
+ * - at most 64 distinct user functions/aggregates per database
+ *   (re-registering the same name/arity/kind replaces it for free);
+ * - at most 32 open databases per runtime;
+ * - at most 1 MiB of SQL text per statement;
+ * - at most 128 MiB per database file/image, including the `temp` schema
+ *   (page caps are derived from each schema's live page size).
+ *
+ * `VACUUM` (including plain `VACUUM` on `:memory:`) works on
+ * filesystem-confined connections; guest `ATTACH` and `VACUUM INTO <path>`
+ * remain denied.
  * @since Unreleased
  */
 declare module "node:sqlite" {
@@ -28,9 +48,15 @@ declare module "node:sqlite" {
     readOnly?: boolean;
     enableForeignKeyConstraints?: boolean;
     enableDoubleQuotedStringLiterals?: boolean;
-    /** Ignored; VaelJS rejects `true` because extensions are disabled. */
+    /**
+     * Throws `ERR_SQLITE_EXTENSION_DISABLED` when `true`; extensions are
+     * always disabled in this build.
+     */
     allowExtension?: boolean;
-    /** VaelJS rejects `true`; extension loading is disabled by policy. */
+    /**
+     * Throws `ERR_INVALID_STATE` when `true`; extension loading is disabled
+     * by policy at both layers.
+     */
     enableLoadExtension?: boolean;
     /**
      * Enables SQLite defensive mode (default `true`). Defensive mode rejects
@@ -79,6 +105,11 @@ declare module "node:sqlite" {
     returnArrays?: boolean;
     allowBareNamedParameters?: boolean;
     allowUnknownNamedParameters?: boolean;
+    /**
+     * When `true`, the statement is not finalized by garbage collection and
+     * must be closed explicitly with `close()` (NSQL-11). The default
+     * (`false`) finalizes unreferenced statements automatically.
+     */
     persistent?: boolean;
   }
 
@@ -279,8 +310,10 @@ declare module "node:sqlite" {
      */
     deserialize(buffer: Uint8Array | ArrayBufferView | ArrayBuffer, options?: { db?: string }): void;
     /**
-     * Creates a bounded LRU store for tagged template SQL. `clear()` succeeds
-     * even after the database was closed.
+     * Creates a bounded LRU store for tagged template SQL. The effective
+     * capacity is clamped to the 256 live-statement budget, so the store
+     * evicts its oldest statement instead of throwing past 256 templates
+     * (NSQL-01). `clear()` succeeds even after the database was closed.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
@@ -419,7 +452,11 @@ declare module "node:sqlite" {
      */
     run(...params: Bindings): StatementRunResult;
     /**
-     * Returns an iterator over all rows.
+     * Returns a streaming iterator over the rows (NSQL-03): the statement
+     * is prepared and bound once, then stepped one row per `next()`.
+     * Leaving the loop early (or calling the iterator's `return()`) finalizes
+     * the cursor immediately. Streaming is not subject to the 100,000-row
+     * materialisation cap that bounds `all()`/`get()`.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
@@ -440,6 +477,12 @@ declare module "node:sqlite" {
      * ```
      */
     columns(): Column[];
+    /**
+     * SQL text with the most recent execution's bound values expanded.
+     * Computed lazily on first read after an execution (NSQL-02), and
+     * cached until the next execution; `null` when SQLite cannot produce
+     * an expansion (for example past the length limit).
+     */
     readonly expandedSQL: string | null;
     readonly sourceSQL: string;
     /**
@@ -635,6 +678,10 @@ declare module "node:sqlite" {
   /**
    * Copies a database image into a destination path. Progress-callback
    * exceptions abort the backup and reject the returned promise.
+   *
+   * The copy runs synchronously and blocks the isolate thread for its
+   * duration (NSQL-12); busy/locked waits share a bounded 5-second
+   * deadline after which the backup rejects with `ERR_SQLITE_ERROR`.
    * @example
    * ```ts
    * import { backup, DatabaseSync } from "node:sqlite";

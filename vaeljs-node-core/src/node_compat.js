@@ -440,6 +440,7 @@
             mapSetIntrinsic: fnCallBind(NativeMapCtor.prototype.set),
             mapHasIntrinsic: fnCallBind(NativeMapCtor.prototype.has),
             mapDeleteIntrinsic: fnCallBind(NativeMapCtor.prototype.delete),
+            mapClearIntrinsic: fnCallBind(NativeMapCtor.prototype.clear),
             mapValuesIntrinsic: fnCallBind(NativeMapCtor.prototype.values),
             mapEntriesIntrinsic: fnCallBind(NativeMapCtor.prototype.entries),
             stringLastIndexOfIntrinsic: fnCallBind(String.prototype.lastIndexOf),

@@ -544,6 +544,8 @@ const savedIterator = Array.prototype[Symbol.iterator];
 const savedFatal = Object.prototype.fatal;
 const savedType = Object.prototype.type;
 const savedSpecies = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+const savedArraySpecies = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+const savedDecode = TextDecoder.prototype.decode;
 try {
     Array.prototype[Symbol.iterator] = function* polluted() {
         throw new Error("polluted Array.prototype iterator");
@@ -554,6 +556,11 @@ try {
         configurable: true,
         get() { throw new Error("polluted ArrayBuffer species"); },
     });
+    Object.defineProperty(Array, Symbol.species, {
+        configurable: true,
+        value: () => { throw new Error("polluted Array species"); },
+    });
+    TextDecoder.prototype.decode = () => "polluted decode";
 
     const raw = getRawAsset("raw.bin");
     assert.equal(new Uint8Array(raw)[2], 3);
@@ -576,12 +583,167 @@ try {
     else Object.prototype.type = savedType;
     if (savedSpecies === undefined) delete ArrayBuffer[Symbol.species];
     else Object.defineProperty(ArrayBuffer, Symbol.species, savedSpecies);
+    if (savedArraySpecies === undefined) delete Array[Symbol.species];
+    else Object.defineProperty(Array, Symbol.species, savedArraySpecies);
+    TextDecoder.prototype.decode = savedDecode;
 }
 "#;
     let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
     runtime
         .run_source("node_sea_repl_pollution_lite_test.mjs", source)
         .expect("node:sea pollution immunity on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_decode_is_boot_captured_before_first_import_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    // R3 (Sec M1): `decode` is captured into `coreDeps` when the core
+    // factory runs, so overwriting `TextDecoder.prototype.decode`
+    // BEFORE the lazy `node:sea` group first loads (dynamic import)
+    // still cannot hijack `getAsset(key, "utf-8")` on Lite either.
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+
+const savedDecode = TextDecoder.prototype.decode;
+TextDecoder.prototype.decode = () => "polluted decode";
+try {
+    const sea = await import("node:sea");
+    assert.equal(sea.getAsset("config.json", "utf-8"), '{"enabled":true}');
+} finally {
+    TextDecoder.prototype.decode = savedDecode;
+}
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_boot_capture_lite_test.mjs", source)
+        .expect("node:sea boot-captured decode on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_get_asset_keys_ignores_index_setter_before_import_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    // R3 (Sec L1): the QuickJS `seaGetAssetKeys` host hook defines own
+    // indexed elements, so a pre-load `Object.prototype[0]` setter
+    // (installed before the first `node:sea` import) cannot intercept
+    // the key table.
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    assets.try_insert("raw.bin", vec![1, 2, 3, 4]).unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+
+let hits = 0;
+Object.defineProperty(Object.prototype, "0", {
+    configurable: true,
+    get() { return "polluted"; },
+    set() { hits++; },
+});
+try {
+    const sea = await import("node:sea");
+    assert.deepEqual(sea.getAssetKeys(), ["config.json", "raw.bin"]);
+    assert.equal(hits, 0);
+} finally {
+    delete Object.prototype[0];
+}
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_index_setter_lite_test.mjs", source)
+        .expect("node:sea index-setter immunity on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_encodings_blob_null_and_message_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    let mut assets = SeaAssets::new();
+    let mut utf16 = Vec::new();
+    for unit in "héllo".encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    assets.try_insert("utf16.txt", utf16).unwrap();
+    assets.try_insert("euro.txt", vec![0x80]).unwrap();
+    assets.try_insert("lodz.txt", vec![0xb3]).unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+import sea, { getAsset, getAssetAsBlob } from "node:sea";
+
+assert.equal(getAsset("utf16.txt", "utf-16le"), "héllo");
+assert.equal(getAsset("euro.txt", "windows-1252"), "\u20ac");
+assert.equal(getAsset("euro.txt", "latin1"), "\u20ac");
+assert.equal(getAsset("lodz.txt", "iso-8859-2"), "\u0142");
+assert.throws(() => getAsset("euro.txt", "shift_jis"),
+    (error) => error instanceof RangeError && error.code === "ERR_ENCODING_NOT_SUPPORTED");
+assert.throws(() => getAsset("missing"),
+    (error) => error.code === "ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND"
+        && error.message === "Cannot find asset missing for the single executable application");
+assert.equal(getAssetAsBlob("euro.txt", null).type, "");
+sea.getAsset = () => "stubbed";
+assert.equal(sea.getAsset(), "stubbed");
+assert.equal(getAsset("euro.txt", "utf-8").length, 1);
+sea.getAsset = getAsset;
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_encodings_lite_test.mjs", source)
+        .expect("node:sea encodings on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_assets_are_inherited_by_worker_threads_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    assets.try_insert("raw.bin", vec![1, 2, 3, 4]).unwrap();
+    let worker_source = r#"
+import { parentPort } from "node:worker_threads";
+import { isSea, getAsset, getAssetKeys } from "node:sea";
+parentPort.postMessage({
+    isSea: isSea(),
+    config: getAsset("config.json", "utf-8"),
+    keys: getAssetKeys(),
+});
+"#;
+    let worker_lit = serde_json::to_string(worker_source).expect("worker source literal");
+    let source = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ Worker }} from "node:worker_threads";
+const worker = new Worker({worker_lit}, {{ eval: true }});
+const result = await new Promise((resolve, reject) => {{
+    worker.once("message", resolve);
+    worker.once("error", reject);
+}});
+await new Promise((resolve) => worker.once("exit", resolve));
+assert.equal(result.isSea, true);
+assert.equal(result.config, '{{"enabled":true}}');
+assert.deepEqual(result.keys, ["config.json", "raw.bin"]);
+"#
+    );
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_worker_host(true)
+            .with_sea_assets(assets),
+    )
+    .unwrap();
+    runtime
+        .run_source("node_sea_worker_lite_test.mjs", &source)
+        .expect("node:sea inside a Lite worker");
 }
 
 #[cfg(all(feature = "node-compat", not(feature = "node-ffi")))]

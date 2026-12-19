@@ -1349,6 +1349,18 @@ impl RuntimeOptions {
         self
     }
 
+    /// Worker-inheritance form of [`Self::with_sea_assets`]: shares the
+    /// parent runtime's bundle by refcount instead of cloning it.
+    #[cfg(feature = "node-compat")]
+    #[must_use]
+    pub(crate) fn with_sea_assets_arc(
+        mut self,
+        assets: Arc<vaeljs_node_core::sea::SeaAssets>,
+    ) -> Self {
+        self.sea_assets = Some(assets);
+        self
+    }
+
     /// Bounds the QuickJS heap memory allocation to `bytes`.
     ///
     /// Values smaller than 64 KiB (including `0`, which QuickJS would otherwise
@@ -2524,6 +2536,7 @@ impl Runtime {
                     .with_ffi_allowed(ffi_allowed)
                     .with_force_tty(force_tty)
                     .with_parent_exec_argv(exec_argv.clone().unwrap_or_default())
+                    .with_sea_assets(sea_assets.clone())
                     .with_output_sinks(stdout.clone(), stderr.clone()),
                 ),
             )))

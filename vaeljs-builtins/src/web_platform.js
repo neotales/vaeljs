@@ -9,6 +9,7 @@
     const arrayIsArray = Array.isArray;
     const symbolIterator = Symbol.iterator;
     const makeUint8Array = Uint8Array;
+    const makeUint16Array = Uint16Array;
     const makeWeakMap = WeakMap;
     const makeSet = Set;
     const makeTypeError = TypeError;
@@ -34,6 +35,7 @@
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
     const stringCodePointAt = fnCallBind(String.prototype.codePointAt);
     const stringFromCharCode = String.fromCharCode;
+    const arrayJoin = fnCallBind(Array.prototype.join);
     const stringifyCryptoJson = JSON.stringify;
 
     const typedArrayProto = Object.getPrototypeOf(makeUint8Array.prototype);
