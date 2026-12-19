@@ -7,13 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.0-alpha.23] - 2026-12-17
+## [0.0.0-alpha.23] - 2026-12-19
 
-> **Alpha Pre-Release Notice:** `v0.0.0-alpha.23` supersedes [`0.0.0-alpha.22`](#000-alpha22---2026-12-17) and [`0.0.0-alpha.21`](#000-alpha21---2026-12-17) (which published all 18 crates to crates.io without GitHub Release binaries; `v0.0.0-alpha.22` passed 7/8 targets and caught a `macos-amd64` Rosetta V8 timer-vs-rejection-dispatch ordering race), delivering the full `v0.0.0-alpha.21`/`alpha.22` feature set and breaking changes together with the V8 `testDrain` two-tick fix. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.23` GitHub Release assets are live.
+> **Alpha Pre-Release Notice:** This pre-`0.1.0` release includes API changes; review the breaking changes before upgrading. `Vael.permissions` Phase 1 policy/manifest infrastructure remains unenforced: CLI flags and runtime enforcement are not active. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.23` GitHub Release assets are live.
 
-### Fixed
+### Breaking Changes
 
-- **V8 `vael:test` drain ordering (`vaeljs-builtins/src/test.js`):** Chain two host timers in `testDrain` so `deno_core` dispatches unhandled rejections before the summary, preserving the exact `settle.ms` budget on `testSettle` polling rounds. Verified by the 10 ms busy-loop regression test (`tests/js/shared/audit_batch_1c_io_test_cron.test.js`) and timer-delay unit assertions (`vaeljs-lite-core/tests/runtime.rs`).
+- **`vael:config`:** Reworked `buildConfig` / `buildConfigSync`, provider factories and subpaths (`jsonFile`, `tomlFile`, `yamlFile`, `dotenvFile`, `env`, `map`), `tryGet` / `tryNumber` / `tryBoolean` value or factory fallbacks, and nested array-index paths such as `first.0.childOfFirst`.
+- **`vael:keepass`:** `Database` is constructable with `new Database(...)`; adds `open` / `openSync`, `tryOpen` / `tryOpenSync`, bound `save` / `saveSync` / `saveAs` / `saveAsSync`, `toBytes` / `toBytesSync`, and `Symbol.dispose` / `Symbol.asyncDispose`.
+- **`vael:log` and `vael:trace`:** Adds `vael:log/file` and `vael:log/json` and changes the tracing/logging API, including `Tracer`, `getTracer`, `setSpan`, `recordException`, `addEvent`, W3C baggage, structured logging, level/category filters, a global logger, and `IFlush` / `IFlushSync`.
+
+### Added
+
+- **`vael:exec`:** Single-string `exec("...")` command parsing, `vael:exec/script` (`.vrun`), and 13 pure-Rust `vael:exec/<runner>` subpaths: `bash`, `sh`, `pwsh`, `powershell`, `cmd`, `go`, `dotnet`, `ruby`, `uv`, `bun`, `deno`, `node`, and `python`.
+- **`vael:db` and `vael:db/migrate`:** Driver-specific `options` and vanilla-JS custom DB providers via `registerProvider`, available to both modules.
+- **`vael:archive`:** Pure-Rust `tar.xz` / `.txz` and `tar.bz2` / `.tar.bz` / `.tbz` / `.tbz2` support.
+- **WinterTC Web globals:** Added `ErrorEvent`, `CloseEvent`, `CompressionStream`, `DecompressionStream`, `Navigator` / `navigator`, `Performance`, `PerformanceObserverEntryList`, `PerformanceResourceTiming`, `reportError`, `MessageEvent`, `TextEncoderStream`, and `TextDecoderStream` across V8, Lite, and TypeScript declarations.
+
+### Fixed & Hardened
+
+- Completed the 80/80 module-family security and parity audit across the remaining `node:*` modules (`node:fs`, `node:constants`, `node:crypto`, `node:zlib`, `node:os`, `node:tty`, `node:process`, `node:timers`, `node:child_process`, `node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dgram`, `node:http2`, `node:quic`, `node:vm`, `node:repl`, `node:v8`, `node:worker_threads`, `node:module`, `node:ffi`, `vaeljs-napi`, `node:sea`, and `node:sqlite`); closed all open CodeQL code-scanning alerts.
+- Fixed high-impact npm ecosystem compatibility issues: CJS `module.exports = {}` reassignment; bounded `node:zlib` `ZlibHandle` (`_handle`); `node:tls` `JSStreamSocket` (`_handle._parentWrap`); `fs.realpathSync.native` / `fs.realpath.native`; Lite `Intl.ListFormat`; strict `packument.dist_tags` range resolution; expanded CJS static named-export discovery; `.//` and `%23` subpath normalization; legacy unscoped uppercase package names; V8 `npm_cjs` confinement; and O(N) incremental `GzipHeaderParser` in `vaeljs-node-core`. These changes unlock `ssh2`, `dockerode`, `docker-modem`, `testcontainers`, `http2-wrapper`, `msw`, `nock`, `jest-resolve`, and `got` on Lite. Top-5,000 npm package pure-JS Node-loadable parity against Node 24 LTS and 26 reaches 98.26% on V8 and 97.25% on Lite.
+- Fixed macOS and Windows portability issues, including `vaeljs-napi` `cfg(unix)` libc support, Lite Unix socket unlink, Windows NTFS / dgram fixes, and macOS stat / symlink tests; added Tier 3B CI sharding.
+- Fixed V8 `vael:test` drain ordering by chaining host timers so `deno_core` dispatches unhandled rejections before the summary while preserving the `testSettle` polling budget.
 
 ## [0.0.0-alpha.22] - 2026-12-17
 
