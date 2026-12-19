@@ -866,7 +866,7 @@ function keyFromRequest(requestText) {
     return match ? match[1].trim() : "";
 }
 
-test("WebSocket 1-byte chunked 128 KiB frame assembles via slab coalescing", async () => {
+test("WebSocket tiny-chunked 128 KiB frame assembles via slab coalescing", async () => {
     const server = await new TestWsServer().listen();
     try {
         const { ws, session } = await connectClient(server);
@@ -878,15 +878,28 @@ test("WebSocket 1-byte chunked 128 KiB frame assembles via slab coalescing", asy
             expectedSum += payload[i];
         }
         const frame = serverFrame({ opcode: 0x2, payload });
-        // Lite flushes tunnelled 1-byte writes one host operation at a
-        // time, so this delivery legitimately takes longer than the
-        // default 8s test timeout (still well under the runner limit).
+        // TCP does not guarantee receive boundaries from socket.write(),
+        // so small writes with brief TCP_NODELAY yields are used to
+        // encourage header/payload fragmentation and multi-read assembly
+        // across >2x 64 KiB slabs, keeping write volume bounded
+        // (~4,100 writes) for Windows Lite.
         const messagePromise = withTimeout(new Promise((resolve) => {
             ws.addEventListener("message", (event) => resolve(event), { once: true });
-        }), "1-byte chunked message", 25000);
+        }), "tiny-chunked message", 25000);
         if (typeof session.socket.setNoDelay === "function") session.socket.setNoDelay(true);
-        for (let i = 0; i < frame.length; i++) {
+        for (let i = 0; i < 6; i++) {
             session.socket.write(frame.subarray(i, i + 1));
+            await delayMs(2);
+        }
+        let sinceYield = 0;
+        for (let i = 6; i < frame.length; i += 32) {
+            const end = Math.min(i + 32, frame.length);
+            session.socket.write(frame.subarray(i, end));
+            sinceYield += end - i;
+            if (sinceYield >= 4096) {
+                sinceYield = 0;
+                await delayMs(1);
+            }
         }
         const event = await messagePromise;
         const data = new Uint8Array(event.data);
