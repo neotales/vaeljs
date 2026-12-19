@@ -61,6 +61,21 @@ pub(crate) struct RequireEsmScope {
     /// every `npm://` referrer is confined (fail closed, Sec M3).
     #[cfg(feature = "npm")]
     cjs_overflowed: std::cell::Cell<bool>,
+    /// Canonical referrer of every CJS module loaded through
+    /// `load_host`/`op_npm_cjs_eval_function`, regardless of extension
+    /// (`.js`, `.cjs`, or extensionless) or origin (`npm://` URL or
+    /// local path id). Worker-spawn stack inspection confines frames
+    /// whose script name is a member of this set (Lite parity:
+    /// `loaded_cjs`). This is deliberately separate from
+    /// `confined_cjs_urls`: the loader's dynamic-import confinement
+    /// keys on the latter (`npm://` only), so recording local CJS
+    /// ids here does not change what local CJS may `import()`.
+    /// Not gated on the `npm` feature: local CJS loads (and their
+    /// worker confinement) work in node-compat-only builds.
+    loaded_cjs: RefCell<HashSet<String>>,
+    /// Set when `loaded_cjs` hits `MAX_AUTHORIZED_IDS`; from then on
+    /// every non-ESM (`file://`) frame is confined (fail closed).
+    loaded_cjs_overflowed: std::cell::Cell<bool>,
 }
 
 /// How `op_import_sync`'s root resolve (referrer `"."`) should treat `specifier`.
@@ -95,6 +110,20 @@ impl RequireEsmActiveGuard {
     }
 }
 
+/// Match `cjs_local::path_id` without depending on the host OS: strip a
+/// `\\?\` verbatim prefix from a Windows drive path so the verbatim and
+/// regular-drive spellings of one local CJS id compare equal. Leave UNC
+/// paths and every non-Windows string intact (Lite parity).
+fn strip_verbatim_disk_prefix(id: &str) -> &str {
+    if let Some(rest) = id.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    id
+}
+
 impl RequireEsmScope {
     fn new() -> Self {
         Self {
@@ -106,6 +135,8 @@ impl RequireEsmScope {
             npm_cjs_loaded: std::cell::Cell::new(false),
             #[cfg(feature = "npm")]
             cjs_overflowed: std::cell::Cell::new(false),
+            loaded_cjs: RefCell::new(HashSet::new()),
+            loaded_cjs_overflowed: std::cell::Cell::new(false),
         }
     }
 
@@ -164,6 +195,43 @@ impl RequireEsmScope {
     #[cfg(feature = "npm")]
     fn has_confined_cjs(&self) -> bool {
         !self.confined_cjs_urls.borrow().is_empty()
+    }
+
+    /// Record a loaded CJS module's canonical referrer (the id its
+    /// wrapper is evaluated under): an `npm://` URL for package CJS,
+    /// a plain local path id (`/tmp/root/helper.cjs`, `C:\root\helper.cjs`)
+    /// for confined local CJS. Bounded by the same backstop as
+    /// authorized ids (NMOD-21); saturating it latches fail-closed
+    /// (see `confines_loaded_cjs`).
+    pub(crate) fn note_cjs_module(&self, id: &str) {
+        let mut loaded = self.loaded_cjs.borrow_mut();
+        for variant in [id, strip_verbatim_disk_prefix(id)] {
+            if loaded.len() < MAX_AUTHORIZED_IDS {
+                loaded.insert(variant.to_owned());
+            } else if !loaded.contains(variant) {
+                self.loaded_cjs_overflowed.set(true);
+            }
+        }
+    }
+
+    /// Whether `referrer` is a recorded loaded-CJS id. ESM modules
+    /// arrive from the loader as `file://` URLs and never match a
+    /// recorded CJS id (local CJS ids are plain paths, package CJS
+    /// ids are `npm://` URLs), so an ordinary ESM caller stays
+    /// spawn-capable after merely loading a confined CJS module.
+    /// Once the recorded set saturates, every non-`file://` frame
+    /// is confined instead of silently unconfined (fail closed).
+    pub(crate) fn confines_loaded_cjs(&self, referrer: &str) -> bool {
+        let loaded = self.loaded_cjs.borrow();
+        loaded.contains(referrer)
+            || loaded.contains(strip_verbatim_disk_prefix(referrer))
+            || (self.loaded_cjs_overflowed.get() && !referrer.starts_with("file://"))
+    }
+
+    /// Any CJS module recorded via `note_cjs_module` (including the
+    /// `op_npm_cjs_eval_function` path, which sets no other flag).
+    pub(crate) fn has_loaded_cjs(&self) -> bool {
+        self.loaded_cjs_overflowed.get() || !self.loaded_cjs.borrow().is_empty()
     }
 
     pub(crate) fn note_npm_cjs_loaded(&self) {
@@ -624,6 +692,7 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
             })?;
             policy.require_esm.note_npm_cjs_loaded();
             policy.require_esm.note_confined_cjs(id);
+            policy.require_esm.note_cjs_module(id);
             return String::from_utf8(bytes).map_err(|_| CjsHostError {
                 code: "ERR_UNSUPPORTED",
                 message: "npm: CommonJS file is not valid UTF-8".to_owned(),
@@ -641,6 +710,10 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
         message: err.message,
     })?;
     policy.local_cjs_loaded.set(true);
+    // The recorded id is the plain local path the wrapper is
+    // compiled under (NMOD-04); worker-spawn stack inspection
+    // confines frames carrying exactly that script name.
+    policy.require_esm.note_cjs_module(id);
     Ok(source)
 }
 
@@ -826,9 +899,13 @@ pub(crate) fn op_npm_cjs_can_create_require(
 /// `compile_function` never executes the body, matching the validation
 /// contract the JS runtime already relies on. The origin name is the
 /// canonical module id minted by the confined resolver, which is what
-/// later lets the native-loader allowlist and the `createRequire`
-/// caller walk recognize confined-CJS frames natively (instead of the
-/// previous blanket eval-frame rejection).
+/// later lets the native-loader allowlist, the `createRequire`
+/// caller walk, and worker-spawn confinement recognize
+/// confined-CJS frames natively (instead of the previous blanket
+/// eval-frame rejection). The filename is recorded in the
+/// loaded-CJS set for the worker walk; recording alone grants no
+/// load authority (the token, length, and parameter gates above
+/// still decide whether anything compiles).
 #[op2(reentrant)]
 pub(crate) fn op_npm_cjs_eval_function<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -838,12 +915,12 @@ pub(crate) fn op_npm_cjs_eval_function<'s>(
     body: v8::Local<'s, v8::String>,
     #[string] filename: String,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    if policy_for_token(state, &token).is_none() {
+    let Some(policy) = policy_for_token(state, &token) else {
         let message = v8::String::new(scope, "access denied")?;
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);
         return None;
-    }
+    };
     if filename.len() > 4096 || body.utf8_length(scope) > 17 * 1024 * 1024 {
         let message = v8::String::new(scope, "CJS wrapper source or filename exceeds its limit")?;
         let exception = v8::Exception::range_error(scope, message);
@@ -875,6 +952,14 @@ pub(crate) fn op_npm_cjs_eval_function<'s>(
         }
         args.push(name);
     }
+    // Record the wrapper's origin id as a loaded CJS module (Lite's
+    // `evalFunctionWithFilename` does the same): frames compiled
+    // under this name are named, non-eval frames, so worker-spawn
+    // confinement keys on this membership instead of provenance
+    // marks they no longer carry. Reached only after the token and
+    // parameter validation above, so guest-supplied names that
+    // never pass those gates are not recorded.
+    policy.require_esm.note_cjs_module(&filename);
     let resource_name = v8::String::new(scope, &filename)?;
     let origin = v8::ScriptOrigin::new(
         scope,

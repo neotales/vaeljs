@@ -1695,8 +1695,13 @@ fn caller_is_confined(scope: &mut v8::PinScope<'_, '_>, state: &OpState) -> bool
     const MAX_STACK_FRAMES: usize = 128;
     let policy = state.try_borrow::<std::rc::Rc<crate::npm_cjs::NpmCjsPolicy>>();
     let has_local_cjs = policy.is_some_and(|p| p.has_local_cjs_loaded());
-    let has_confined =
-        policy.is_some_and(|p| p.require_esm_scope().has_confined()) || has_local_cjs;
+    // `loaded_cjs` covers CJS wrappers compiled under their real
+    // filename by `op_npm_cjs_eval_function` (NMOD-04), which may be
+    // the only confinement record for that load (Lite parity).
+    let has_loaded_cjs = policy.is_some_and(|p| p.require_esm_scope().has_loaded_cjs());
+    let has_confined = policy.is_some_and(|p| p.require_esm_scope().has_confined())
+        || has_local_cjs
+        || has_loaded_cjs;
     let Some(trace) = v8::StackTrace::current_stack_trace(scope, MAX_STACK_FRAMES) else {
         return has_confined;
     };
@@ -1760,6 +1765,17 @@ fn caller_is_confined(scope: &mut v8::PinScope<'_, '_>, state: &OpState) -> bool
         }
         saw_external = true;
         if policy.is_some_and(|p| p.require_esm_scope().confines(name)) {
+            return true;
+        }
+        // NMOD-04 compiles CJS wrappers under their canonical id
+        // (an `npm://` URL or a plain local path such as
+        // `/tmp/root/helper.cjs`), so their frames are named,
+        // non-eval frames that the `confines`, `npm://`, untrusted,
+        // and eval checks below all miss. Membership in the
+        // loaded-CJS set is the record that a frame is confined
+        // (Lite parity: `confines_loaded_cjs`). ESM frames arrive
+        // as `file://` URLs and never match a recorded CJS id.
+        if policy.is_some_and(|p| p.require_esm_scope().confines_loaded_cjs(name)) {
             return true;
         }
         // R3 C1: unify npm:// handling before the eval branch so an

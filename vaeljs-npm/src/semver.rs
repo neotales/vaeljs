@@ -435,7 +435,7 @@ impl NpmRange {
     /// (`latest` = any stable, a tag = a like-named prerelease) would
     /// invent matches. Comparator clauses in a mixed union such as
     /// `>=3.0.0 || insiders` still match on their own; use
-    /// [`Self::matches_with_dist_tags`] when a packument's `dist-tags`
+    /// `Self::matches_with_dist_tags` when a packument's `dist-tags`
     /// map is present.
     pub fn matches(&self, version: &NpmVersion) -> bool {
         self.clauses.iter().any(|clause| match clause {

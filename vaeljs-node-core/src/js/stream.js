@@ -522,6 +522,7 @@
             endEmitted: false,
             flowing: null,
             reading: false,
+            sync: false,
             paused: false,
             resumed: false,
             destroyed: false,
@@ -606,6 +607,30 @@
 
     function triggerRead(stream, rs) {
         if (rs.reading || rs.ended || rs.destroyed) return;
+        if (rs.sync) {
+            // A synchronous `_read` is on the stack (e.g. it pushed a chunk
+            // that synchronously emitted `data`, and the listener called
+            // `read()`). Re-entering `_read` here would recurse without
+            // bound on the same stack; defer the follow-up pull to a
+            // microtask instead (Node `state.sync` semantics). Sharing
+            // `pullScheduled` with push()'s own follow-up pull coalesces
+            // the two into a single deferred `_read`.
+            if (!rs.pullScheduled) {
+                rs.pullScheduled = true;
+                scheduleMicrotask(() => {
+                    rs.pullScheduled = false;
+                    if (
+                        !rs.destroyed
+                        && !rs.ended
+                        && !rs.reading
+                        && readableBufferCount(rs) === 0
+                    ) {
+                        triggerRead(stream, rs);
+                    }
+                });
+            }
+            return;
+        }
         if (streamConstructPending(stream)) {
             ensureStreamConstructed(stream, () => {
                 if (!rs.destroyed) triggerRead(stream, rs);
@@ -613,11 +638,21 @@
             return;
         }
         rs.reading = true;
+        rs.sync = true;
         try {
             stream._read(rs.highWaterMark);
-        } finally {
+        } catch (err) {
             rs.reading = false;
+            throw err;
+        } finally {
+            rs.sync = false;
         }
+        // Node semantics: `reading` stays set after a synchronous `_read`
+        // returns without pushing, so a second pull signal (the flowing
+        // microtask racing push()'s pull-scheduled microtask) coalesces
+        // instead of invoking `_read` again. `push` clears it when a
+        // chunk (or EOF) actually arrives; `unshift` deliberately does
+        // not, so leftover bytes do not cancel an in-flight `_read`.
     }
 
     class ReadableImpl extends Stream {
@@ -790,6 +825,9 @@
         push(chunk, encoding) {
             const rs = this[kReadableState];
             if (rs.destroyed) return false;
+            // A delivered chunk (or EOF) satisfies the outstanding
+            // `_read` pull; see triggerRead.
+            rs.reading = false;
             if (chunk === null) {
                 if (!rs.ended) {
                     rs.ended = true;
@@ -874,6 +912,10 @@
         unshift(chunk, encoding) {
             const rs = this[kReadableState];
             if (chunk === null) return;
+            // Deliberately do not clear `rs.reading`: unshifting leftover
+            // bytes while an async `_read()` is in flight must preserve
+            // `reading === true`, so the next `read()` calls do not invoke
+            // `_read()` again (Node semantics).
             validateStreamChunk(rs.objectMode, chunk);
             let item = chunk;
             if (!rs.objectMode && typeof item === "string") {

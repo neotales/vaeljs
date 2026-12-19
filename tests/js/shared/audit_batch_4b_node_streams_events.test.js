@@ -2359,3 +2359,46 @@ test("R7 pipeTo: default preventAbort/preventCancel abort under poisoned Promise
     vaelAssert.strictEquals(src.locked, false, "pipeTo abort must release the source lock under poison");
     vaelAssert.strictEquals(dst.locked, false, "pipeTo abort must release the destination lock under poison");
 });
+
+// ---------------------------------------------------------------------------
+// R1 dual-review regression tests: stream `reading`/`sync` pull guards
+// ---------------------------------------------------------------------------
+
+test("R1 stream: unshift preserves in-flight _read", () => {
+    let n = 0;
+    const r = new Readable({ read() { n += 1; } });
+    r.read();
+    r.unshift(Buffer.from("x"));
+    const first = r.read();
+    r.read();
+    nodeAssert.strictEqual(n, 1, "unshift must not clear reading and re-invoke _read");
+    vaelAssert.strictEquals(first.toString("utf8"), "x");
+});
+
+test("R1 stream: flowing data listener calling read() during synchronous _read does not re-enter synchronously", async () => {
+    let readCalls = 0;
+    let dataCalls = 0;
+    let inRead = false;
+    let syncReentry = false;
+    const r = new Readable({
+        read() {
+            if (inRead) syncReentry = true;
+            inRead = true;
+            readCalls += 1;
+            try {
+                if (readCalls < 3) this.push(Buffer.from("x"));
+                else this.push(null);
+            } finally {
+                inRead = false;
+            }
+        },
+    });
+    r.on("data", () => {
+        dataCalls += 1;
+        r.read();
+    });
+    await tick(30);
+    vaelAssert.strictEquals(syncReentry, false, "_read must not re-enter on the same stack");
+    vaelAssert.strictEquals(readCalls, 3, `expected 3 deferred _read calls, got ${readCalls}`);
+    vaelAssert.strictEquals(dataCalls, 2, `expected 2 data chunks, got ${dataCalls}`);
+});

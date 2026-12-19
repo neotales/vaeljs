@@ -52,6 +52,12 @@ function rawRequest(port, text, waitMs = 2500) {
 function getBody(options) {
   return new Promise((resolve, reject) => {
     const req = http.get(options, (res) => {
+      // A peer that destroys its socket after the body (server
+      // close()/closeAllConnections(), agent teardown) surfaces as
+      // ECONNRESET asynchronously on Windows; without listeners the
+      // surviving res/socket throws in a later queued job.
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ res, body: Buffer.concat(chunks).toString("utf8") }));
@@ -63,6 +69,10 @@ function getBody(options) {
 function getHttpsBody(options) {
   return new Promise((resolve, reject) => {
     const req = https.get(options, (res) => {
+      // See getBody: swallow async peer-reset teardown errors on
+      // Windows without weakening the req rejection path above.
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => resolve({ res, body: Buffer.concat(chunks).toString("utf8") }));
@@ -358,6 +368,7 @@ test("NHTTP-12: res.end(body) and req.end(body) emit Content-Length", async () =
 
   // Client side: capture the request head with a raw TCP server.
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     let data = "";
     sock.on("data", (c) => {
       data += c.toString("latin1");
@@ -386,6 +397,7 @@ test("NHTTP-12: res.end(body) and req.end(body) emit Content-Length", async () =
 
 test("NHTTP-19: client handles 100 Continue and 103 Early Hints as informational", async () => {
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     sock.end(
       "HTTP/1.1 100 Continue\r\n\r\n" +
       "HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\n" +
@@ -478,7 +490,7 @@ test("NHTTP-22: short Content-Length and unterminated chunked abort with ECONNRE
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nwor",
   ];
   for (const payload of cases) {
-    const raw = net.createServer((sock) => { sock.end(payload); });
+    const raw = net.createServer((sock) => { sock.on("error", () => {}); sock.end(payload); });
     const port = await listen(raw);
     const result = await new Promise((resolve) => {
       const events = [];
@@ -526,6 +538,7 @@ test("NHTTP-21: ClientRequest emits 'socket' asynchronously and 'close' after re
 test("NHTTP-21: CONNECT emits 'connect' on client and server with tunnel head", async () => {
   // Client side.
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     let data = "";
     sock.on("data", (c) => {
       data += c.toString("latin1");
@@ -555,6 +568,8 @@ test("NHTTP-21: CONNECT emits 'connect' on client and server with tunnel head", 
   const server = http.createServer((req, res) => res.end("as-request"));
   let connectInfo = null;
   server.on("connect", (req, sock, head) => {
+    // CONNECT detaches the HTTP parser's socket error handler.
+    sock.on("error", () => {});
     connectInfo = { method: req.method, url: req.url, headLength: head.length };
     sock.end("HTTP/1.1 200 Connection Established\r\n\r\ntunneled");
   });
@@ -582,6 +597,7 @@ test("NHTTP-26: addTrailers writes trailer block; peer trailers populate message
   server.close();
 
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     sock.end(
       "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n" +
       "5\r\nhello\r\n0\r\nX-Checksum: abc\r\nX-Checksum: def\r\n\r\n",
@@ -773,6 +789,7 @@ test("NHTTP-09: polluted String/Array/Math prototypes cannot break framing", asy
   server.close();
 
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     sock.end("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
   });
   const rp = await listen(raw);
@@ -818,6 +835,7 @@ test("NHTTP-16: destroying server req / client res tears down the socket", async
   const server = http.createServer((req, res) => {
     res.on("error", () => {});
     req.on("data", () => req.destroy());
+    req.socket.on("error", () => {});
     req.socket.on("close", () => { serverSockClosed = true; });
   });
   const port = await listen(server);
@@ -834,6 +852,7 @@ test("NHTTP-16: destroying server req / client res tears down the socket", async
   let clientSawClose = false;
   const server2 = http.createServer((req, res) => {
     res.on("error", () => {});
+    req.socket.on("error", () => {});
     req.socket.on("close", () => { clientSawClose = true; });
     res.write("chunk1-");
     trackedTimeout(() => { try { res.end("chunk2"); } catch { /* gone */ } }, 800);
@@ -875,6 +894,7 @@ test("NHTTP-25: custom IncomingMessage/ServerResponse classes and maxHeaderSize 
 
 test("NHTTP-25: setHost:false suppresses the automatic Host header", async () => {
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     let data = "";
     sock.on("data", (c) => {
       data += c.toString("latin1");
@@ -903,6 +923,7 @@ test("NHTTP-25: setHost:false suppresses the automatic Host header", async () =>
 test("NHTTP-27: IPv6 URL and options-form hosts connect and send bracketed Host", async () => {
   let sawHost = null;
   const raw = net.createServer((sock) => {
+    sock.on("error", () => {});
     let data = "";
     sock.on("data", (c) => {
       data += c.toString("latin1");
@@ -970,6 +991,7 @@ test("NHTTP-32: parse errors emit clientError and a listener owns the response",
   const server = http.createServer((req, res) => res.end("ok"));
   server.on("clientError", (err, sock) => {
     seen.push(err.code || err.message);
+    sock.on("error", () => {});
     sock.end("HTTP/1.1 400 Custom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   });
   const port = await listen(server);
@@ -1199,6 +1221,8 @@ test("NHTTP-06: TLS localAddress/localPort binds when supported and never silent
       host: "127.0.0.1", port, ca: CERT_PEM, servername: "localhost",
       localAddress: "127.0.0.1", localPort: 0, agent: false,
     }, (res) => {
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       res.resume();
       res.on("end", () => resolve({ ok: true, localPort: res.socket.localPort, localAddress: res.socket.localAddress }));
     });
@@ -1270,6 +1294,8 @@ test("HTTPS: globalAgent reuse performs one handshake for sequential requests", 
   const port = await listen(server);
   const fetchOnce = () => new Promise((resolve, reject) => {
     const req = https.get({ host: "127.0.0.1", port, ca: CERT_PEM, servername: "localhost" }, (res) => {
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       res.resume();
       res.on("end", () => resolve(req.reusedSocket));
     });
@@ -1711,6 +1737,8 @@ test("R2-L2: empty freeSockets keys are deleted and the AbortSignal listener is 
   };
   const done = await new Promise((resolve) => {
     const req = http.get({ host: "127.0.0.1", port: p2, agent: false, signal: fakeSignal }, (res) => {
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       res.resume();
       res.on("end", () => resolve("ended"));
     });
@@ -1798,6 +1826,8 @@ test("R2-REV5: HttpsAgent maxCachedSessions bounds a working LRU TLS session cac
   const port = await listen(server);
   const once = (agent) => new Promise((resolve, reject) => {
     const req = https.get({ host: "127.0.0.1", port, agent }, (res) => {
+      res.on("error", () => {});
+      if (res.socket) res.socket.on("error", () => {});
       const reused = res.socket.isSessionReused();
       res.resume();
       res.on("end", () => resolve(reused));

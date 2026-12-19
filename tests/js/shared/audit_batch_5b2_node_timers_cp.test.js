@@ -295,35 +295,39 @@ test("NTIM-08 clear releases callback/args; NTIM-15 throwing interval keeps tick
     process.removeListener("uncaughtException", onUncaught);
     assert.ok(ticks >= 3, `throwing interval stopped early (ticks=${ticks})`);
     assert.ok(uncaught.includes("boom-tick"), `expected uncaughtException routing, got ${JSON.stringify(uncaught)}`);
-    // Period drift (REV-8): 60ms interval with 40ms busy callback =>
-    // ~60ms period (next tick pre-scheduled BEFORE the callback), not
-    // ~100ms. 5 ticks => ~300ms + final busy callback (~340ms); a
-    // drifted schedule would take ~540ms. Windows rounds sleeps up to
-    // its 15.6ms timer granularity, so a non-drifting run lands around
-    // 340-365ms there while drifting still exceeds 500ms; the <450ms
-    // threshold discriminates the two on every platform.
-    // Overloaded parallel debug CI can inject one-off host scheduling
-    // delay into a single run (observed 929ms on macOS); retry up to 3
-    // attempts and only fail when every attempt drifts >= 450ms, which
-    // keeps the strict discrimination against a ~540ms+ drifted schedule.
-    let elapsed = 0;
-    for (let attempt = 0; attempt < 3; attempt++) {
-        let driftTicks = 0;
-        const started = Date.now();
-        await new Promise((resolve) => {
-            const div = cbSetInterval(() => {
-                const end = Date.now() + 40;
-                while (Date.now() < end) { /* busy callback */ }
-                if (++driftTicks >= 5) {
-                    cbClearInterval(div);
-                    resolve();
-                }
-            }, 60);
-        });
-        elapsed = Date.now() - started;
-        if (elapsed < 450) break;
-    }
-    assert.ok(elapsed < 450, `interval drifted: 5 ticks took ${elapsed}ms (expected ~340-365ms, drifted ~540ms+)`);
+    // Period drift (REV-8, NTIM-18): 60ms interval with 40ms busy
+    // callback. A non-drifting scheduler arms the next tick BEFORE
+    // running the callback, so inter-tick deltas (timestamped at the
+    // START of each callback) are ~60ms. A drifted scheduler arms
+    // the next tick AFTER the 40ms busy spin, so EVERY delta is
+    // >= period + busy (>= 100ms). Asserting on the MINIMUM delta
+    // is immune to CI scheduling pauses: an OS pause can inflate
+    // one or two deltas (observed total 772ms on overloaded macOS
+    // debug CI, even across retries) but cannot shrink any delta,
+    // and at least one of the 4 deltas between 5 ticks lands in a
+    // pause-free window. `min < 90` therefore proves pre-scheduling
+    // strictly (impossible for a drifted scheduler), while
+    // `elapsed >= 240` proves ticks do not fire prematurely (4
+    // pre-scheduled 60ms periods alone are >= 240ms).
+    const tickStarts = [];
+    const started = Date.now();
+    await new Promise((resolve) => {
+        const div = cbSetInterval(() => {
+            const tickStart = Date.now();
+            tickStarts.push(tickStart);
+            const end = tickStart + 40;
+            while (Date.now() < end) { /* busy callback */ }
+            if (tickStarts.length >= 5) {
+                cbClearInterval(div);
+                resolve();
+            }
+        }, 60);
+    });
+    const elapsed = Date.now() - started;
+    const deltas = [];
+    for (let i = 1; i < tickStarts.length; i++) deltas.push(tickStarts[i] - tickStarts[i - 1]);
+    assert.strictEqual(tickStarts.length, 5, `expected 5 ticks, got ${tickStarts.length}`);
+    assert.ok(Math.min(...deltas) < 90, `interval drifted: min inter-tick delta ${Math.min(...deltas)}ms (deltas=${deltas.join(",")}, expected ~60ms, drifted >=100ms)`);
     assert.ok(elapsed >= 240, `interval fired too fast (${elapsed}ms for 5x60ms ticks)`);
 });
 
