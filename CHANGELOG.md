@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.24] - 2026-12-19
+
+### Added
+
+- **npm peer dependencies:** `vjs` and `vjs-lite` (`install`, `add`, `run`, `test`, `repl`) auto-install missing non-optional npm `peerDependencies` by default; `--no-peer` opts out and is rejected on `types`/`tasks`. Top-5,000 npm load parity improves by 206 packages on `vjs` (96.48% raw / 97.88% excluding native addons; 3,699/3,834) and 205 on `vjs-lite` (95.75% / 97.14%; 3,671/3,834), with 0/50 regressions.
+- **WinterTC `URLPattern`:** Pure-JS WHATWG implementation exposed through `node:url` and the global, backed by a linear-time, ReDoS-proof Thompson NFA and Pike VM with bounded compilation/match budgets; no new crates.
+- **WinterTC `ReadableStreamBYOBRequest`:** BYOB pull/respond/respondWithNewView support with buffer-identity, resizable-ArrayBuffer, and re-entrancy hardening.
+- **WinterTC / RFC 6455 `WebSocket`:** WHATWG `ws:`/`wss:` client global with text/binary and fragmented frames, 64 KiB slab coalescing, clean close handshake, backpressure/caps, and boot-captured intrinsics across `vjs` and `vjs-lite`.
+
+### Changed / Pre-`0.1.0` API Note
+
+- **`vaeljs-npm`:** `AddOptions` and `InstallOptions` gain `auto_install_peers: bool` (default `true`).
+
+### Fixed
+
+- Linux ARM64 `/proc/cpuinfo` CPU model synthesis, with model length bounded to 256 B and processor count to 4096, instead of falling back to `"unknown"`.
+- `vjs-lite` `node:http2` classifies Windows `WSAECONNRESET` (10054) as clean close after completed local `GOAWAY(NO_ERROR)`, while failing closed on peer-error GOAWAY or incomplete inbound frames.
+- Cross-architecture release smoke portability: Linux ARM64 `fs.constants.O_DIRECTORY`/`O_NOFOLLOW`; Alpine musl `qsort` smoothsort boolean coercion and explicit `VAELJS_ALPINE_MINIMAL_SMOKE=1` skip for compiler-free runtime containers; macOS timer/spawn margins; Windows Lite WebSocket chunked-write pacing.
+
 ## [0.0.0-alpha.23] - 2026-12-19
 
 > **Alpha Pre-Release Notice:** This pre-`0.1.0` release includes API changes; review the breaking changes before upgrading. `Vael.permissions` Phase 1 policy/manifest infrastructure remains unenforced: CLI flags and runtime enforcement are not active. `latest.txt` remains at `v0.0.0-alpha.20` until the `v0.0.0-alpha.23` GitHub Release assets are live.
