@@ -28,6 +28,8 @@
 #define VAEL_NAPI_IMPORT(type, name, params, args, ret) type name params;
 #endif
 
+#define NAPI_AUTO_LENGTH ((size_t)-1)
+
 typedef struct napi_env__ *napi_env;
 typedef struct napi_value__ *napi_value;
 typedef struct napi_callback_info__ *napi_callback_info;
@@ -76,7 +78,24 @@ VAEL_NAPI_STATUS(napi_set_instance_data, (napi_env env, void *data, napi_finaliz
                 (env, data, finalize, hint))
 VAEL_NAPI_STATUS(napi_create_int32, (napi_env env, int32_t number, napi_value *out), (env, number, out))
 VAEL_NAPI_STATUS(napi_get_value_int32, (napi_env env, napi_value value, int32_t *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_get_value_uint32, (napi_env env, napi_value value, uint32_t *out), (env, value, out))
 VAEL_NAPI_STATUS(napi_get_value_int64, (napi_env env, napi_value value, int64_t *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_get_new_target, (napi_env env, napi_callback_info info, napi_value *out),
+                (env, info, out))
+VAEL_NAPI_STATUS(napi_create_array_with_length,
+                (napi_env env, size_t length, napi_value *out), (env, length, out))
+VAEL_NAPI_STATUS(napi_create_symbol, (napi_env env, napi_value description, napi_value *out),
+                (env, description, out))
+VAEL_NAPI_STATUS(napi_create_error,
+                (napi_env env, napi_value code, napi_value message, napi_value *out),
+                (env, code, message, out))
+VAEL_NAPI_STATUS(napi_create_function,
+                (napi_env env, const char *name, size_t length, napi_callback cb, void *data,
+                 napi_value *out),
+                (env, name, length, cb, data, out))
+VAEL_NAPI_STATUS(napi_create_external,
+                (napi_env env, void *data, napi_finalize finalize, void *hint, napi_value *out),
+                (env, data, finalize, hint, out))
 VAEL_NAPI_STATUS(napi_get_last_error_info,
                 (napi_env env, const napi_extended_error_info **out), (env, out))
 VAEL_NAPI_STATUS(napi_get_version, (napi_env env, uint32_t *out), (env, out))

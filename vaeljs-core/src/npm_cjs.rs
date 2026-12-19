@@ -30,6 +30,8 @@ use crate::npm_loader::NpmLoader;
 
 /// Locked runtime specifier. Not a public builtin.
 pub(crate) const RUNTIME_SPECIFIER: &str = NPM_CJS_RUNTIME_SPECIFIER;
+/// Backstop bound on remembered authorized ids (NMOD-21).
+const MAX_AUTHORIZED_IDS: usize = 16384;
 const RUNTIME_EXPORT_GLOBAL: &str = "__vaelCjsRequireNpm";
 const RUNTIME_OBJECT_GLOBAL: &str = "__vaelCjsRuntimeObject";
 /// Confinement for one `require(esm)` load.
@@ -234,7 +236,23 @@ impl NpmCjsPolicy {
     }
 
     pub(crate) fn authorize(&self, id: &str) {
-        self.authorized.borrow_mut().insert(id.to_owned());
+        let mut authorized = self.authorized.borrow_mut();
+        if authorized.contains(id) {
+            return;
+        }
+        // Backstop bound (NMOD-21): cache evictions prune ids via
+        // `evict_authorized`; if a workload still churns past the cap,
+        // drop the set wholesale. Every live load re-authorizes through
+        // `resolveCjs` before reading, so this fails closed, never open.
+        if authorized.len() >= MAX_AUTHORIZED_IDS {
+            authorized.clear();
+        }
+        authorized.insert(id.to_owned());
+    }
+
+    /// Removes one authorized id (JS `require.cache` eviction, NMOD-21).
+    pub(crate) fn evict_authorized(&self, id: &str) {
+        self.authorized.borrow_mut().remove(id);
     }
 
     fn load_allowed(&self, id: &str) -> bool {
@@ -748,15 +766,149 @@ pub(crate) fn op_npm_cjs_can_create_require(
     can_create(&policy, &filename, Some(&caller))
 }
 
+/// Compiles a CJS wrapper function under its module origin (NMOD-04).
+///
+/// Token-gated like every other `op_npm_cjs_*` op: only the bootstrap
+/// closure captured the token, so guest code cannot reach this binding.
+/// `compile_function` never executes the body, matching the validation
+/// contract the JS runtime already relies on. The origin name is the
+/// canonical module id minted by the confined resolver, which is what
+/// later lets the native-loader allowlist and the `createRequire`
+/// caller walk recognize confined-CJS frames natively (instead of the
+/// previous blanket eval-frame rejection).
+#[op2(reentrant)]
+pub(crate) fn op_npm_cjs_eval_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[string] token: String,
+    params: v8::Local<'s, v8::Array>,
+    body: v8::Local<'s, v8::String>,
+    #[string] filename: String,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if policy_for_token(state, &token).is_none() {
+        let message = v8::String::new(scope, "access denied")?;
+        let exception = v8::Exception::error(scope, message);
+        scope.throw_exception(exception);
+        return None;
+    }
+    if filename.len() > 4096 || body.utf8_length(scope) > 17 * 1024 * 1024 {
+        let message = v8::String::new(scope, "CJS wrapper source or filename exceeds its limit")?;
+        let exception = v8::Exception::range_error(scope, message);
+        scope.throw_exception(exception);
+        return None;
+    }
+    if params.length() as usize > 64 {
+        let message = v8::String::new(scope, "Too many CJS wrapper parameters")?;
+        let exception = v8::Exception::range_error(scope, message);
+        scope.throw_exception(exception);
+        return None;
+    }
+    let mut args = Vec::with_capacity(params.length() as usize);
+    for index in 0..params.length() {
+        let name = v8::Local::<v8::String>::try_from(params.get_index(scope, index)?).ok()?;
+        let text = name.to_rust_string_lossy(scope);
+        // Internal wrapper parameters are fixed literals from the JS
+        // runtime; refuse anything that could splice out of the list.
+        if text.is_empty()
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+        {
+            let message =
+                v8::String::new(scope, "CJS wrapper parameter is not a simple identifier")?;
+            let exception = v8::Exception::type_error(scope, message);
+            scope.throw_exception(exception);
+            return None;
+        }
+        args.push(name);
+    }
+    let resource_name = v8::String::new(scope, &filename)?;
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        resource_name.into(),
+        0,
+        0,
+        false,
+        -1,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    let mut source = v8::script_compiler::Source::new(body, Some(&origin));
+    v8::tc_scope!(let tc, scope);
+    let result = v8::script_compiler::compile_function(
+        tc,
+        &mut source,
+        &args,
+        &[],
+        v8::script_compiler::CompileOptions::NoCompileOptions,
+        v8::script_compiler::NoCacheReason::NoReason,
+    );
+    if tc.has_caught() {
+        tc.rethrow();
+        return None;
+    }
+    result.map(Into::into)
+}
+
+/// Whether the native V8 caller is a trusted local script for the
+/// `Module._cache` gate (C4): a `file:` frame or confined local CJS
+/// body inside the local root. `npm://`, `node:vm`, eval, wasm, and
+/// unknown frames fail closed via `caller_may_create_local`.
+#[op2]
+#[serde]
+pub(crate) fn op_npm_cjs_is_trusted_local_caller(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: &mut OpState,
+    #[string] token: String,
+) -> CjsOpDto {
+    let Some(policy) = policy_for_token(state, &token) else {
+        return denied_create();
+    };
+    let caller = vaeljs_node_core::cjs_caller::public_caller(caller_url_from_stack(scope));
+    let trusted = matches!(policy.local_root(), Ok(Some(root))
+        if root.caller_may_create_local(Some(&caller)));
+    CjsOpDto {
+        kind: None,
+        id: None,
+        dirname: None,
+        error: false,
+        code: None,
+        message: None,
+        source: None,
+        allowed: trusted,
+        parent_id: None,
+    }
+}
+
+/// Drops one authorized id (called when the JS cache evicts a record),
+/// so the authorization set does not grow for the isolate lifetime
+/// (NMOD-21).
+#[op2(fast)]
+pub(crate) fn op_npm_cjs_evict_authorized(
+    state: &mut OpState,
+    #[string] token: String,
+    #[string] id: String,
+) {
+    if let Some(policy) = policy_for_token(state, &token) {
+        policy.evict_authorized(&id);
+    }
+}
+
 fn caller_url_from_stack(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
     let trace = v8::StackTrace::current_stack_trace(scope, 16)?;
     let count = trace.get_frame_count().min(16);
     for index in 0..count {
         let frame = trace.get_frame(scope, index)?;
-        // `eval`, `new Function`, and CJS module bodies are `is_eval`. Do not
-        // walk past them to the caller of that function. A missing script name
-        // is the same class of frame: it is not a bootstrap script.
-        // `get_script_name` does not honor `//# sourceURL=`.
+        // `eval` and `new Function` frames are `is_eval`. Do not walk past
+        // them to the caller of that function. A missing script name is
+        // the same class of frame: it is not a bootstrap script.
+        // Confined CJS bodies are compiled with a native origin naming
+        // their canonical id (NMOD-04), so their frames arrive here as
+        // ordinary named frames. `get_script_name` does not honor
+        // `//# sourceURL=`.
         if frame.is_wasm() {
             return None;
         }
@@ -1078,6 +1230,17 @@ pub(crate) fn runtime_bootstrap_source() -> String {
     canCreateRequire(filename) {{
       // Caller comes from the native V8 stack inside the op, not this argument.
       return ops.op_npm_cjs_can_create_require(capabilityToken, filename);
+    }},
+    evalFunctionWithFilename(params, body, filename) {{
+      // Compile-only (never executes) under the module origin; see
+      // `op_npm_cjs_eval_function`.
+      return ops.op_npm_cjs_eval_function(capabilityToken, params, body, filename);
+    }},
+    evictAuthorized(id) {{
+      ops.op_npm_cjs_evict_authorized(capabilityToken, id);
+    }},
+    isTrustedLocalCaller() {{
+      return ops.op_npm_cjs_is_trusted_local_caller(capabilityToken).allowed === true;
     }},
     allowFacade(url) {{
       return ops.op_npm_cjs_allow_facade(capabilityToken, url);

@@ -226,15 +226,22 @@ pub fn read_cstring(pointer: u64, max_len: usize) -> Result<Option<String>> {
     }
     // Scan one byte at a time. Never claim a 64 MiB contiguous slice before the
     // NUL is found: that would assert a live allocation that may not exist and
-    // can spuriously fail near the top of the address space.
-    let mut bytes = Vec::new();
+    // can spuriously fail near the top of the address space. The base
+    // conversion and overflow bound are hoisted out of the loop (NFFI-13).
+    let base = usize::try_from(pointer).map_err(|_| FfiError::InvalidPointer)?;
+    let max_offset = limit.checked_sub(1).ok_or_else(|| {
+        FfiError::OutOfRange("The maximum string length must be greater than zero".to_owned())
+    })?;
+    if base.checked_add(max_offset).is_none() {
+        return Err(FfiError::OutOfRange(
+            "Pointer arithmetic overflowed".to_owned(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(64.min(limit));
     for offset in 0..limit {
-        let offset = u64::try_from(offset)
-            .map_err(|_| FfiError::OutOfRange("Pointer arithmetic overflowed".to_owned()))?;
-        let address = checked_address(pointer, offset, 1)?;
         // SAFETY: the caller supplied a readable native range up to `limit`;
-        // each step is bounds-checked for overflow.
-        let byte = unsafe { ptr::read(address as *const u8) };
+        // the checked bound above proves every address fits.
+        let byte = unsafe { ptr::read((base + offset) as *const u8) };
         if byte == 0 {
             return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }

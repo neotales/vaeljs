@@ -4,7 +4,7 @@
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
 //! [`vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
-//! Lite-supported `node:*` modules via `Module::declare_def`. Networking
+//! Lite-supported `node:*` modules via raw `JS_NewCModule` registration. Networking
 //! groups are available on native targets only;
 //! `node:readline`, `node:readline/promises`, and `node:async_hooks` are pure
 //! JavaScript and shared with the V8 runtime.
@@ -32,7 +32,6 @@ use rquickjs::{
     Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Promise, Result,
     String as JsString, TypedArray, Value,
     function::{Opt, Rest},
-    module::{Declarations, Exports, ModuleDef},
     object::Property,
     qjs,
 };
@@ -1497,16 +1496,33 @@ const HTTP2_EXPORTS: &[&str] = &[
 const TTY_EXPORTS: &[&str] = &["ReadStream", "WriteStream", "isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "Module",
+    "SourceMap",
     "_cache",
     "_extensions",
     "_findPath",
+    "_initPaths",
+    "_load",
     "_nodeModulePaths",
+    "_pathCache",
+    "_preloadModules",
     "_resolveFilename",
+    "_resolveLookupPaths",
     "builtinModules",
+    "constants",
     "createRequire",
+    "enableCompileCache",
     "findPackageJSON",
+    "findSourceMap",
+    "flushCompileCache",
+    "getCompileCacheDir",
+    "getSourceMapsSupport",
     "globalPaths",
     "isBuiltin",
+    "register",
+    "registerHooks",
+    "runMain",
+    "setSourceMapsSupport",
+    "stripTypeScriptTypes",
     "syncBuiltinESMExports",
     "wrap",
     "wrapper",
@@ -1552,6 +1568,19 @@ pub(super) struct PendingProcessLifecycle {
     pub(super) finish: RefCell<Option<Persistent<Function<'static>>>>,
     pub(super) finish_fatal: RefCell<Option<Persistent<Function<'static>>>>,
     pub(super) signal: RefCell<Option<Persistent<Function<'static>>>>,
+}
+
+/// One evaluated builtin module retained for `syncBuiltinESMExports`
+/// (NMOD-05): its declared module exports can be re-set from the module
+/// object after CJS patching. The raw `JSModuleDef` address is retained
+/// (H3): the def is owned by the runtime context for its lifetime and
+/// this entry is cleared on teardown with the rest of
+/// [`NodeCompatState`]. No `Module`/`Exports` layout is assumed.
+pub(super) struct BuiltinSyncEntry {
+    /// Address of the context-owned `qjs::JSModuleDef`.
+    def: usize,
+    names: Vec<String>,
+    obj: Persistent<Object<'static>>,
 }
 
 pub(super) struct NodeCompatState {
@@ -1680,6 +1709,8 @@ pub(super) struct NodeCompatState {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     pub(super) child_table: Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    /// Evaluated builtin modules retained for `syncBuiltinESMExports`.
+    pub(super) builtin_syncers: RefCell<Vec<BuiltinSyncEntry>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
@@ -1777,6 +1808,24 @@ pub(super) fn throw_with_code<'js>(
         (Some("RangeError"), None) => Exception::throw_range(ctx, message),
         (Some("TypeError"), Some(code_str)) => throw_coded_type_error(ctx, code_str, message),
         (Some("TypeError"), None) => Exception::throw_type(ctx, message),
+        (Some("SyntaxError"), Some(code_str)) => {
+            let _ = Exception::throw_syntax(ctx, message);
+            if ctx.has_exception() {
+                let exc = ctx.catch();
+                if let Some(obj) = exc.as_object() {
+                    let _ = obj.prop(
+                        "code",
+                        Property::from(code_str)
+                            .writable()
+                            .enumerable()
+                            .configurable(),
+                    );
+                }
+                return ctx.throw(exc);
+            }
+            Exception::throw_syntax(ctx, message)
+        }
+        (Some("SyntaxError"), None) => Exception::throw_syntax(ctx, message),
         (_, Some(code_str)) => throw_coded_error(ctx, None, code_str, message),
         (_, None) => Exception::throw_message(ctx, message),
     }
@@ -10450,6 +10499,42 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    // `module.syncBuiltinESMExports()` backend (NMOD-05): re-set every
+    // evaluated builtin module's named exports from its module object.
+    host.set(
+        "_runBuiltinSync",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> Result<()> {
+            run_builtin_sync(&ctx)
+        })?,
+    )?;
+    #[cfg(feature = "typescript")]
+    host.set(
+        "stripTypeScriptTypes",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, code: String, source_url: String| -> Result<String> {
+                let url = url::Url::parse(&source_url)
+                    .unwrap_or_else(|_| url::Url::parse("file:///strip.ts").expect("static URL"));
+                vaeljs_module_policy::typescript::strip(&url, code).map_err(|message| {
+                    if message.contains("Unsupported syntax") {
+                        throw_with_code(
+                            &ctx,
+                            Some("SyntaxError"),
+                            Some("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
+                            &message,
+                        )
+                    } else {
+                        throw_with_code(
+                            &ctx,
+                            Some("SyntaxError"),
+                            Some("ERR_INVALID_TYPESCRIPT_SYNTAX"),
+                            &message,
+                        )
+                    }
+                })
+            },
+        )?,
+    )?;
     // SEC-M1: pass `blockedBuiltins` BEFORE `factory.call` (matching V8)
     // so `node_compat.js` populates the blocked set that
     // `timers.promises` / `util.promisify.custom` gating reads.
@@ -12411,6 +12496,7 @@ pub(super) fn install<'js>(
         open_watchers: Arc::new(AtomicUsize::new(0)),
         #[cfg(not(target_arch = "wasm32"))]
         child_table: Arc::clone(&child_table),
+        builtin_syncers: RefCell::new(Vec::new()),
     };
     let _ = ctx.store_userdata(state);
     if is_worker {
@@ -12632,7 +12718,79 @@ fn resolve_lazy_module<'js>(
     Ok(obj)
 }
 
-fn export_module_obj<'js>(exports: &Exports<'js>, names: &[&str], obj: Object<'js>) -> Result<()> {
+/// Sets one declared export on a raw `JSModuleDef` (H3).
+///
+/// `JS_SetModuleExport` takes ownership of the value reference it is
+/// handed (and frees it on failure), so a `JS_DupValue` copy is passed
+/// and the caller's `Value` drop balances its own reference.
+fn set_module_export<'js>(
+    ctx: &Ctx<'js>,
+    def: std::ptr::NonNull<qjs::JSModuleDef>,
+    name: &str,
+    value: Value<'js>,
+) -> Result<()> {
+    let c_name = std::ffi::CString::new(name).map_err(|_| rquickjs::Error::InvalidExport)?;
+    let raw_ctx = ctx.as_raw().as_ptr();
+    // SAFETY: `def` is a context-owned module def retained at evaluate
+    // time; `value` belongs to this context. The dup balances the
+    // ownership `JS_SetModuleExport` consumes.
+    let dup = unsafe { qjs::JS_DupValue(raw_ctx, value.as_raw()) };
+    // SAFETY: see above.
+    let res = unsafe { qjs::JS_SetModuleExport(raw_ctx, def.as_ptr(), c_name.as_ptr(), dup) };
+    if res < 0 {
+        return Err(rquickjs::Error::InvalidExport);
+    }
+    Ok(())
+}
+
+/// Re-sets every retained builtin module's named exports from its
+/// module object (NMOD-05), through the retained raw `JSModuleDef`
+/// (H3: no wrapper-type reinterpretation or layout assumption).
+fn run_builtin_sync<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let Some(state) = ctx.userdata::<NodeCompatState>() else {
+        return Ok(());
+    };
+    let entries: Vec<(usize, Vec<String>, Persistent<Object<'static>>)> = state
+        .builtin_syncers
+        .borrow()
+        .iter()
+        .map(|entry| (entry.def, entry.names.clone(), entry.obj.clone()))
+        .collect();
+    for (def_addr, names, obj_persistent) in &entries {
+        let Some(def) = std::ptr::NonNull::new(*def_addr as *mut qjs::JSModuleDef) else {
+            continue;
+        };
+        let obj = obj_persistent.clone().restore(ctx)?;
+        let own_names: std::collections::HashSet<String> = obj
+            .own_keys::<String>(rquickjs::Filter::new().string())
+            .filter_map(|key| key.ok())
+            .collect();
+        for name in names {
+            // C4 bypass (R3): never sync `node:module`'s `_cache` into
+            // the ESM binding. The named binding stays permanently
+            // bound to the inert object set at export time; only the
+            // guarded `Module._cache` getter may expose the trusted
+            // local cache view, and only to trusted local callers.
+            if name.as_str() == "_cache" {
+                continue;
+            }
+            let value: Value<'_> = if own_names.contains(name.as_str()) {
+                obj.get(name.as_str())?
+            } else {
+                Value::new_undefined(ctx.clone())
+            };
+            set_module_export(ctx, def, name.as_str(), value)?;
+        }
+    }
+    Ok(())
+}
+
+fn export_module_obj<'js>(
+    ctx: &Ctx<'js>,
+    def: std::ptr::NonNull<qjs::JSModuleDef>,
+    names: &[&str],
+    obj: Object<'js>,
+) -> Result<()> {
     // NCONST-01: capture named exports through an own-property gate like
     // the V8 facade (`__vael_get_own`). A plain `obj.get` walks the
     // prototype chain and would serve a polluted `Object.prototype`
@@ -12642,33 +12800,126 @@ fn export_module_obj<'js>(exports: &Exports<'js>, names: &[&str], obj: Object<'j
         .filter_map(|key| key.ok())
         .collect();
     for name in names {
-        let value: Value<'js> = if own_names.contains(*name) {
+        // C4 bypass (R3): `node:module`'s ESM `_cache` binding is
+        // permanently bound to an inert null-prototype object, never
+        // snapshotted from `Module._cache`. The guarded
+        // `Module._cache` getter alone exposes the trusted local
+        // cache view (to trusted local callers only); `run_builtin_sync`
+        // likewise skips `_cache`, so `syncBuiltinESMExports()` can
+        // never leak it into this binding for untrusted importers.
+        let value: Value<'js> = if *name == "_cache" {
+            let inert = Object::new(obj.ctx().clone())?;
+            set_null_proto(obj.ctx(), &inert)?;
+            inert.into_value()
+        } else if own_names.contains(*name) {
             obj.get(*name)?
         } else {
             Value::new_undefined(obj.ctx().clone())
         };
-        exports.export(*name, value)?;
+        set_module_export(ctx, def, name, value)?;
     }
-    exports.export("default", obj)?;
+    set_module_export(ctx, def, "default", obj.clone().into_value())?;
+    // Retain the raw def for `syncBuiltinESMExports` (NMOD-05, H3): a
+    // later sync re-sets each named export from the (possibly
+    // CJS-patched) module object via `JS_SetModuleExport` (see
+    // `run_builtin_sync`), with no `Module`/`Exports` layout assumed.
+    let persistent = Persistent::save(obj.ctx(), obj.clone());
+    if let Some(state) = obj.ctx().userdata::<NodeCompatState>() {
+        state.builtin_syncers.borrow_mut().push(BuiltinSyncEntry {
+            def: def.as_ptr() as usize,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            obj: persistent,
+        });
+    }
     Ok(())
+}
+
+/// A builtin module registered directly on a raw `JSModuleDef` (H3).
+///
+/// Registration goes through `JS_NewCModule` with our own eval
+/// callback, so the def pointer is captured cleanly at evaluate time
+/// instead of being recovered from a wrapper type.
+pub(super) trait RawNodeModule {
+    /// Declared export names, excluding `"default"` (added for every
+    /// module).
+    const NAMES: &'static [&'static str];
+    /// Populates the module's exports on `def`.
+    fn evaluate_raw<'js>(ctx: &Ctx<'js>, def: std::ptr::NonNull<qjs::JSModuleDef>) -> Result<()>;
+}
+
+/// Raw C-module eval callback: QuickJS hands us the live def pointer.
+unsafe extern "C" fn raw_eval_fn<D: RawNodeModule>(
+    ctx_ptr: *mut qjs::JSContext,
+    def_ptr: *mut qjs::JSModuleDef,
+) -> qjs::c_int {
+    let (Some(ctx_raw), Some(def)) = (
+        std::ptr::NonNull::new(ctx_ptr),
+        std::ptr::NonNull::new(def_ptr),
+    ) else {
+        return -1;
+    };
+    // SAFETY: QuickJS invokes this callback on the owner thread under
+    // the runtime lock with a live context; `Ctx::from_raw` duplicates
+    // its reference for the callback duration (mirrors the `enter`
+    // helper in `node_vm.rs`).
+    let ctx = unsafe { Ctx::from_raw(ctx_raw) };
+    match D::evaluate_raw(&ctx, def) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = rquickjs::CaughtError::from_error(&ctx, error).throw(&ctx);
+            -1
+        }
+    }
+}
+
+/// Raw module load callback for [`declare_raw`]: creates the C module
+/// and declares every export name.
+unsafe extern "C" fn raw_load_fn<D: RawNodeModule>(
+    ctx_ptr: *mut qjs::JSContext,
+    name_ptr: *const qjs::c_char,
+) -> *mut qjs::JSModuleDef {
+    // SAFETY: `ctx_ptr`/`name_ptr` come from `Module::from_load_fn`'s
+    // caller contract (a live context and a valid C string name).
+    let def = unsafe { qjs::JS_NewCModule(ctx_ptr, name_ptr, Some(raw_eval_fn::<D>)) };
+    if def.is_null() {
+        return def;
+    }
+    for name in D::NAMES {
+        if let Ok(c_name) = std::ffi::CString::new(*name) {
+            // SAFETY: `def` was just created above and `c_name` is a
+            // valid C string for the call duration.
+            unsafe { qjs::JS_AddModuleExport(ctx_ptr, def, c_name.as_ptr()) };
+        }
+    }
+    // SAFETY: see above.
+    unsafe { qjs::JS_AddModuleExport(ctx_ptr, def, c"default".as_ptr()) };
+    def
+}
+
+/// Declares a builtin module on a raw `JSModuleDef` and wraps it for
+/// the loader (H3).
+fn declare_raw<'js, D: RawNodeModule>(
+    ctx: &Ctx<'js>,
+    name: &str,
+) -> Result<rquickjs::Module<'js, rquickjs::module::Declared>> {
+    // SAFETY: `raw_load_fn::<D>` only creates a `JS_NewCModule` def
+    // for `name` under this live context and declares `D::NAMES`.
+    unsafe { rquickjs::Module::from_load_fn(ctx.clone(), name, raw_load_fn::<D>) }
 }
 
 macro_rules! node_module_def {
     ($struct_name:ident, $exports:expr, $field:ident) => {
         pub(super) struct $struct_name;
 
-        impl ModuleDef for $struct_name {
-            fn declare(declarations: &Declarations<'_>) -> Result<()> {
-                for name in $exports {
-                    declarations.declare(*name)?;
-                }
-                declarations.declare("default")?;
-                Ok(())
-            }
+        impl RawNodeModule for $struct_name {
+            const NAMES: &'static [&'static str] = $exports;
 
-            fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+            fn evaluate_raw<'js>(
+                ctx: &Ctx<'js>,
+                def: std::ptr::NonNull<qjs::JSModuleDef>,
+            ) -> Result<()> {
                 let obj = resolve_module(ctx, "", |s| &s.$field)?;
-                export_module_obj(exports, $exports, obj)
+                export_module_obj(ctx, def, $exports, obj)
             }
         }
     };
@@ -12678,18 +12929,15 @@ macro_rules! lazy_node_module_def {
     ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident) => {
         pub(super) struct $struct_name;
 
-        impl ModuleDef for $struct_name {
-            fn declare(declarations: &Declarations<'_>) -> Result<()> {
-                for name in $exports {
-                    declarations.declare(*name)?;
-                }
-                declarations.declare("default")?;
-                Ok(())
-            }
+        impl RawNodeModule for $struct_name {
+            const NAMES: &'static [&'static str] = $exports;
 
-            fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+            fn evaluate_raw<'js>(
+                ctx: &Ctx<'js>,
+                def: std::ptr::NonNull<qjs::JSModuleDef>,
+            ) -> Result<()> {
                 let obj = resolve_lazy_module(ctx, $specifier, |s| &s.$field)?;
-                export_module_obj(exports, $exports, obj)
+                export_module_obj(ctx, def, $exports, obj)
             }
         }
     };
@@ -12721,16 +12969,10 @@ node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
 node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 pub(super) struct NodeSysModule;
 
-impl ModuleDef for NodeSysModule {
-    fn declare(declarations: &Declarations<'_>) -> Result<()> {
-        for name in UTIL_EXPORTS {
-            declarations.declare(*name)?;
-        }
-        declarations.declare("default")?;
-        Ok(())
-    }
+impl RawNodeModule for NodeSysModule {
+    const NAMES: &'static [&'static str] = UTIL_EXPORTS;
 
-    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+    fn evaluate_raw<'js>(ctx: &Ctx<'js>, def: std::ptr::NonNull<qjs::JSModuleDef>) -> Result<()> {
         // Route through the JS builtin lookup so the one-shot DEP0025
         // deprecation warning fires exactly as on the other engines
         // (NSYS-07); the shared util object itself comes from state.
@@ -12738,7 +12980,7 @@ impl ModuleDef for NodeSysModule {
             let _: Value<'_> = get_builtin.call(("node:sys",))?;
         }
         let obj = resolve_module(ctx, "", |s| &s.util)?;
-        export_module_obj(exports, UTIL_EXPORTS, obj)
+        export_module_obj(ctx, def, UTIL_EXPORTS, obj)
     }
 }
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
@@ -12821,24 +13063,18 @@ lazy_node_module_def!(
 lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
 pub(super) struct NodeConsoleModule;
 
-impl ModuleDef for NodeConsoleModule {
-    fn declare(declarations: &Declarations<'_>) -> Result<()> {
-        for name in CONSOLE_EXPORTS {
-            declarations.declare(*name)?;
-        }
-        declarations.declare("default")?;
-        Ok(())
-    }
+impl RawNodeModule for NodeConsoleModule {
+    const NAMES: &'static [&'static str] = CONSOLE_EXPORTS;
 
-    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+    fn evaluate_raw<'js>(ctx: &Ctx<'js>, def: std::ptr::NonNull<qjs::JSModuleDef>) -> Result<()> {
         // The lazy group already copied missing methods onto the bootstrap
         // console. Do not read mutable `globalThis.console` at import time.
         let obj = resolve_lazy_module(ctx, "node:console", |s| &s.console)?;
         for name in CONSOLE_EXPORTS {
             let value: Value<'js> = obj.get(*name)?;
-            exports.export(*name, value)?;
+            set_module_export(ctx, def, name, value)?;
         }
-        exports.export("default", obj)?;
+        set_module_export(ctx, def, "default", obj.into_value())?;
         Ok(())
     }
 }
@@ -12897,106 +13133,77 @@ pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
     canonical: &str,
 ) -> Result<rquickjs::Module<'js, rquickjs::module::Declared>> {
-    use rquickjs::Module;
     match canonical {
-        "node:path" => Module::declare_def::<NodePathModule, _>(ctx.clone(), canonical),
-        "node:path/posix" => Module::declare_def::<NodePathPosixModule, _>(ctx.clone(), canonical),
-        "node:path/win32" => Module::declare_def::<NodePathWin32Module, _>(ctx.clone(), canonical),
-        "node:os" => Module::declare_def::<NodeOsModule, _>(ctx.clone(), canonical),
-        "node:process" => Module::declare_def::<NodeProcessModule, _>(ctx.clone(), canonical),
-        "node:fs" => Module::declare_def::<NodeFsModule, _>(ctx.clone(), canonical),
+        "node:path" => declare_raw::<NodePathModule>(ctx, canonical),
+        "node:path/posix" => declare_raw::<NodePathPosixModule>(ctx, canonical),
+        "node:path/win32" => declare_raw::<NodePathWin32Module>(ctx, canonical),
+        "node:os" => declare_raw::<NodeOsModule>(ctx, canonical),
+        "node:process" => declare_raw::<NodeProcessModule>(ctx, canonical),
+        "node:fs" => declare_raw::<NodeFsModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:fs/promises" => {
-            Module::declare_def::<NodeFsPromisesModule, _>(ctx.clone(), canonical)
-        }
-        "node:child_process" => {
-            Module::declare_def::<NodeChildProcessModule, _>(ctx.clone(), canonical)
-        }
-        "node:buffer" => Module::declare_def::<NodeBufferModule, _>(ctx.clone(), canonical),
-        "node:url" => Module::declare_def::<NodeUrlModule, _>(ctx.clone(), canonical),
-        "node:crypto" => Module::declare_def::<NodeCryptoModule, _>(ctx.clone(), canonical),
-        "node:events" => Module::declare_def::<NodeEventsModule, _>(ctx.clone(), canonical),
-        "node:util" => Module::declare_def::<NodeUtilModule, _>(ctx.clone(), canonical),
-        "node:sys" => Module::declare_def::<NodeSysModule, _>(ctx.clone(), canonical),
-        "node:util/types" => Module::declare_def::<NodeUtilTypesModule, _>(ctx.clone(), canonical),
-        "node:assert" => Module::declare_def::<NodeAssertModule, _>(ctx.clone(), canonical),
-        "node:assert/strict" => {
-            Module::declare_def::<NodeAssertStrictModule, _>(ctx.clone(), canonical)
-        }
+        "node:fs/promises" => declare_raw::<NodeFsPromisesModule>(ctx, canonical),
+        "node:child_process" => declare_raw::<NodeChildProcessModule>(ctx, canonical),
+        "node:buffer" => declare_raw::<NodeBufferModule>(ctx, canonical),
+        "node:url" => declare_raw::<NodeUrlModule>(ctx, canonical),
+        "node:crypto" => declare_raw::<NodeCryptoModule>(ctx, canonical),
+        "node:events" => declare_raw::<NodeEventsModule>(ctx, canonical),
+        "node:util" => declare_raw::<NodeUtilModule>(ctx, canonical),
+        "node:sys" => declare_raw::<NodeSysModule>(ctx, canonical),
+        "node:util/types" => declare_raw::<NodeUtilTypesModule>(ctx, canonical),
+        "node:assert" => declare_raw::<NodeAssertModule>(ctx, canonical),
+        "node:assert/strict" => declare_raw::<NodeAssertStrictModule>(ctx, canonical),
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        "node:timers" => Module::declare_def::<NodeTimersModule, _>(ctx.clone(), canonical),
+        "node:timers" => declare_raw::<NodeTimersModule>(ctx, canonical),
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        "node:timers/promises" => {
-            Module::declare_def::<NodeTimersPromisesModule, _>(ctx.clone(), canonical)
-        }
-        "node:stream" => Module::declare_def::<NodeStreamModule, _>(ctx.clone(), canonical),
-        "node:stream/promises" => {
-            Module::declare_def::<NodeStreamPromisesModule, _>(ctx.clone(), canonical)
-        }
-        "node:stream/web" => Module::declare_def::<NodeStreamWebModule, _>(ctx.clone(), canonical),
-        "node:stream/consumers" => {
-            Module::declare_def::<NodeStreamConsumersModule, _>(ctx.clone(), canonical)
-        }
-        "node:string_decoder" => {
-            Module::declare_def::<NodeStringDecoderModule, _>(ctx.clone(), canonical)
-        }
-        "node:querystring" => {
-            Module::declare_def::<NodeQuerystringModule, _>(ctx.clone(), canonical)
-        }
-        "node:zlib" => Module::declare_def::<NodeZlibModule, _>(ctx.clone(), canonical),
-        "node:diagnostics_channel" => {
-            Module::declare_def::<NodeDiagnosticsChannelModule, _>(ctx.clone(), canonical)
-        }
-        "node:perf_hooks" => Module::declare_def::<NodePerfHooksModule, _>(ctx.clone(), canonical),
+        "node:timers/promises" => declare_raw::<NodeTimersPromisesModule>(ctx, canonical),
+        "node:stream" => declare_raw::<NodeStreamModule>(ctx, canonical),
+        "node:stream/promises" => declare_raw::<NodeStreamPromisesModule>(ctx, canonical),
+        "node:stream/web" => declare_raw::<NodeStreamWebModule>(ctx, canonical),
+        "node:stream/consumers" => declare_raw::<NodeStreamConsumersModule>(ctx, canonical),
+        "node:string_decoder" => declare_raw::<NodeStringDecoderModule>(ctx, canonical),
+        "node:querystring" => declare_raw::<NodeQuerystringModule>(ctx, canonical),
+        "node:zlib" => declare_raw::<NodeZlibModule>(ctx, canonical),
+        "node:diagnostics_channel" => declare_raw::<NodeDiagnosticsChannelModule>(ctx, canonical),
+        "node:perf_hooks" => declare_raw::<NodePerfHooksModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:net" => Module::declare_def::<NodeNetModule, _>(ctx.clone(), canonical),
+        "node:net" => declare_raw::<NodeNetModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:tls" => Module::declare_def::<NodeTlsModule, _>(ctx.clone(), canonical),
+        "node:tls" => declare_raw::<NodeTlsModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:dns" => Module::declare_def::<NodeDnsModule, _>(ctx.clone(), canonical),
+        "node:dns" => declare_raw::<NodeDnsModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:dns/promises" => {
-            Module::declare_def::<NodeDnsPromisesModule, _>(ctx.clone(), canonical)
-        }
+        "node:dns/promises" => declare_raw::<NodeDnsPromisesModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:http" => Module::declare_def::<NodeHttpModule, _>(ctx.clone(), canonical),
+        "node:http" => declare_raw::<NodeHttpModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:https" => Module::declare_def::<NodeHttpsModule, _>(ctx.clone(), canonical),
+        "node:https" => declare_raw::<NodeHttpsModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:http2" => Module::declare_def::<NodeHttp2Module, _>(ctx.clone(), canonical),
-        "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
+        "node:http2" => declare_raw::<NodeHttp2Module>(ctx, canonical),
+        "node:tty" => declare_raw::<NodeTtyModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:dgram" => Module::declare_def::<NodeDgramModule, _>(ctx.clone(), canonical),
-        "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
-        "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
-        "node:readline" => Module::declare_def::<NodeReadlineModule, _>(ctx.clone(), canonical),
-        "node:readline/promises" => {
-            Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
-        }
-        "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
+        "node:dgram" => declare_raw::<NodeDgramModule>(ctx, canonical),
+        "node:module" => declare_raw::<NodeModuleModule>(ctx, canonical),
+        "node:console" => declare_raw::<NodeConsoleModule>(ctx, canonical),
+        "node:readline" => declare_raw::<NodeReadlineModule>(ctx, canonical),
+        "node:readline/promises" => declare_raw::<NodeReadlinePromisesModule>(ctx, canonical),
+        "node:sea" => declare_raw::<NodeSeaModule>(ctx, canonical),
         #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
-        "node:quic" => Module::declare_def::<NodeQuicModule, _>(ctx.clone(), canonical),
+        "node:quic" => declare_raw::<NodeQuicModule>(ctx, canonical),
         #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        "node:ffi" => Module::declare_def::<NodeFfiModule, _>(ctx.clone(), canonical),
+        "node:ffi" => declare_raw::<NodeFfiModule>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:repl" => Module::declare_def::<NodeReplModule, _>(ctx.clone(), canonical),
-        "node:async_hooks" => {
-            Module::declare_def::<NodeAsyncHooksModule, _>(ctx.clone(), canonical)
-        }
-        "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
-        "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
+        "node:repl" => declare_raw::<NodeReplModule>(ctx, canonical),
+        "node:async_hooks" => declare_raw::<NodeAsyncHooksModule>(ctx, canonical),
+        "node:constants" => declare_raw::<NodeConstantsModule>(ctx, canonical),
+        "node:v8" => declare_raw::<NodeV8Module>(ctx, canonical),
         #[cfg(not(target_arch = "wasm32"))]
-        "node:vm" => Module::declare_def::<NodeVmModule, _>(ctx.clone(), canonical),
-        "node:punycode" => Module::declare_def::<NodePunycodeModule, _>(ctx.clone(), canonical),
-        "node:test" => Module::declare_def::<NodeTestModule, _>(ctx.clone(), canonical),
-        "node:test/reporters" => {
-            Module::declare_def::<NodeTestReportersModule, _>(ctx.clone(), canonical)
-        }
-        "node:worker_threads" => {
-            Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
-        }
+        "node:vm" => declare_raw::<NodeVmModule>(ctx, canonical),
+        "node:punycode" => declare_raw::<NodePunycodeModule>(ctx, canonical),
+        "node:test" => declare_raw::<NodeTestModule>(ctx, canonical),
+        "node:test/reporters" => declare_raw::<NodeTestReportersModule>(ctx, canonical),
+        "node:worker_threads" => declare_raw::<NodeWorkerThreadsModule>(ctx, canonical),
         #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
-        "node:sqlite" => Module::declare_def::<NodeSqliteModule, _>(ctx.clone(), canonical),
+        "node:sqlite" => declare_raw::<NodeSqliteModule>(ctx, canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

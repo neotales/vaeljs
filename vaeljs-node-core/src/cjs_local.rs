@@ -37,6 +37,18 @@ use crate::url::file_url_to_path;
 /// Maximum bytes read from one confined local CommonJS or JSON file (16 MiB).
 pub const MAX_LOCAL_CJS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// `nearest_type_is_module` memo: starting directory ->
+/// `(is_module, package.json path, dev, ino, mtime_secs, mtime_nanos, len)`
+/// for stamp validation (L4).
+#[cfg(unix)]
+type PackageTypeCache =
+    std::collections::HashMap<PathBuf, (bool, PathBuf, u64, u64, i64, i64, u64)>;
+
+/// Maximum `nearest_type_is_module` memo entries (L4). The cache is
+/// cleared wholesale when full.
+#[cfg(unix)]
+const MAX_TYPE_CACHE: usize = 1024;
+
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Canonical root directory that confines local `require()`.
@@ -49,6 +61,14 @@ pub struct LocalCjsRoot {
     root_dev: u64,
     #[cfg(unix)]
     root_ino: u64,
+    /// Memoized `nearest_type_is_module` results keyed by starting
+    /// directory, validated against the found `package.json`'s
+    /// `(dev, ino, mtime, len)` plus a closer-manifest shadow check,
+    /// so a swapped or shadowed manifest is never served stale
+    /// (NMOD-02, L4). Positive results only; misses recompute. Bounded
+    /// at [`MAX_TYPE_CACHE`] entries.
+    #[cfg(unix)]
+    type_cache: std::rc::Rc<std::cell::RefCell<PackageTypeCache>>,
 }
 
 /// A confined local resolve result.
@@ -140,6 +160,8 @@ impl LocalCjsRoot {
             root_dev,
             #[cfg(unix)]
             root_ino,
+            #[cfg(unix)]
+            type_cache: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
         })
     }
 
@@ -164,7 +186,16 @@ impl LocalCjsRoot {
         &self.canonical
     }
 
-    /// Returns whether `filename` (a path or `file:` URL) is strictly inside this root.
+    /// Returns whether `filename` (a path or `file:` URL) names an anchor
+    /// inside this root.
+    ///
+    /// The anchor need not exist (Node accepts a nonexistent anchor file
+    /// or a directory anchor): containment is proven through the longest
+    /// existing ancestor, which must resolve inside the root with no
+    /// escaping symlink, and the lexical tail below it must stay inside
+    /// (NMOD-15). The returned id is the anchor path itself (existing
+    /// canonical form when the anchor exists), so resolution from it
+    /// behaves exactly as Node's.
     ///
     /// `Ok(None)` means the path is well-formed but outside the root. `Err` means
     /// the path could not be interpreted. A symlink that escapes is `Ok(None)`.
@@ -174,19 +205,77 @@ impl LocalCjsRoot {
             Ok(path) => path,
             Err(_) => return Ok(None),
         };
-        match self.confined_canonical(&path) {
-            Ok(canonical) => {
-                if !canonical.starts_with(&self.canonical) || canonical == self.canonical {
-                    return Ok(None);
-                }
-                let dirname = canonical
-                    .parent()
-                    .filter(|parent| parent.starts_with(&self.canonical))
-                    .unwrap_or(self.canonical.as_path());
-                Ok(Some((path_id(&canonical), path_id(dirname))))
-            }
-            Err(_) => Ok(None),
+        if !lexical_inside(&self.canonical, &path) {
+            return Ok(None);
         }
+        // The root itself is a valid directory anchor.
+        if path == self.canonical {
+            return Ok(Some((path_id(&self.canonical), path_id(&self.canonical))));
+        }
+        // Walk up to the longest existing ancestor and confine it. Every
+        // existing component is symlink-checked by `confined_canonical`;
+        // the tail below it is lexical-only, so no filesystem object
+        // escapes the proven ancestor.
+        let mut ancestor = path.clone();
+        let existing = loop {
+            if ancestor == self.canonical {
+                break Some(self.canonical.clone());
+            }
+            match self.confined_canonical(&ancestor) {
+                Ok(canonical) => break Some(canonical),
+                Err(err) if err.code == "ERR_MODULE_NOT_FOUND" => match ancestor.parent() {
+                    Some(parent) if lexical_inside(&self.canonical, parent) => {
+                        ancestor = parent.to_path_buf();
+                    }
+                    _ => break None,
+                },
+                Err(_) => break None,
+            }
+        };
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        if !existing.starts_with(&self.canonical) {
+            return Ok(None);
+        }
+        // Rebuild the anchor id: existing ancestor (canonical) + lexical
+        // tail. When the ancestor is a file and a tail remains, the
+        // anchor's directory is the file's parent plus the tail.
+        let tail = path
+            .strip_prefix(&ancestor)
+            .map(|rest| rest.to_path_buf())
+            .unwrap_or_default();
+        let is_existing_dir = fs::symlink_metadata(&existing).is_ok_and(|meta| meta.is_dir());
+        let base = if is_existing_dir || tail.as_os_str().is_empty() {
+            existing.clone()
+        } else {
+            existing
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.canonical.clone())
+        };
+        let anchor = if tail.as_os_str().is_empty() {
+            base
+        } else {
+            base.join(&tail)
+        };
+        if !lexical_inside(&self.canonical, &anchor) || anchor == self.canonical {
+            // `anchor == root` only when the tail was empty above (handled);
+            // keep the strict-inside requirement for the tail join.
+            if anchor != self.canonical {
+                return Ok(None);
+            }
+        }
+        let dirname = anchor
+            .parent()
+            .filter(|parent| parent == &self.canonical || lexical_inside(&self.canonical, parent))
+            .unwrap_or(self.canonical.as_path());
+        let dirname = if is_existing_dir && tail.as_os_str().is_empty() {
+            anchor.as_path()
+        } else {
+            dirname
+        };
+        Ok(Some((path_id(&anchor), path_id(dirname))))
     }
 
     /// Resolves `specifier` from `parent`, which must already be inside the root.
@@ -634,11 +723,60 @@ impl LocalCjsRoot {
         Ok(LocalCjsKind::Cjs)
     }
 
+    /// Whether a `package.json` created in a directory strictly between
+    /// `start_dir` and the cached hit's directory now shadows that hit
+    /// (L4).
+    #[cfg(unix)]
+    fn closer_package_json_shadows(&self, start_dir: &Path, pkg_path: &Path) -> bool {
+        let Some(pkg_dir) = pkg_path.parent() else {
+            return true;
+        };
+        let mut dir = start_dir.to_path_buf();
+        loop {
+            if dir == pkg_dir {
+                return false;
+            }
+            if fs::symlink_metadata(dir.join("package.json")).is_ok() {
+                return true;
+            }
+            if dir == self.canonical {
+                return false;
+            }
+            let Some(parent) = dir.parent() else {
+                return false;
+            };
+            if parent == dir {
+                return false;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
+
     fn nearest_type_is_module(&self, path: &Path) -> Result<bool, LocalCjsError> {
         let mut dir = path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.canonical.clone());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let cached = self.type_cache.borrow().get(&dir).cloned();
+            if let Some((is_module, pkg_path, dev, ino, mtime, mtime_nsec, len)) = cached
+                && let Ok(meta) = fs::symlink_metadata(&pkg_path)
+                && !is_symlink_or_reparse(&meta)
+                && meta.dev() == dev
+                && meta.ino() == ino
+                && meta.mtime() == mtime
+                && meta.mtime_nsec() == mtime_nsec
+                && meta.len() == len
+                && !self.closer_package_json_shadows(&dir, &pkg_path)
+            {
+                return Ok(is_module);
+            }
+            // Stale (L4): same-inode rewrite, removal, or a closer
+            // manifest now shadows the cached ancestor hit.
+            self.type_cache.borrow_mut().remove(&dir);
+        }
         loop {
             if !dir.starts_with(&self.canonical) {
                 return Ok(false);
@@ -646,7 +784,34 @@ impl LocalCjsRoot {
             let candidate = dir.join("package.json");
             match self.open_regular_file_confined(&candidate, MAX_PACKAGE_JSON_BYTES as usize) {
                 Ok(text) => {
-                    return Ok(json_string_field(&text, "type").as_deref() == Some("module"));
+                    let is_module = json_string_field(&text, "type").as_deref() == Some("module");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                            let start_dir = path
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| self.canonical.clone());
+                            let mut cache = self.type_cache.borrow_mut();
+                            if cache.len() >= MAX_TYPE_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                start_dir,
+                                (
+                                    is_module,
+                                    candidate.clone(),
+                                    meta.dev(),
+                                    meta.ino(),
+                                    meta.mtime(),
+                                    meta.mtime_nsec(),
+                                    meta.len(),
+                                ),
+                            );
+                        }
+                    }
+                    return Ok(is_module);
                 }
                 Err(err) if err.code == "ERR_MODULE_NOT_FOUND" => {}
                 Err(err) => return Err(err),
@@ -1381,6 +1546,43 @@ mod tests {
         assert!(direct.is_err(), "symlinked package.json read must fail");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn type_cache_revalidates_mtime_len_and_closer_shadow() {
+        // L4: a same-inode rewrite (mtime/len stamp change) and a newly
+        // created closer package.json must both invalidate the cached
+        // ancestor determination.
+        let (_dir, root) = root_with(&[
+            ("package.json", "{\"type\":\"commonjs\"}"),
+            ("pkg/index.js", "module.exports = 1;\n"),
+        ]);
+        let parent = path_id(&root.path().join("pkg/index.js"));
+        let resolved = root
+            .resolve(&parent, "./index.js", |_| false)
+            .expect("commonjs nearest type resolves");
+        assert!(matches!(resolved, LocalCjsTarget::File { .. }));
+        // Closer manifest created after the ancestor hit was cached.
+        fs::write(
+            root.path().join("pkg/package.json"),
+            "{\"type\":\"module\"}",
+        )
+        .unwrap();
+        let err = root
+            .resolve(&parent, "./index.js", |_| false)
+            .expect_err("closer module manifest shadows the cached ancestor");
+        assert_eq!(err.code, "ERR_REQUIRE_ESM");
+        // Same-inode rewrite back to commonjs (len + mtime change).
+        fs::write(
+            root.path().join("pkg/package.json"),
+            "{\"type\":\"commonjs\",\"name\":\"x\"}",
+        )
+        .unwrap();
+        let resolved = root
+            .resolve(&parent, "./index.js", |_| false)
+            .expect("rewritten manifest revalidates to commonjs");
+        assert!(matches!(resolved, LocalCjsTarget::File { .. }));
+    }
+
     #[test]
     fn remote_caller_cannot_create_require_into_local_root() {
         let (_dir, root) = root_with(&[("helper.cjs", "module.exports = 1;\n")]);
@@ -1522,6 +1724,54 @@ mod tests {
             root.gate(&lexical_escape.to_string_lossy())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn gate_accepts_nonexistent_and_directory_anchors_inside_root() {
+        // NMOD-15: Node accepts `createRequire` anchors that do not exist
+        // yet (and directory anchors); containment is proven through the
+        // longest existing ancestor.
+        let (_dir, root) = root_with(&[("dist/index.js", "module.exports = 1;\n")]);
+        let dist = root.path().join("dist");
+        // Nonexistent file directly inside an existing directory.
+        let missing = dist.join("does-not-exist.mjs");
+        let (id, dirname) = root
+            .gate(&missing.to_string_lossy())
+            .unwrap()
+            .expect("nonexistent anchor inside the root must gate");
+        assert_eq!(id, path_id(&missing));
+        assert_eq!(dirname, path_id(&dist));
+        // Nonexistent nested tail below an existing directory.
+        let nested = dist.join("a/b/missing.mjs");
+        let (id, _) = root
+            .gate(&nested.to_string_lossy())
+            .unwrap()
+            .expect("nested nonexistent anchor must gate");
+        assert_eq!(id, path_id(&nested));
+        // Existing directory anchor.
+        let (id, _) = root
+            .gate(&dist.to_string_lossy())
+            .unwrap()
+            .expect("directory anchor must gate");
+        assert_eq!(id, path_id(&dist));
+        // Root itself as a directory anchor.
+        assert!(root.gate(&root.path().to_string_lossy()).unwrap().is_some());
+        // Nonexistent anchor escaping the root stays denied.
+        let escape = root.path().join("../outside.mjs");
+        assert!(root.gate(&escape.to_string_lossy()).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_rejects_nonexistent_anchor_below_escaping_symlink() {
+        let (dir, root) = root_with(&[("dist/index.js", "module.exports = 1;\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let anchor = dir.path().join("link/missing.mjs");
+        assert!(
+            root.gate(&anchor.to_string_lossy()).unwrap().is_none(),
+            "a nonexistent tail below an escaping symlink must not gate"
         );
     }
 }

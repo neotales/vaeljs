@@ -64,6 +64,62 @@ impl LibraryRegistry {
         self.libraries.is_empty()
     }
 
+    /// Loads a shared library, or the current process symbol namespace when
+    /// `path` is `None` (`RTLD_DEFAULT` on POSIX,
+    /// `GetModuleHandleExW(0, NULL, ...)` on Windows).
+    ///
+    /// `dlopen` runs library constructors, which may call back into JS
+    /// (through a retained closure) and re-enter the FFI runtime. Callers
+    /// that hold a `RefCell` borrow across this call would panic inside
+    /// foreign frames, so the runtime loads through this free function
+    /// *outside* every borrow and only inserts the result afterwards
+    /// (NFFI-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgType`] for an over-long path or
+    /// [`FfiError::CallFailed`] when the OS loader refuses the image.
+    pub fn load(path: Option<&str>) -> Result<Library> {
+        if let Some(path) = path
+            && path.len() > MAX_LIBRARY_PATH_BYTES
+        {
+            return Err(FfiError::InvalidArgType(format!(
+                "Library path exceeds {MAX_LIBRARY_PATH_BYTES} bytes"
+            )));
+        }
+        match path {
+            None => current_process_library(),
+            Some(path) => {
+                let os_path = OsStr::new(path);
+                // SAFETY: loading a shared library runs arbitrary native
+                // initialization code. `node:ffi` is an explicitly unsafe,
+                // trusted-local capability; the facade's access policy gates
+                // untrusted origins before this call.
+                unsafe { Library::new(os_path) }.map_err(|error| {
+                    FfiError::CallFailed(format!("dlopen failed: {path}: {error}"))
+                })
+            }
+        }
+    }
+
+    /// Inserts a previously loaded library and returns its opaque handle.
+    ///
+    /// On [`FfiError::TooManyLibraries`] the library is returned to the
+    /// caller uninserted, so it can be dropped (`dlclose`) outside every
+    /// borrow instead of inside this `&mut self` method.
+    pub fn insert_new(
+        &mut self,
+        library: Library,
+    ) -> std::result::Result<u64, (FfiError, Library)> {
+        if self.libraries.len() >= MAX_OPEN_LIBRARIES {
+            return Err((FfiError::TooManyLibraries, library));
+        }
+        let handle = self.next;
+        self.next = self.next.wrapping_add(1).max(1);
+        self.libraries.insert(handle, library);
+        Ok(handle)
+    }
+
     /// Opens a shared library, or the current process symbol namespace when
     /// `path` is `None` (`RTLD_DEFAULT` on POSIX,
     /// `GetModuleHandleExW(0, NULL, ...)` on Windows).
@@ -77,32 +133,43 @@ impl LibraryRegistry {
         if self.libraries.len() >= MAX_OPEN_LIBRARIES {
             return Err(FfiError::TooManyLibraries);
         }
-        if let Some(path) = path
-            && path.len() > MAX_LIBRARY_PATH_BYTES
-        {
-            return Err(FfiError::InvalidArgType(format!(
-                "Library path exceeds {MAX_LIBRARY_PATH_BYTES} bytes"
-            )));
+        let library = Self::load(path)?;
+        self.insert_new(library).map_err(|(error, _dropped)| error)
+    }
+
+    /// Removes a library from the handle table and returns it without
+    /// unloading it, so the caller can drop (`dlclose`) it outside every
+    /// borrow — `dlclose` runs `DT_FINI` code that may re-enter JS
+    /// (NFFI-01/NFFI-02).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::LibraryClosed`] for an unknown or
+    /// already-closed handle.
+    pub fn take(&mut self, handle: u64) -> Result<Library> {
+        self.libraries
+            .remove(&handle)
+            .ok_or(FfiError::LibraryClosed)
+    }
+
+    /// Parks a taken library for deferred unloading, or drops it through
+    /// the returned handle when `deferred` is false.
+    ///
+    /// Returns the library to unload immediately when `deferred` is
+    /// false; the caller must drop it outside any registry borrow.
+    pub fn retire_or_return(&mut self, library: Library, deferred: bool) -> Option<Library> {
+        if deferred {
+            self.retired.push(library);
+            None
+        } else {
+            Some(library)
         }
+    }
 
-        let library = match path {
-            None => current_process_library()?,
-            Some(path) => {
-                let os_path = OsStr::new(path);
-                // SAFETY: loading a shared library runs arbitrary native
-                // initialization code. `node:ffi` is an explicitly unsafe,
-                // trusted-local capability; the facade's access policy gates
-                // untrusted origins before this call.
-                unsafe { Library::new(os_path) }.map_err(|error| {
-                    FfiError::CallFailed(format!("dlopen failed: {path}: {error}"))
-                })?
-            }
-        };
-
-        let handle = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
-        self.libraries.insert(handle, library);
-        Ok(handle)
+    /// Takes every deferred library out of the registry so the caller can
+    /// drop them (`dlclose`) outside any borrow.
+    pub fn take_retired(&mut self) -> Vec<Library> {
+        std::mem::take(&mut self.retired)
     }
 
     /// Closes a library by handle.

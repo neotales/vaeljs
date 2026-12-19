@@ -10,7 +10,7 @@
 //! deliberately trades a bounded amount of memory for use-after-free safety if
 //! C code retained a pointer after `unregisterCallback`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,11 +28,15 @@ use crate::types::{FfiSignature, FfiType, FfiValue};
 /// Number of active callbacks accepted by [`CallbackRegistry`].
 pub const MAX_ACTIVE_CALLBACKS: usize = 256;
 
-/// Total closure allocations kept alive to make stale C pointers harmless.
+/// Backstop bound on closure allocations kept alive to make stale C
+/// pointers harmless.
 ///
-/// This bounds the leak-on-unregister policy. A runtime that registers and
-/// unregisters more than this many closures must be restarted.
-pub const MAX_RETAINED_CALLBACKS: usize = 4096;
+/// Unregistered slots return to a per-signature free list and are reused
+/// by later registrations with the same signature, so the live bound is
+/// the *active* cap ([`MAX_ACTIVE_CALLBACKS`]) plus distinct-signature
+/// churn (NFFI-10). This large backstop only trips on pathological
+/// signature churn while slots stay busy.
+pub const MAX_RETAINED_CALLBACKS: usize = 65536;
 
 /// A JavaScript callback handler invoked by a libffi trampoline.
 pub type CallbackHandler = Box<dyn Fn(&[FfiValue]) -> Result<FfiValue>>;
@@ -48,15 +52,40 @@ pub struct RetBuf(pub [u8; 16]);
 /// library without a `BorrowMutError` unwinding through C/C++.
 type SharedCallbackHandler = Arc<dyn Fn(&[FfiValue]) -> Result<FfiValue>>;
 
-/// The JavaScript-side callback plus its thread and signature metadata.
-pub struct CallbackSlot {
+/// Cross-thread header of a [`CallbackSlot`]: the only part a libffi
+/// trampoline may touch before the owner-thread check.
+///
+/// libffi may invoke the closure from any thread, so the userdata the
+/// trampoline receives must be genuinely `Sync`. Every field here is
+/// atomic or immutable after creation; the `!Sync` handler/signature
+/// live behind this header in [`CallbackSlot`] and are dereferenced
+/// only after the header proves the call is on the owner thread
+/// (NFFI-03).
+#[repr(C)]
+pub struct CallbackHeader {
     owner_thread: ThreadId,
+    active: AtomicBool,
+    wrong_thread_calls: AtomicUsize,
+}
+
+// SAFETY: `owner_thread` is immutable after creation and the other
+// fields are atomic, so sharing `&CallbackHeader` across threads cannot
+// race. This is a type-level guarantee, replacing the previous
+// runtime-only invariant on the `!Sync` slot.
+unsafe impl Sync for CallbackHeader {}
+
+/// The JavaScript-side callback plus its thread and signature metadata.
+///
+/// `#[repr(C)]` with `header` first: the trampoline reconstructs
+/// `&CallbackSlot` from `&CallbackHeader` (offset 0) only after the
+/// owner-thread check passes, i.e. only ever on the owner thread.
+#[repr(C)]
+pub struct CallbackSlot {
+    header: CallbackHeader,
     signature: FfiSignature,
     handler: RefCell<Option<SharedCallbackHandler>>,
-    active: AtomicBool,
-    owner_lib: Option<u64>,
     refs: AtomicUsize,
-    wrong_thread_calls: AtomicUsize,
+    owner_lib: Cell<Option<u64>>,
 }
 
 /// A registered closure plus its owned userdata allocation.
@@ -84,6 +113,9 @@ impl Drop for CallbackEntry {
 pub struct CallbackRegistry {
     entries: Vec<CallbackEntry>,
     active: HashMap<u64, usize>,
+    /// Indices of inactive entries available for reuse by a later
+    /// registration with the same signature (NFFI-10).
+    free: Vec<usize>,
 }
 
 impl std::fmt::Debug for CallbackRegistry {
@@ -130,6 +162,32 @@ impl CallbackRegistry {
         if self.active.len() >= MAX_ACTIVE_CALLBACKS {
             return Err(FfiError::TooManyCallbacks);
         }
+        // Reuse an inactive slot with the same signature: the code
+        // pointer stays valid (stale C pointers may invoke the new
+        // handler, the documented pooling trade-off), and the retained
+        // allocation count stays bounded by concurrent signatures
+        // instead of lifetime registrations (NFFI-10).
+        if let Some(position) = self.free.iter().rposition(|&index| {
+            // SAFETY: the slot is retained by `entries` until registry drop.
+            unsafe { (*self.entries[index].slot).signature == signature }
+        }) {
+            let index = self.free.remove(position);
+            let entry = &self.entries[index];
+            let code = entry.code;
+            // SAFETY: the slot is retained by `entries`; registration runs
+            // on the owner thread, which exclusively owns handler mutation.
+            // Shared borrow only (C2): a `&'static CallbackHeader` may
+            // be live in libffi, so never construct a mutable slot reference
+            // overlapping it. `owner_lib` is interior-mutable `Cell`;
+            // registration runs on the owner thread.
+            let slot = unsafe { &*entry.slot };
+            slot.owner_lib.set(owner_lib);
+            slot.refs.store(0, Ordering::Release);
+            *slot.handler.borrow_mut() = Some(Arc::from(handler));
+            slot.header.active.store(true, Ordering::Release);
+            self.active.insert(code, index);
+            return Ok(code);
+        }
         if self.entries.len() >= MAX_RETAINED_CALLBACKS {
             return Err(FfiError::TooManyCallbacks);
         }
@@ -138,20 +196,23 @@ impl CallbackRegistry {
             .map_err(|error| FfiError::CallFailed(format!("libffi: {error:?}")))?;
 
         let slot = Box::new(CallbackSlot {
-            owner_thread: thread::current().id(),
+            header: CallbackHeader {
+                owner_thread: thread::current().id(),
+                active: AtomicBool::new(true),
+                wrong_thread_calls: AtomicUsize::new(0),
+            },
             signature,
             handler: RefCell::new(Some(Arc::from(handler))),
-            active: AtomicBool::new(true),
-            owner_lib,
             refs: AtomicUsize::new(0),
-            wrong_thread_calls: AtomicUsize::new(0),
+            owner_lib: Cell::new(owner_lib),
         });
         let slot = Box::into_raw(slot);
         // SAFETY: `slot` is a leaked allocation that lives until the registry
-        // drops this entry; it is never moved.
-        let slot_ref: &'static CallbackSlot = unsafe { &*slot };
+        // drops this entry; it is never moved. Only its `Sync` header is
+        // handed to libffi as userdata (NFFI-03).
+        let header_ref: &'static CallbackHeader = unsafe { &(*slot).header };
 
-        let closure = match Closure::try_new(cif, trampoline, slot_ref) {
+        let closure = match Closure::try_new(cif, trampoline, header_ref) {
             Ok(closure) => closure,
             Err(error) => {
                 // SAFETY: recover the allocation after libffi refused it.
@@ -178,10 +239,11 @@ impl CallbackRegistry {
         if let Some(entry) = self.entries.get(index) {
             // SAFETY: the slot is retained by `entries` until registry drop.
             let slot = unsafe { &*entry.slot };
-            slot.active.store(false, Ordering::Release);
+            slot.header.active.store(false, Ordering::Release);
             // Drop the engine root (V8 Global / QuickJS Persistent) promptly.
             slot.handler.borrow_mut().take();
         }
+        self.free.push(index);
         true
     }
 
@@ -193,17 +255,23 @@ impl CallbackRegistry {
             let entry = &self.entries[index];
             // SAFETY: see `unregister`.
             let slot = unsafe { &*entry.slot };
-            if slot.owner_lib == Some(owner) {
+            if slot.owner_lib.get() == Some(owner) {
                 removed.push(code);
             }
         }
         for code in &removed {
             self.active.remove(code);
-            if let Some(entry) = self.entries.iter().find(|entry| entry.code == *code) {
+            if let Some((index, entry)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| entry.code == *code)
+            {
                 // SAFETY: see `unregister`.
                 let slot = unsafe { &*entry.slot };
-                slot.active.store(false, Ordering::Release);
+                slot.header.active.store(false, Ordering::Release);
                 slot.handler.borrow_mut().take();
+                self.free.push(index);
             }
         }
         removed
@@ -253,10 +321,12 @@ impl CallbackRegistry {
         for entry in &self.entries {
             // SAFETY: the slot is retained by `entries`.
             let slot = unsafe { &*entry.slot };
-            slot.active.store(false, Ordering::Release);
+            slot.header.active.store(false, Ordering::Release);
             slot.handler.borrow_mut().take();
         }
+        let mut freed: Vec<usize> = self.active.values().copied().collect();
         self.active.clear();
+        self.free.append(&mut freed);
     }
 
     /// Returns the number of foreign-thread calls observed across all
@@ -267,7 +337,12 @@ impl CallbackRegistry {
             .iter()
             .map(|entry| {
                 // SAFETY: the slot is retained by `entries`.
-                unsafe { (*entry.slot).wrong_thread_calls.load(Ordering::Acquire) }
+                unsafe {
+                    (*entry.slot)
+                        .header
+                        .wrong_thread_calls
+                        .load(Ordering::Acquire)
+                }
             })
             .sum()
     }
@@ -285,7 +360,7 @@ unsafe extern "C" fn trampoline(
     _cif: &ffi_cif,
     result: &mut u8,
     args: *const *const c_void,
-    userdata: &CallbackSlot,
+    userdata: &CallbackHeader,
 ) {
     let dest = result as *mut u8;
     // SAFETY: libffi's closure stubs provide at least a full `ffi_arg` (and on
@@ -293,6 +368,9 @@ unsafe extern "C" fn trampoline(
     // alignment.
     unsafe { ptr::write_bytes(dest, 0, 16) };
 
+    // Only the `Sync` header is touched until the owner-thread check has
+    // passed (NFFI-03); the `!Sync` slot behind it is dereferenced below,
+    // exclusively on the owner thread.
     if !userdata.active.load(Ordering::Acquire) {
         return;
     }
@@ -301,36 +379,76 @@ unsafe extern "C" fn trampoline(
         return;
     }
 
+    // SAFETY: `header` is the first field of the `#[repr(C)]`
+    // `CallbackSlot` allocation created in `register`, whose address is
+    // the userdata pointer libffi stored. Reconstructing the slot here
+    // is sound because this thread is the owner: handler mutation only
+    // ever happens on this thread (registry ops and this trampoline).
+    let slot: &CallbackSlot =
+        unsafe { &*(userdata as *const CallbackHeader as *const CallbackSlot) };
+
+    // Reused per-thread scratch for the marshaled arguments: a pool
+    // stack so a nested callback invocation checks out a distinct
+    // vector while the outer one is live (NFFI-13).
+    let mut values = checkout_values();
     // SAFETY: libffi passes `nargs` pointers described by the CIF.
-    let Some(values) = (unsafe { marshal_arguments(args, &userdata.signature) }) else {
+    if unsafe { marshal_arguments(args, &slot.signature, &mut values) }.is_none() {
+        checkin_values(values);
         return;
-    };
+    }
 
     // Clone the handler out of the slot and release the `RefCell` borrow before
     // entering V8/QuickJS. The JS callback may call `unregisterCallback(self)`
     // or `lib.close()`, both of which take the handler out of this same slot.
     let handler = {
-        let Ok(handler) = userdata.handler.try_borrow() else {
+        let Ok(handler) = slot.handler.try_borrow() else {
+            checkin_values(values);
             return;
         };
         match handler.as_ref() {
             Some(handler) => Arc::clone(handler),
-            None => return,
+            None => {
+                checkin_values(values);
+                return;
+            }
         }
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| handler(&values)));
+    checkin_values(values);
     if let Ok(Ok(value)) = outcome {
         // SAFETY: `dest` points at libffi's return scratch; `write_return` only
         // performs unaligned writes within a full `ffi_arg`/scalar slot.
-        unsafe { write_return(dest, userdata.signature.return_type, value) };
+        unsafe { write_return(dest, slot.signature.return_type, value) };
     }
+}
+
+thread_local! {
+    /// Per-thread pool of marshaled-argument vectors (NFFI-13).
+    static VALUES_POOL: RefCell<Vec<Vec<FfiValue>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn checkout_values() -> Vec<FfiValue> {
+    VALUES_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default()
+}
+
+fn checkin_values(mut values: Vec<FfiValue>) {
+    values.clear();
+    VALUES_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(values);
+        }
+    });
 }
 
 unsafe fn marshal_arguments(
     args: *const *const c_void,
     signature: &FfiSignature,
-) -> Option<Vec<FfiValue>> {
-    let mut values = Vec::with_capacity(signature.arguments.len());
+    values: &mut Vec<FfiValue>,
+) -> Option<()> {
+    values.clear();
     for (index, ty) in signature.arguments.iter().copied().enumerate() {
         // SAFETY: libffi supplies one pointer per CIF argument.
         let arg = unsafe { ptr::read_unaligned(args.add(index)) };
@@ -351,6 +469,10 @@ unsafe fn marshal_arguments(
             FfiType::Bool => {
                 // SAFETY: C `_Bool` is one byte.
                 FfiValue::Bool(unsafe { ptr::read_unaligned(arg as *const u8) } != 0)
+            }
+            FfiType::Char if crate::types::CHAR_UNSIGNED => {
+                // SAFETY: see the CIF declaration.
+                FfiValue::U64(u64::from(unsafe { ptr::read_unaligned(arg as *const u8) }))
             }
             FfiType::Char | FfiType::Int8 => {
                 // SAFETY: see the CIF declaration.
@@ -395,7 +517,7 @@ unsafe fn marshal_arguments(
         };
         values.push(value);
     }
-    Some(values)
+    Some(())
 }
 
 unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
@@ -450,6 +572,11 @@ unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
                 || matches!(value, FfiValue::U64(v) if v != 0);
             // SAFETY: `dest` provides a full `ffi_arg` of return storage.
             unsafe { ptr::write_unaligned(dest as *mut ffi_arg, ffi_arg::from(value)) };
+        }
+        FfiType::Char if crate::types::CHAR_UNSIGNED => {
+            // SAFETY: zero-extending into `ffi_arg` places the low byte
+            // correctly for big-endian closure stubs.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, (unsigned() as u8) as ffi_arg) };
         }
         FfiType::Char | FfiType::Int8 => {
             // SAFETY: sign-extending into `ffi_sarg` preserves the low byte and

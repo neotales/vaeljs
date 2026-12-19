@@ -1661,9 +1661,7 @@ pub(crate) struct V8CloneIntrinsics {
 /// global `BigInt` constructor. Returns a struct with `None` if any
 /// step is unavailable (the preflight then fails closed for boxed
 /// BigInts).
-fn capture_v8_clone_intrinsics<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-) -> V8CloneIntrinsics {
+fn capture_v8_clone_intrinsics<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> V8CloneIntrinsics {
     let bigint_value_of = (|| {
         let global = scope.get_current_context().global(scope);
         let key = v8::String::new(scope, "BigInt")?;
@@ -9169,6 +9167,10 @@ deno_core::extension!(
         crate::npm_cjs::op_npm_cjs_allow_facade,
         crate::npm_cjs::op_npm_cjs_prepare_require_esm,
         crate::npm_cjs::op_npm_cjs_finish_require_esm,
+        crate::npm_cjs::op_npm_cjs_eval_function,
+        crate::npm_cjs::op_npm_cjs_evict_authorized,
+        crate::npm_cjs::op_npm_cjs_is_trusted_local_caller,
+        op_node_module_strip_types,
     ],
     options = { allow_native: bool },
     state = |state, options| {
@@ -10093,16 +10095,33 @@ const HTTP2_EXPORTS: &[FastStaticString] = &[
 
 const MODULE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("Module"),
+    ascii_str!("SourceMap"),
     ascii_str!("_cache"),
     ascii_str!("_extensions"),
     ascii_str!("_findPath"),
+    ascii_str!("_initPaths"),
+    ascii_str!("_load"),
     ascii_str!("_nodeModulePaths"),
+    ascii_str!("_pathCache"),
+    ascii_str!("_preloadModules"),
     ascii_str!("_resolveFilename"),
+    ascii_str!("_resolveLookupPaths"),
     ascii_str!("builtinModules"),
+    ascii_str!("constants"),
     ascii_str!("createRequire"),
+    ascii_str!("enableCompileCache"),
     ascii_str!("findPackageJSON"),
+    ascii_str!("findSourceMap"),
+    ascii_str!("flushCompileCache"),
+    ascii_str!("getCompileCacheDir"),
+    ascii_str!("getSourceMapsSupport"),
     ascii_str!("globalPaths"),
     ascii_str!("isBuiltin"),
+    ascii_str!("register"),
+    ascii_str!("registerHooks"),
+    ascii_str!("runMain"),
+    ascii_str!("setSourceMapsSupport"),
+    ascii_str!("stripTypeScriptTypes"),
     ascii_str!("syncBuiltinESMExports"),
     ascii_str!("wrap"),
     ascii_str!("wrapper"),
@@ -11306,6 +11325,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 globalThis.Vael, {{ __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true }}),
         v8Heap: ops.op_node_v8_heap,
         vmCheck: ops.op_node_vm_check,
+        stripTypeScriptTypes: (code, sourceUrl) => ops.op_node_module_strip_types(code, sourceUrl),
         vmRun: ops.op_node_vm_run,
         vmCompileFunction: ops.op_node_vm_compile_function,
         vmCall: ops.op_node_vm_call,
@@ -11907,6 +11927,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         host.ffiRefCallbackCheck = ops.op_node_ffi_callback_check;
         host.ffiRefCallback = ops.op_node_ffi_callback_ref;
         host.ffiUnrefCallback = ops.op_node_ffi_callback_unref;
+        host.ffiCharSigned = {char_signed};
     }}
     Object.setPrototypeOf(host, null);
     // Keep optional extension points own and inert; consumers capture these
@@ -11989,7 +12010,17 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 quic_enabled = cfg!(all(
                     feature = "node-quic",
                     not(target_arch = "wasm32")
-                ))
+                )),
+                char_signed = {
+                    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+                    {
+                        !vaeljs_ffi::types::CHAR_UNSIGNED
+                    }
+                    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+                    {
+                        true
+                    }
+                }
             )
             .into_boxed_str(),
         )
@@ -12012,9 +12043,30 @@ pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
         for &(spec, export_names) in MODULE_SPECS {
             let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
             let get_expr = format!("_get({})", crate::builtins::js_string(spec));
-            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            let mut body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            // C4 bypass (R3): `node:module`'s ESM `_cache` binding must
+            // stay permanently bound to an inert null-prototype object.
+            // Snapshotting `Module._cache` (or re-syncing it through
+            // `syncBuiltinESMExports()` from a trusted local caller)
+            // would leak the trusted local cache view — records carry
+            // each module's bound `require` — to untrusted `npm://` /
+            // `node:vm` importers. Only the guarded `Module._cache`
+            // getter (see `npm_cjs.js`) may expose that view, and only
+            // to trusted local callers. Strip the `_cache` sync
+            // assignment so the binding is never re-set.
+            if spec == "node:module"
+                && let Some(index) = names.iter().position(|name| *name == "_cache")
+            {
+                let key = crate::builtins::js_string("_cache");
+                body = body
+                    .replace(
+                        &format!("let _e{index} = __vael_get_own(m, {key});"),
+                        &format!("let _e{index} = {{ __proto__: null }};"),
+                    )
+                    .replace(&format!("_e{index} = __vael_get_own(m, {key});"), "");
+            }
             let full =
-                format!("import {{ _get, _getOwn as __vael_get_own }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
+                format!("import {{ _get, _getOwn as __vael_get_own, _registerSync as __vael_register_sync }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
             out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);
         }
         out
@@ -12221,7 +12273,7 @@ pub(crate) fn install(
         crate::npm_cjs::install_runtime(js)?;
     }
 
-    static REGISTRY_CODE: &str = "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nconst _getOwn = __vael_get_own;\nexport { _get, _getOwn };\n";
+    static REGISTRY_CODE: &str = "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nconst _getOwn = __vael_get_own;\nconst __vaelSyncers = globalThis.__vaelNativeNodeModules.__vaelBuiltinSyncers;\nconst _defineProp = Object.defineProperty;\nconst _registerSync = (fn) => { if (__vaelSyncers) _defineProp(__vaelSyncers, __vaelSyncers.length, { __proto__: null, value: fn, writable: true, enumerable: true, configurable: true }); };\nexport { _get, _getOwn, _registerSync };\n";
     let mut register_result = crate::runtime::register_native_esm_module(
         js,
         NODE_INTERNAL_REGISTRY_SPECIFIER,
@@ -12399,6 +12451,33 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|&canonical| canonical == specifier)
+}
+
+/// `node:module` `stripTypeScriptTypes` backend (NMOD-09): erases types
+/// with the shared stripper, mapping failures onto Node's error codes.
+#[op2]
+#[string]
+pub(crate) fn op_node_module_strip_types(
+    #[string] code: String,
+    #[string] source_url: String,
+) -> Result<String, NodeOpError> {
+    let url = deno_core::url::Url::parse(&source_url)
+        .unwrap_or_else(|_| deno_core::url::Url::parse("file:///strip.ts").expect("static URL"));
+    crate::typescript::strip(&url, code.clone()).map_err(|message| {
+        if message.contains("Unsupported syntax") {
+            NodeOpError::new(
+                "SyntaxError",
+                Some("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
+                message,
+            )
+        } else {
+            NodeOpError::new(
+                "SyntaxError",
+                Some("ERR_INVALID_TYPESCRIPT_SYNTAX"),
+                message,
+            )
+        }
+    })
 }
 
 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]

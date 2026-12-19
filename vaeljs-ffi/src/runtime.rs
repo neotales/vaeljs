@@ -2,8 +2,10 @@
 //! callback ownership.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
+use std::rc::Rc;
 
 use libffi::middle::{Arg, Cif, CodePtr, Ret};
 
@@ -11,12 +13,21 @@ use crate::callback::{CallbackHandler, CallbackRegistry, RetBuf};
 use crate::error::{FfiError, Result};
 use crate::library::LibraryRegistry;
 use crate::memory;
-use crate::types::{FfiArg, FfiSignature, FfiType, FfiValue};
+use crate::types::{CHAR_UNSIGNED, FfiArg, FfiSignature, FfiType, FfiValue};
+
+/// Maximum distinct signatures kept in the prepared-CIF cache. The cache
+/// is cleared wholesale when full, so a workload with more live
+/// signatures simply re-prepares (NFFI-11).
+const MAX_CACHED_CIFS: usize = 512;
 
 /// Combined native FFI state owned by one JavaScript isolate.
 pub struct FfiRuntime {
     libraries: RefCell<LibraryRegistry>,
     callbacks: RefCell<CallbackRegistry>,
+    /// Prepared libffi CIFs keyed by signature, shared by every call with
+    /// that signature instead of re-running `ffi_prep_cif` per call
+    /// (NFFI-11).
+    cif_cache: RefCell<HashMap<FfiSignature, Rc<Cif>>>,
     /// Number of native calls currently on the stack. Libraries closed while
     /// nonzero are unloaded only after the outermost call returns.
     call_depth: std::cell::Cell<usize>,
@@ -41,6 +52,7 @@ impl FfiRuntime {
         Self {
             libraries: RefCell::new(LibraryRegistry::new()),
             callbacks: RefCell::new(CallbackRegistry::new()),
+            cif_cache: RefCell::new(HashMap::new()),
             call_depth: std::cell::Cell::new(0),
             allow,
         }
@@ -68,14 +80,38 @@ impl FfiRuntime {
     }
 
     /// Opens a library through the bounded registry.
+    ///
+    /// `dlopen` (library constructors) runs outside every `RefCell`
+    /// borrow: a constructor may invoke a retained JS closure, which may
+    /// re-enter FFI ops; holding the libraries borrow across it would
+    /// panic inside foreign frames (NFFI-01).
     pub fn open(&self, path: Option<&str>) -> Result<u64> {
         self.check_access()?;
-        self.libraries.borrow_mut().open(path)
+        if self.libraries.borrow().len() >= crate::MAX_OPEN_LIBRARIES {
+            return Err(FfiError::TooManyLibraries);
+        }
+        let library = LibraryRegistry::load(path)?;
+        // Two statements (H2): the `RefMut<LibraryRegistry>` temporary
+        // drops at the end of this statement, BEFORE `drop(library)`
+        // (dlclose) in the match below can re-enter FFI ops.
+        let inserted = self.libraries.borrow_mut().insert_new(library);
+        match inserted {
+            Ok(handle) => Ok(handle),
+            Err((error, library)) => {
+                drop(library);
+                Err(error)
+            }
+        }
     }
 
     /// Closes a library and invalidates every callback owned by it. Returns
     /// the code pointers that were unregistered so the engine can release its
     /// event-loop keepalive.
+    ///
+    /// Ordering (NFFI-02): callbacks are invalidated *before* the library
+    /// is unloaded, and `dlclose` runs outside every borrow (NFFI-01), so
+    /// a destructor that invokes a retained closure observes it as dead
+    /// and cannot panic a registry borrow.
     ///
     /// A close issued from inside a native call (for example from a callback
     /// running in a library being closed) is deferred: the handle becomes
@@ -84,8 +120,17 @@ impl FfiRuntime {
     pub fn close(&self, handle: u64) -> Result<Vec<u64>> {
         self.check_access()?;
         let deferred = self.call_depth.get() > 0;
-        self.libraries.borrow_mut().close(handle, deferred)?;
-        Ok(self.callbacks.borrow_mut().remove_by_owner(handle))
+        // Invalidate first: every owned callback is dead before any
+        // destructor runs.
+        let removed = self.callbacks.borrow_mut().remove_by_owner(handle);
+        let library = self.libraries.borrow_mut().take(handle)?;
+        if deferred {
+            self.libraries.borrow_mut().retire_or_return(library, true);
+        } else {
+            // `dlclose` here, with no borrow held.
+            drop(library);
+        }
+        Ok(removed)
     }
 
     /// Resolves a symbol through a library handle.
@@ -115,7 +160,10 @@ impl FfiRuntime {
         self.call_depth.set(self.call_depth.get().saturating_sub(1));
         if self.call_depth.get() == 0 {
             // Drop libraries whose `close()` was deferred by a callback.
-            self.libraries.borrow_mut().flush_retired();
+            // Take them out under a short borrow and `dlclose` outside it:
+            // destructors may re-enter JS (NFFI-01).
+            let retired = self.libraries.borrow_mut().take_retired();
+            drop(retired);
         }
         outcome
     }
@@ -144,12 +192,14 @@ impl FfiRuntime {
             )));
         }
 
-        let cif = Cif::try_new(signature.ffi_argument_types(), signature.ffi_return_type())
-            .map_err(|error| FfiError::CallFailed(format!("libffi: {error:?}")))?;
+        let cif = self.cached_cif(signature)?;
 
         // Every argument is stored in 16-byte aligned scratch memory. The
-        // vector never grows after the pointers below are taken.
-        let mut storage = vec![ArgStorage::default(); arguments.len()];
+        // vector never grows after the pointers below are taken. The
+        // buffer comes from a per-thread pool so the hot path does not
+        // allocate per call (NFFI-11); nested calls check out distinct
+        // buffers re-entrantly.
+        let mut storage = checkout_arg_storage(arguments.len());
         let mut cstrings: Vec<CString> = Vec::new();
         for (index, (ty, argument)) in signature.arguments.iter().zip(arguments).enumerate() {
             let ty = *ty;
@@ -192,6 +242,12 @@ impl FfiRuntime {
                 }
                 FfiType::Bool => {
                     let value = expect_bool(argument, index)?;
+                    // SAFETY: see above.
+                    unsafe { ptr::write_unaligned(storage[index].0.as_mut_ptr(), value) };
+                }
+                FfiType::Char if CHAR_UNSIGNED => {
+                    let value = expect_u64(argument, index)?;
+                    let value = u8::try_from(value).map_err(|_| out_of_range(index, ty))?;
                     // SAFETY: see above.
                     unsafe { ptr::write_unaligned(storage[index].0.as_mut_ptr(), value) };
                 }
@@ -285,7 +341,27 @@ impl FfiRuntime {
         // unsafe; all argument storage is correctly typed above.
         unsafe { cif.call_return_into(code, &arguments, return_pointer) };
 
-        Ok(read_return(signature.return_type, &return_buf))
+        let outcome = read_return(signature.return_type, &return_buf);
+        checkin_arg_storage(storage);
+        Ok(outcome)
+    }
+
+    /// Returns the prepared CIF for `signature`, building and caching it
+    /// on first use (NFFI-11).
+    fn cached_cif(&self, signature: &FfiSignature) -> Result<Rc<Cif>> {
+        if let Some(cif) = self.cif_cache.borrow().get(signature) {
+            return Ok(Rc::clone(cif));
+        }
+        let cif = Rc::new(
+            Cif::try_new(signature.ffi_argument_types(), signature.ffi_return_type())
+                .map_err(|error| FfiError::CallFailed(format!("libffi: {error:?}")))?,
+        );
+        let mut cache = self.cif_cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_CIFS {
+            cache.clear();
+        }
+        cache.insert(signature.clone(), Rc::clone(&cif));
+        Ok(cif)
     }
 
     /// Reads one scalar value from `pointer + offset`.
@@ -303,6 +379,9 @@ impl FfiRuntime {
             | FfiType::Function
             | FfiType::String => FfiValue::Pointer(memory::read_pointer(pointer, offset)?),
             FfiType::Bool => FfiValue::Bool(memory::read_u8(pointer, offset)? != 0),
+            FfiType::Char if CHAR_UNSIGNED => {
+                FfiValue::U64(u64::from(memory::read_u8(pointer, offset)?))
+            }
             FfiType::Char | FfiType::Int8 => {
                 FfiValue::I64(i64::from(memory::read_i8(pointer, offset)?))
             }
@@ -348,6 +427,14 @@ impl FfiRuntime {
                     || matches!(value, FfiValue::I64(v) if v != 0)
                     || matches!(value, FfiValue::U64(v) if v != 0);
                 memory::write_u8(pointer, offset, u8::from(value))
+            }
+            FfiType::Char if CHAR_UNSIGNED => {
+                let value = expect_value_u64(value, ty)?;
+                memory::write_u8(
+                    pointer,
+                    offset,
+                    u8::try_from(value).map_err(|_| write_out_of_range(ty))?,
+                )
             }
             FfiType::Char | FfiType::Int8 => {
                 let value = expect_value_i64(value, ty)?;
@@ -501,6 +588,32 @@ impl FfiRuntime {
 #[derive(Clone, Copy, Default)]
 struct ArgStorage([u8; 16]);
 
+thread_local! {
+    /// Per-thread pool of argument scratch buffers. A stack (not a single
+    /// slot) so a callback that re-enters FFI checks out a *different*
+    /// buffer while the outer call's buffer is still live (NFFI-11).
+    static ARG_STORAGE_POOL: RefCell<Vec<Vec<ArgStorage>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn checkout_arg_storage(count: usize) -> Vec<ArgStorage> {
+    let mut storage = ARG_STORAGE_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    storage.clear();
+    storage.resize(count, ArgStorage::default());
+    storage
+}
+
+fn checkin_arg_storage(mut storage: Vec<ArgStorage>) {
+    storage.clear();
+    ARG_STORAGE_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(storage);
+        }
+    });
+}
+
 /// Largest integer exactly representable as a JavaScript `number` (2^53 - 1).
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
@@ -619,6 +732,10 @@ fn read_return(ty: FfiType, buffer: &RetBuf) -> FfiValue {
         FfiType::Bool => {
             // SAFETY: libffi wrote one byte.
             FfiValue::Bool(unsafe { *pointer } != 0)
+        }
+        FfiType::Char if CHAR_UNSIGNED => {
+            // SAFETY: libffi wrote one byte.
+            FfiValue::U64(u64::from(unsafe { *pointer }))
         }
         FfiType::Char | FfiType::Int8 => {
             // SAFETY: libffi wrote one byte.

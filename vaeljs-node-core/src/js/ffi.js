@@ -26,14 +26,48 @@
             const hostFfiUnrefCallback = host.ffiUnrefCallback;
 
             // Captured at bootstrap so later prototype mutation cannot change
-            // validation behaviour.
-            const bootBufferIsBuffer = Buffer.isBuffer;
-            const bootArrayJoin = fnCallBind(Array.prototype.join);
-            const bootArraySplice = fnCallBind(Array.prototype.splice);
+            // validation behaviour. This group evaluates lazily (first
+            // `node:ffi` import), possibly after user code ran, so the
+            // captures must come from the eager core factory deps, never
+            // from live properties read here (NFFI-04).
+            const bootBufferIsBuffer = typeof _bootBufferIsBuffer === "function"
+                ? _bootBufferIsBuffer
+                : Buffer.isBuffer;
+            const bootArrayJoin = bootProtos.arrayJoinIntrinsic;
+            const bootArraySplice = bootProtos.arraySpliceIntrinsic;
+            const ffiCharSigned = host.ffiCharSigned !== false;
 
             // A WeakMap keeps `Object.getOwnPropertyNames(library)` limited to
             // the two documented properties (`path` and `symbols`).
             const libraryState = new makeWeakMap();
+            // H4: the finalizer is registered on `state` (not on the
+            // `DynamicLibrary` wrapper) with `state` as the unregister
+            // token. `state` is kept alive only by the WeakMap entry
+            // for the library and by each callable closure
+            // (`createCallable(..., state)`); there is deliberately NO
+            // strong handle -> state map. When the library AND every
+            // extracted callable become unreachable, `state` is
+            // collected and the finalizer receives the handle and
+            // closes it cleanly (NFFI-09).
+            let dynamicLibraryFinalizer = null;
+            function registerLibraryFinalizer(state, handle) {
+                if (typeof NativeFinalizationRegistry !== "function"
+                    || typeof finalizationRegister !== "function") {
+                    return;
+                }
+                if (dynamicLibraryFinalizer === null) {
+                    dynamicLibraryFinalizer = new NativeFinalizationRegistry(
+                        (closedHandle) => {
+                            try {
+                                hostFfiClose(closedHandle);
+                            } catch (_err) {
+                                // Already closed natively; nothing to do.
+                            }
+                        },
+                    );
+                }
+                finalizationRegister(dynamicLibraryFinalizer, state, handle, state);
+            }
             const MAX_FFI_BYTES = 64 * 1024 * 1024;
 
             const canonicalTypes = objectCreate(null);
@@ -41,7 +75,7 @@
             const registerType = (name) => {
                 canonicalTypes[name] = name;
             };
-            for (const name of [
+            const ffiTypeNames = [
                 "void",
                 "pointer",
                 "buffer",
@@ -62,8 +96,9 @@
                 "uint64",
                 "float32",
                 "float64",
-            ]) {
-                registerType(name);
+            ];
+            for (let typeIndex = 0; typeIndex < ffiTypeNames.length; typeIndex++) {
+                registerType(ffiTypeNames[typeIndex]);
             }
             aliasTypes.ptr = "pointer";
             aliasTypes.str = "string";
@@ -301,19 +336,29 @@
                     }
                     return value;
                 }
-                if (typeof value === "string") return value;
+                // Strings are NOT accepted for pointer-like arguments:
+                // the backend cannot pass them as pointers (the `string`
+                // type is the way to pass a C string). Validation here
+                // matches the backend instead of accepting then failing
+                // downstream (NFFI-06).
                 if (isMemorySource(value)) return getRawPointer(value);
                 throw invalidArgType(
                     name,
-                    "a buffer, an ArrayBuffer, a string, or a bigint",
+                    "a buffer, an ArrayBuffer, or a bigint",
                     value,
                 );
             }
 
             function convertArgument(type, value, index) {
                 switch (type) {
-                    case "int8":
                     case "char":
+                        // Plain C `char` signedness is platform-defined
+                        // (unsigned on Linux AArch64/ARM/RISC-V): the host
+                        // reports it and the range follows (NFFI-05).
+                        return ffiCharSigned
+                            ? validateIntegerValue(value, -128, 127, "an int8")
+                            : validateIntegerValue(value, 0, 255, "a uint8");
+                    case "int8":
                         return validateIntegerValue(value, -128, 127, "an int8");
                     case "uint8":
                         return validateIntegerValue(value, 0, 255, "a uint8");
@@ -371,6 +416,17 @@
 
             function createCallable(pointer, parsed, name, state) {
                 const argumentCount = parsed.arguments.length;
+                // One reusable descriptor for every prepared element: the
+                // null-prototype object is mutated per index instead of
+                // allocating a fresh descriptor per argument per call
+                // (NFFI-12). `Object.defineProperty` reads it synchronously,
+                // so reuse on this single thread is sound, and defining
+                // own data properties still defeats any
+                // `Object.prototype[i]` setter.
+                const preparedDescriptor = objectCreate(null);
+                preparedDescriptor.writable = true;
+                preparedDescriptor.enumerable = true;
+                preparedDescriptor.configurable = true;
                 const invoke = {
                     invoke(...args) {
                         if (state.closed) throw libraryClosed();
@@ -381,11 +437,12 @@
                         }
                         const prepared = new Array(argumentCount);
                         for (let i = 0; i < argumentCount; i++) {
-                            defineDataProp(
-                                prepared,
+                            preparedDescriptor.value = convertArgument(
+                                parsed.arguments[i],
+                                args[i],
                                 i,
-                                convertArgument(parsed.arguments[i], args[i], i),
                             );
+                            objectDefineProperty(prepared, i, preparedDescriptor);
                         }
                         return hostFfiCall(
                             pointer,
@@ -459,6 +516,7 @@
                 };
                 objectDefineProperty(this, "symbols", symbolsDescriptor);
                 weakMapSet(libraryState, this, state);
+                registerLibraryFinalizer(state, handle);
             }
 
             const libraryPrototype = DynamicLibrary.prototype;
@@ -478,12 +536,25 @@
                     throw invalidArgType("this", "a DynamicLibrary", this);
                 }
                 if (state.closed) throw libraryClosed();
-                hostFfiClose(state.handle);
+                // Mark closed BEFORE unloading (NFFI-02): while `dlclose`
+                // runs destructors, re-entrant JS must already observe
+                // the library as closed. The native side invalidates
+                // owned callbacks before its own `dlclose` as well.
                 state.closed = true;
-                state.symbols = objectCreate(null);
-                state.functions = objectCreate(null);
-                state.signatures = objectCreate(null);
-                state.callbacks.length = 0;
+                if (dynamicLibraryFinalizer !== null
+                    && typeof finalizationUnregister === "function") {
+                    try {
+                        finalizationUnregister(dynamicLibraryFinalizer, state);
+                    } catch (_err) {}
+                }
+                try {
+                    hostFfiClose(state.handle);
+                } finally {
+                    state.symbols = objectCreate(null);
+                    state.functions = objectCreate(null);
+                    state.signatures = objectCreate(null);
+                    state.callbacks.length = 0;
+                }
                 return undefined;
             }
 
@@ -612,7 +683,14 @@
                 hostFfiUnregisterCallback(value);
                 for (let i = 0; i < state.callbacks.length; i++) {
                     if (state.callbacks[i] === value) {
-                        bootArraySplice(state.callbacks, i, 1);
+                        // Swap-pop (M3): move the last element into the
+                        // gap and shrink, via an own data property --
+                        // zero `Array[Symbol.species]` dispatch.
+                        const lastIndex = state.callbacks.length - 1;
+                        if (i !== lastIndex) {
+                            defineDataProp(state.callbacks, i, state.callbacks[lastIndex]);
+                        }
+                        state.callbacks.length -= 1;
                         break;
                     }
                 }
@@ -642,6 +720,12 @@
                 return undefined;
             }
 
+            // Boot-captured prototype methods for the dlopen/dlclose/
+            // dlsym facades (M3): dispatch never reads mutable
+            // `handle.close()` / `handle.getSymbol()` properties.
+            const dynamicLibraryClose = close;
+            const dynamicLibraryGetSymbol = getSymbol;
+            const dynamicLibraryGetFunctions = getFunctions;
             nonEnumerable(libraryPrototype, "close", close);
             nonEnumerable(libraryPrototype, Symbol.dispose, close);
             nonEnumerable(libraryPrototype, "getSymbol", getSymbol);
@@ -818,7 +902,12 @@
 
             function exportArrayBuffer(source, data, len) {
                 checkAccess();
-                if (!isRealArrayBuffer(source)) {
+                // `isRealArrayBuffer` also accepts SharedArrayBuffer;
+                // exporting one through a plain ArrayBuffer view is not
+                // supported, so reject it with the typed error instead of
+                // an internal receiver TypeError (NFFI-07).
+                if (!isRealArrayBuffer(source)
+                    || (typeof isSharedArrayBuffer === "function" && isSharedArrayBuffer(source))) {
                     throw invalidArgType("arrayBuffer", "an ArrayBuffer", source);
                 }
                 validatePointerArgument("data", data);
@@ -886,30 +975,30 @@
                         const functions =
                             definitions === undefined
                                 ? objectFreeze(objectCreate(null))
-                                : lib.getFunctions(definitions);
+                                : reflectApplyIntrinsic(dynamicLibraryGetFunctions, lib, [definitions]);
                         return {
                             lib,
                             functions,
                             [Symbol.dispose]() {
-                                lib.close();
+                                reflectApplyIntrinsic(dynamicLibraryClose, lib, []);
                             },
                         };
                     } catch (error) {
-                        lib.close();
+                        reflectApplyIntrinsic(dynamicLibraryClose, lib, []);
                         throw error;
                     }
                 },
                 dlclose(handle) {
-                    if (!(handle instanceof DynamicLibrary)) {
+                    if (weakMapGet(libraryState, handle) === undefined) {
                         throw invalidArgType("handle", "a DynamicLibrary", handle);
                     }
-                    handle.close();
+                    reflectApplyIntrinsic(dynamicLibraryClose, handle, []);
                 },
                 dlsym(handle, symbol) {
-                    if (!(handle instanceof DynamicLibrary)) {
+                    if (weakMapGet(libraryState, handle) === undefined) {
                         throw invalidArgType("handle", "a DynamicLibrary", handle);
                     }
-                    return handle.getSymbol(symbol);
+                    return reflectApplyIntrinsic(dynamicLibraryGetSymbol, handle, [symbol]);
                 },
                 exportArrayBuffer,
                 exportArrayBufferView,

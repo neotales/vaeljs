@@ -228,7 +228,13 @@ test("node:module Module class, extensions, _findPath, _resolveFilename, and def
     assert.equal(Module.isBuiltin, isBuiltin);
     assert.equal(Module.createRequire, createRequire);
     assert.equal(Module.syncBuiltinESMExports, syncBuiltinESMExports);
-    assert.equal(Module._cache, moduleCache);
+    // Batch 7B-1 C4: named ESM `_cache` is intentionally an inert empty
+    // null-prototype object, distinct from the trusted-local-caller-gated
+    // `Module._cache` view.
+    assert.equal(typeof Module._cache, "object");
+    assert.equal(Object.getPrototypeOf(moduleCache), null);
+    assert.notEqual(Module._cache, moduleCache);
+    assert.deepEqual(Object.keys(moduleCache), []);
     assert.equal(Module._extensions, moduleExtensions);
     assert.equal(Module._findPath, moduleFindPath);
     assert.equal(Module._nodeModulePaths, moduleNodeModulePaths);

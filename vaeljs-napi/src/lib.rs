@@ -461,8 +461,13 @@ pub(crate) struct Env {
     closing: bool,
     owner_thread: std::thread::ThreadId,
     refs: std::collections::HashSet<*mut js_native_api::Reference>,
-    callbacks: Vec<NonNull<function::CallbackInfo>>,
-    externals: Vec<NonNull<js_native_api::ExternalWrapper>>,
+    /// Live callback trackers keyed by `CallbackInfo` address. Entries are
+    /// removed (and their boxes freed) by a V8 weak finalizer when the
+    /// owning function/template is collected; shutdown drains the rest.
+    callbacks: HashMap<usize, NonNull<function::CallbackTracker>>,
+    /// Live external trackers keyed by `ExternalWrapper` address; same
+    /// weak-finalizer reclamation as `callbacks`.
+    externals: HashMap<usize, NonNull<js_native_api::ExternalTracker>>,
     deferred: HashMap<usize, v8::Global<v8::PromiseResolver>>,
     /// Live `NapiAsyncContext` boxes, keyed by address, so teardown can drop
     /// their V8 globals before the isolate is disposed.
@@ -532,8 +537,8 @@ impl Env {
             closing: false,
             owner_thread: std::thread::current().id(),
             refs: Default::default(),
-            callbacks: Vec::new(),
-            externals: Vec::new(),
+            callbacks: HashMap::new(),
+            externals: HashMap::new(),
             deferred: HashMap::new(),
             async_contexts: Vec::new(),
             callback_scope_boxes: Vec::new(),
@@ -763,6 +768,8 @@ enum LoadError {
     InvalidPath,
     #[error("ERR_NATIVE_LOAD: the OS refused to open the native addon")]
     Open,
+    #[error("ERR_NATIVE_LOAD: too many distinct native addons are already loaded")]
+    TooManyImages,
     #[error("ERR_NATIVE_MODULE: invalid or missing Node-API registration")]
     Registration,
     #[error("ERR_NATIVE_ABI: addon requests a Node-API version above the prototype floor")]
@@ -812,6 +819,12 @@ static IMAGES: LazyLock<
     deno_core::parking_lot::Mutex<HashMap<ImageKey, std::sync::Arc<OnceLock<LoadedImage>>>>,
 > = LazyLock::new(Default::default);
 
+/// Maximum number of distinct addon images pinned for the process
+/// lifetime. Successful loads must stay mapped (constructors may have
+/// started threads), so the count is capped well before file-descriptor
+/// exhaustion instead of growing without bound (NMOD-20).
+const MAX_DISTINCT_IMAGES: usize = 128;
+
 fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -845,7 +858,16 @@ fn is_internal_script_name(name: &str) -> bool {
 /// Requiring a local frame closes deferred dispatch: `queueMicrotask`,
 /// `setTimeout`, and `process.nextTick` callbacks created in `npm://` or
 /// `node:vm` run with no `file://` frame in the stack.
-fn native_call_is_local(scope: &mut v8::PinScope<'_, '_>) -> bool {
+///
+/// Confined CommonJS bodies are compiled by the token-gated CJS runtime
+/// with a `ScriptOrigin` naming their canonical module id (a local path
+/// inside `local_cjs_root`, or an `npm://` URL), so their frames are
+/// neither eval frames nor `file://` scripts. A path frame counts as
+/// trusted only when it lies inside that root; `npm://` (and every other
+/// origin) still fails closed. Guest code cannot forge such a frame:
+/// `node:vm` scripts carry the reserved `vael-vm:` origin and
+/// `new Function` frames are eval frames, both rejected above.
+fn native_call_is_local(scope: &mut v8::PinScope<'_, '_>, local_cjs_root: Option<&Path>) -> bool {
     const MAX_FRAMES: usize = 64;
     let Some(trace) = v8::StackTrace::current_stack_trace(scope, MAX_FRAMES) else {
         return false;
@@ -878,12 +900,55 @@ fn native_call_is_local(scope: &mut v8::PinScope<'_, '_>) -> bool {
         if is_internal_script_name(name) {
             continue;
         }
-        if !name.starts_with("file://") {
-            return false;
+        if name.starts_with("file://") {
+            saw_trusted_local = true;
+            continue;
         }
-        saw_trusted_local = true;
+        // Confined-CJS origin: a canonical local path inside the root.
+        if local_cjs_root.is_some_and(|root| is_local_cjs_frame(name, root)) {
+            saw_trusted_local = true;
+            continue;
+        }
+        return false;
     }
     saw_trusted_local
+}
+
+/// Whether `name` (a compiled CJS body's script origin) is a local path
+/// inside `root`. Comparison is lexical: CJS origin names are canonical
+/// ids minted by the confined resolver, and the root is canonicalized at
+/// open. Windows verbatim prefixes are stripped on both sides so the
+/// `path_id` form (`C:\...`) matches a `\\?\C:\...` root.
+fn is_local_cjs_frame(name: &str, root: &Path) -> bool {
+    let strip = |text: &str| -> String {
+        match text.strip_prefix(r"\\?\") {
+            Some(rest)
+                if rest.len() >= 2
+                    && rest.as_bytes()[0].is_ascii_alphabetic()
+                    && rest.as_bytes()[1] == b':' =>
+            {
+                rest.to_owned()
+            }
+            _ => text.to_owned(),
+        }
+    };
+    let name = strip(name).replace('\\', "/");
+    // Canonicalize the root (L1): a relative (`.`) or symlinked root
+    // (`/var` -> `/private/var`) must match canonical CJS origin names.
+    let root_owned;
+    let root = match root.canonicalize() {
+        Ok(canonical) => {
+            root_owned = canonical;
+            root_owned.as_path()
+        }
+        Err(_) => root,
+    };
+    let root = strip(&root.to_string_lossy()).replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    name == root || name.starts_with(&format!("{root}/"))
 }
 
 /// Verifies `requested` is a local `.node` regular file inside the optional
@@ -1088,7 +1153,13 @@ fn image(addon: VerifiedAddon) -> Result<napi_addon_register_func, LoadError> {
         #[cfg(windows)]
         fingerprint,
     } = addon;
-    let entry = IMAGES.lock().entry(key).or_default().clone();
+    let entry = {
+        let mut images = IMAGES.lock();
+        if !images.contains_key(&key) && images.len() >= MAX_DISTINCT_IMAGES {
+            return Err(LoadError::TooManyImages);
+        }
+        images.entry(key.clone()).or_default().clone()
+    };
     let loaded = entry.get_or_init(|| {
         #[cfg(windows)]
         let init = {
@@ -1106,6 +1177,23 @@ fn image(addon: VerifiedAddon) -> Result<napi_addon_register_func, LoadError> {
             _held_open: true,
         }
     });
+    if matches!(loaded.init, Err(LoadError::Open | LoadError::InvalidPath)) {
+        // Pre-map failures only (H1): `dlopen` never mapped the library
+        // and `_file` was never leaked to the dynamic linker, so a
+        // transient failure (for example a missing dependency installed
+        // afterwards) must be retryable without restarting the process
+        // (NMOD-20). `Version` / `Registration` failures stay pinned:
+        // the library is already mapped and `_file`'s fd must stay open
+        // (preventing `/proc/self/fd/<fd>` reuse) and count toward
+        // `MAX_DISTINCT_IMAGES`. Successful images stay mapped too.
+        let mut images = IMAGES.lock();
+        if images
+            .get(&key)
+            .is_some_and(|existing| ptr::eq(existing.as_ref(), entry.as_ref()))
+        {
+            images.remove(&key);
+        }
+    }
     loaded.init
 }
 
@@ -1184,7 +1272,7 @@ fn op_vael_native_open<'s>(
     // Native loading is a local-file grant. Only a trusted local `file://`
     // frame may reach it: remote packages, `node:vm` scripts, eval, and
     // deferred callbacks that lost their local frame all fail closed.
-    if !native_call_is_local(scope) {
+    if !native_call_is_local(scope, local_cjs_root.as_deref()) {
         return Err(LoadError::Denied);
     }
     let addon = open_verified_addon(Path::new(filename), local_cjs_root.as_deref())?;
@@ -1356,11 +1444,13 @@ pub fn shutdown(runtime: &mut deno_core::JsRuntime) {
             while let Some(addr) = env.callback_scope_boxes.pop() {
                 drop(Box::from_raw(addr as *mut node_api::NapiCallbackScope));
             }
-            while let Some(callback) = env.callbacks.pop() {
-                drop(Box::from_raw(callback.as_ptr()));
+            for (_, tracker) in env.callbacks.drain() {
+                let tracker = Box::from_raw(tracker.as_ptr());
+                drop(Box::from_raw(tracker.info));
             }
-            while let Some(external) = env.externals.pop() {
-                drop(Box::from_raw(external.as_ptr()));
+            for (_, tracker) in env.externals.drain() {
+                let tracker = Box::from_raw(tracker.as_ptr());
+                drop(Box::from_raw(tracker.wrapper));
             }
             let context = env.context;
             drop(v8::Global::from_raw(env.isolate(), context));

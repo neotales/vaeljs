@@ -28,6 +28,11 @@
 // cjsHost.requireEsm(id) -> module namespace object
 //   Sync require() of an npm:// ESM file. Throws ERR_REQUIRE_ASYNC_MODULE when
 //   the module or a transitive ESM dependency has top-level await.
+// cjsHost.isTrustedLocalCaller(engineStack) -> boolean
+//   True only when the native caller is a trusted local script (a
+//   `file:` frame inside the local root, or a confined local CJS body).
+//   `npm://`, `node:vm`, eval, wasm, and unknown frames are confined and
+//   return false. Gates `Module._cache` (C4).
 // cjsHost.allowFacade(url) ->
 //   { allowed: boolean, dirname?: string }
 //   True only for an npm:// URL this isolate's loader minted as a CJS facade.
@@ -171,6 +176,51 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // maps scope -> the guest-facing scoped view.
     const cacheStores = objectCreate(null);
     const cacheViews = objectCreate(null);
+    // L3 (R3): trusted private map from public cache filename to the
+    // canonical id recorded at load time. Eviction reads/deletes from
+    // here only — never from the guest-mutable cache record — so a
+    // replaced record (including a Proxy whose
+    // `getOwnPropertyDescriptor` trap would run) cannot steer
+    // `evictAuthorized` into a cross-scope eviction.
+    const canonicalIds = objectCreate(null);
+    function takeCanonicalId(filename) {
+        if (!hasOwn(canonicalIds, filename)) return undefined;
+        const canonicalId = canonicalIds[filename];
+        delete canonicalIds[filename];
+        return typeof canonicalId === "string" ? canonicalId : undefined;
+    }
+    // Memoized resolve results keyed by (parentId, specifier) so a cached
+    // `require()` does not re-run host resolution (canonicalize + stat +
+    // ancestor package.json walk) on every hit (NMOD-02). Entries are
+    // revalidated against the JS cache stores on every use, and the whole
+    // memo is dropped whenever a cache entry is evicted, so deletion
+    // semantics (`delete require.cache[x]` reloads) are preserved.
+    let resolveMemo = objectCreate(null);
+    let resolveMemoSize = 0;
+    // Hard cap (C3): nonexistent-path probes must not grow the memo
+    // without bound. Cleared wholesale when full; entries re-resolve.
+    const MAX_RESOLVE_MEMO = 2048;
+    function invalidateResolveMemo() {
+        resolveMemo = objectCreate(null);
+        resolveMemoSize = 0;
+    }
+    function evictCacheEntry(filename, canonicalId) {
+        invalidateResolveMemo();
+        if (typeof cjsHost.evictAuthorized === "function") {
+            // L3 (R3): prune by the canonical id from the private
+            // `canonicalIds` map (`npm://...` for npm modules, whose
+            // public cache key is a virtual filename), falling back
+            // to the public filename for local records.
+            try {
+                applyIntrinsic(cjsHost.evictAuthorized, cjsHost, [canonicalId || filename]);
+            } catch (_err) {}
+            if (canonicalId && canonicalId !== filename) {
+                try {
+                    applyIntrinsic(cjsHost.evictAuthorized, cjsHost, [filename]);
+                } catch (_err) {}
+            }
+        }
+    }
     const MAX_REQUIRE_DEPTH = 64;
     let depth = 0;
     // QuickJS installs prepareStackTrace and stackTraceLimit as accessors on
@@ -675,7 +725,16 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         };
         handler.deleteProperty = function deleteProperty(target, prop) {
             if (typeof prop !== "string" || cacheKeyScope(prop) !== scope) return true;
-            if (hasOwn(target, prop)) delete target[prop];
+            if (hasOwn(target, prop)) {
+                // L3 (R3): the canonical id comes only from the
+                // private `canonicalIds` map recorded at load time.
+                // Never read it from `target[prop]`: a guest-replaced
+                // record (e.g. a Proxy) must not steer eviction or
+                // run its traps here.
+                const canonical = takeCanonicalId(prop);
+                delete target[prop];
+                evictCacheEntry(prop, canonical);
+            }
             return true;
         };
         handler.defineProperty = function defineProperty(target, prop, descriptor) {
@@ -757,7 +816,36 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 }
                 return { kind: "builtin", id: id, value: value };
             }
-            return cjsHost.resolveCjs(parentId, specifier);
+            const memoKey = parentId + "\u0000" + specifier;
+            if (hasOwn(resolveMemo, memoKey)) {
+                return resolveMemo[memoKey];
+            }
+            const resolved = cjsHost.resolveCjs(parentId, specifier);
+            if (
+                resolved
+                && typeof resolved.id === "string"
+                && (resolved.kind === "builtin"
+                    || resolved.kind === "cjs"
+                    || resolved.kind === "json"
+                    || resolved.kind === "esm"
+                    || resolved.kind === "native")
+            ) {
+                // Store a plain copy: the host DTO is a fresh object per
+                // call, but guest code must never mutate the memo entry
+                // through a returned reference shared across requires.
+                const entry = objectCreate(null);
+                entry.kind = resolved.kind;
+                entry.id = resolved.id;
+                if (typeof resolved.dirname === "string") entry.dirname = resolved.dirname;
+                if (resolveMemoSize >= MAX_RESOLVE_MEMO) {
+                    resolveMemo = objectCreate(null);
+                    resolveMemoSize = 0;
+                }
+                resolveMemo[memoKey] = entry;
+                resolveMemoSize += 1;
+                return entry;
+            }
+            return resolved;
         }
         function require(specifier) {
             if (typeof specifier !== "string") {
@@ -808,10 +896,52 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (!resolved || typeof resolved.id !== "string") {
                 throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned an invalid result");
             }
+            // Node preserves the requested builtin spelling ("fs" stays
+            // "fs", "node:fs" stays "node:fs") (NMOD-12).
+            if (resolved.kind === "builtin") return specifier;
             return publicFilename(resolved.id);
         };
         defineDataProp(require, "resolve", resolve);
-        defineDataProp(resolve, "paths", function paths() { return []; });
+        defineDataProp(resolve, "paths", function paths(request) {
+            if (typeof request !== "string") {
+                const received = request === null
+                    ? "null"
+                    : typeof request === "object"
+                        ? "an instance of Object"
+                        : `type ${typeof request} (${String(request)})`;
+                throw makeError(
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "request" argument must be of type string. Received ${received}`,
+                );
+            }
+            const canonical = startsWith(request, "node:") ? request : "node:" + request;
+            if (builtinModule(canonical) !== undefined) return null;
+            const parentDir = isRoot ? "/" : dirnameOf(parentId);
+            if (
+                startsWith(request, "./")
+                || startsWith(request, "../")
+                || request === "."
+                || request === ".."
+            ) {
+                return [publicFilename(parentDir)];
+            }
+            const lookup = [];
+            let cur = parentDir;
+            for (;;) {
+                const slash = mathMax(lastIndexOf(cur, "/"), lastIndexOf(cur, "\\"));
+                const base = slash === -1 ? cur : slice(cur, slash + 1);
+                if (base !== "node_modules") {
+                    const joined = slice(cur, -1) === "/" || slice(cur, -1) === "\\"
+                        ? cur + "node_modules"
+                        : cur + "/node_modules";
+                    lookup[lookup.length] = publicFilename(joined);
+                }
+                const parent = dirnameOf(cur);
+                if (parent === cur) break;
+                cur = parent;
+            }
+            return lookup;
+        });
         // A root sentinel has no package authority: it gets an empty cache and
         // never a view over modules loaded by a package instance.
         if (isRoot) {
@@ -840,6 +970,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         const parsed = jsonParse(stripBom(source));
         const entry = objectCreate(null);
         defineDataProp(entry, "exports", parsed);
+        canonicalIds[filename] = id;
         defineDataProp(entry, "id", filename);
         defineDataProp(entry, "filename", filename);
         defineDataProp(entry, "path", (filename === id && dirname) || dirnameOf(filename));
@@ -878,6 +1009,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         }
         const entry = objectCreate(null);
         defineDataProp(entry, "exports", undefined);
+        canonicalIds[filename] = id;
         defineDataProp(entry, "ns", null);
         defineDataProp(entry, "evaluating", true);
         defineDataProp(entry, "id", filename);
@@ -897,6 +1029,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             return value;
         } catch (err) {
             delete store[filename];
+            evictCacheEntry(filename, takeCanonicalId(filename));
             throw err;
         }
     }
@@ -922,6 +1055,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         const entryProto = typeof nodeModule === "function" && nodeModule.prototype ? nodeModule.prototype : null;
         const entry = objectCreate(entryProto);
         defineDataProp(entry, "exports", objectCreate(null));
+        canonicalIds[filename] = id;
         defineDataProp(entry, "id", filename);
         defineDataProp(entry, "filename", filename);
         defineDataProp(entry, "path", dir);
@@ -1002,12 +1136,18 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             return entry.exports;
         } catch (err) {
             delete store[filename];
+            evictCacheEntry(filename, takeCanonicalId(filename));
             throw err;
         } finally {
             depth -= 1;
         }
     }
 
+    // No gate-result cache (C3): on V8 `engineStack()` returns `" "`
+    // for every caller, so any cached entry would let an untrusted
+    // `npm://` / `node:vm` / `eval` caller reuse a trusted caller's
+    // allowance and bypass `cjsHost.canCreateRequire` completely.
+    // Always call the host gate cleanly on `createRequire()`.
     function gateOrThrow(filename) {
         const id = filenameToId(filename);
         const stack = engineStack();
@@ -1059,6 +1199,46 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     function runLocalCjsFile(id, dirname) {
         return loadCjs(id, dirname, null, null);
     }
+
+    // `Module._cache` reflects the local confined cache (NMOD-13): all
+    // local-root modules share the "local" scope, so for them
+    // `Module._cache === require.cache`. npm package instances keep
+    // isolated per-instance scopes and are intentionally not exposed
+    // here (a foreign record would lend out another instance's bound
+    // `require`).
+    //
+    // C4: the shared isolate-wide `Module` object must not leak that
+    // local-root cache (records carry each module's bound `require`
+    // and exports) to untrusted callers. `_cache` is therefore an
+    // accessor: trusted local callers (native stack provenance inside
+    // the local root) receive the local view, while confined
+    // `npm://` / `node:vm` / eval / remote callers receive a private
+    // empty object and can neither see local entries nor steal
+    // `.require` from them.
+    try {
+        const moduleCtor = builtinModule("node:module");
+        if (typeof moduleCtor === "function") {
+            const cacheDesc = objectCreate(null);
+            cacheDesc.enumerable = true;
+            cacheDesc.configurable = true;
+            cacheDesc.get = function _cache() {
+                let trusted = false;
+                if (typeof cjsHost.isTrustedLocalCaller === "function") {
+                    try {
+                        trusted = applyIntrinsic(
+                            cjsHost.isTrustedLocalCaller,
+                            cjsHost,
+                            [engineStack()],
+                        ) === true;
+                    } catch (_err) {
+                        trusted = false;
+                    }
+                }
+                return trusted ? cacheViewFor("local") : objectCreate(null);
+            };
+            objectDefineProperty(moduleCtor, "_cache", cacheDesc);
+        }
+    } catch (_err) {}
 
     return {
         requireNpm: requireNpm,

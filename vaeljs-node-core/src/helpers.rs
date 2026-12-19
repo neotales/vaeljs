@@ -399,6 +399,7 @@ macro_rules! lazy_group_factory {
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask, bootSetHas, reflectConstruct,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
+        _runBuiltinSync, _bootBufferIsBuffer, _getBuiltin,
         bootstrapConsole,
         bootstrapConsoleMethods,
         bootUrlHrefGet, bootUrlProtocolGet,
@@ -665,6 +666,24 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         }
     }
     objectFreeze(bootstrapConsoleMethods);
+    // Builtin ESM/CJS sync registry (NMOD-05): V8 facades register sync
+    // closures into this array via the internal registry module (which
+    // reaches it through `__vaelBuiltinSyncers` on the bootstrap root);
+    // Lite instead supplies `host._runBuiltinSync`. `module.syncBuiltin
+    // ESMExports` runs whichever mechanism the engine wired.
+    const builtinSyncers = [];
+    const runBuiltinSync = host !== null
+        && host !== undefined
+        && typeof host._runBuiltinSync === "function"
+        ? () => host._runBuiltinSync()
+        : () => {
+              // M1: bounded indexed loop over the live array (length
+              // captured first) -- zero `.slice()` / species dispatch.
+              const count = builtinSyncers.length;
+              for (let i = 0; i < count; i++) {
+                  builtinSyncers[i]();
+              }
+          };
     const coreDeps = objectFreeze({
         __proto__: null,
         bootstrapConsole,
@@ -704,6 +723,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView, bootQueueMicrotask, bootSetHas, reflectConstruct,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
         bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
+        _runBuiltinSync: runBuiltinSync,
+        _bootBufferIsBuffer: Buffer.isBuffer,
         Object: bootObjectFacade,
         Math: bootMathFacade,
         JSON: bootJsonFacade,
@@ -874,13 +895,30 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         writable: false,
     });
     objectDefineProperty(result, "__vaelSetCreateRequire", {
-        value: (fn) => { createRequireHook = fn; },
+        value: (fn) => {
+            createRequireHook = fn;
+            // The CJS runtime factory may have evaluated the
+            // `node:module` group before this hook was wired (its
+            // `Module._cache` install forces the lazy group); re-apply
+            // to the already-loaded module so `Module.createRequire`
+            // still becomes the confined loader.
+            const loadedModule = loadedModules["node:module"];
+            if (loadedModule !== undefined && loadedModule !== null) {
+                defineDataProp(loadedModule, "createRequire", fn);
+            }
+        },
         enumerable: false,
         configurable: true,
         writable: false,
     });
     objectDefineProperty(result, "__vaelSetWorkerHostInit", {
         value: (fn) => { workerHostInitHook = fn; },
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelBuiltinSyncers", {
+        value: builtinSyncers,
         enumerable: false,
         configurable: true,
         writable: false,
@@ -971,10 +1009,21 @@ const LAZY_GROUP_CONSTANTS_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
     r#"    const nativeDlopen = deps.nativeDlopen;
-    const fsMod = {
-        existsSync: (...a) => deps._getBuiltin("node:fs").existsSync(...a),
-        statSync: (...a) => deps._getBuiltin("node:fs").statSync(...a),
-    };"#,
+    // Capture node:fs once (NMOD-17): repeated `findPackageJSON` calls
+    // must not re-resolve the builtin through `_getBuiltin` per stat.
+    const fsMod = (() => {
+        let captured = null;
+        const get = () => {
+            if (captured === null) captured = deps._getBuiltin("node:fs");
+            return captured;
+        };
+        return {
+            existsSync: (...a) => get().existsSync(...a),
+            statSync: (...a) => get().statSync(...a),
+            mkdirSync: (...a) => get().mkdirSync(...a),
+            rmSync: (...a) => get().rmSync(...a),
+        };
+    })();"#,
     concat!(
         include_str!("js/module.js"),
         "\n    deps._applyModuleHook(moduleMod);"

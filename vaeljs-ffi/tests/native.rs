@@ -519,6 +519,43 @@ fn cstring_scan_of_a_zero_cap_is_rejected() {
 }
 
 #[test]
+fn callback_slots_are_reused_after_unregister() {
+    // NFFI-10: the retained cap must not be a cumulative lifetime cap.
+    // Registering/unregistering far beyond the old 4096 cumulative bound
+    // reuses the freed slot (same signature) and stays bounded.
+    use vaeljs_ffi::callback::CallbackRegistry;
+    let mut registry = CallbackRegistry::new();
+    let sig = || signature(&[], FfiType::Void);
+    for _ in 0..5000 {
+        let code = registry
+            .register(sig(), None, Box::new(|_| Ok(FfiValue::Void)))
+            .unwrap();
+        assert!(registry.unregister(code));
+    }
+    assert_eq!(registry.active_len(), 0);
+    assert_eq!(
+        registry.allocated_len(),
+        1,
+        "same-signature slots must be pooled, not retained forever"
+    );
+}
+
+#[test]
+fn char_reads_follow_platform_signedness() {
+    // NFFI-05: plain C `char` is unsigned on AAPCS64 Linux targets and
+    // signed elsewhere; a 0xC8 byte must read accordingly on this target.
+    let runtime = FfiRuntime::new(true);
+    let bytes = [200u8];
+    let pointer = bytes.as_ptr() as usize as u64;
+    let value = runtime.read_scalar(pointer, 0, FfiType::Char).unwrap();
+    if vaeljs_ffi::types::CHAR_UNSIGNED {
+        assert_eq!(value, FfiValue::U64(200));
+    } else {
+        assert_eq!(value, FfiValue::I64(-56));
+    }
+}
+
+#[test]
 fn uint64_scalar_writes_use_the_full_width() {
     let runtime = FfiRuntime::new(true);
     let mut bytes = [0u8; 8];

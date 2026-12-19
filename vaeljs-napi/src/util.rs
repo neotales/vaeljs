@@ -345,6 +345,51 @@ macro_rules! check_arg {
     };
 }
 
+/// Entry wrapper for pure scalar/type-query APIs that never execute
+/// JavaScript and never create V8 handles: no `CallbackScope`/`TryCatch`
+/// is allocated (NMOD-18). The pending-exception gate, last-error clear,
+/// owner-thread check, and `ffi_guard` are identical to [`napi_wrap`];
+/// bodies must stay free of JS execution and handle creation, or they
+/// belong in `napi_wrap!` instead.
+macro_rules! napi_wrap_bare {
+  ( $( # [ $attr:meta ] )* $vis:vis fn $name:ident ( $env:ident : *mut Env $( , $ident:ident : $ty:ty )* $(,)? ) -> napi_status $body:block ) => {
+    const _: () = $crate::export_manifest::$name;
+    $( # [ $attr ] )*
+    #[unsafe(no_mangle)]
+    pub(super) unsafe extern "C" fn $name ( $env : *mut Env , $( $ident : $ty ),* ) -> napi_status {
+      $crate::util::ffi_guard(|| {
+      let env_ptr = $env;
+      if env_ptr.is_null() {
+        return napi_invalid_arg;
+      }
+      // SAFETY: same owner-thread invariant as the scoped wrappers.
+      if unsafe { (*env_ptr).owner_thread } != std::thread::current().id() {
+        return napi_cannot_run_js;
+      }
+      if !$crate::util::napi_allows_pending_exception(stringify!($name))
+        && unsafe { (*env_ptr).last_exception.is_some() }
+      {
+        return $crate::util::napi_set_last_error(env_ptr, napi_pending_exception);
+      }
+      if !$crate::util::napi_preserves_last_error(stringify!($name)) {
+        $crate::util::napi_clear_last_error(env_ptr);
+      }
+
+      #[inline(always)]
+      fn inner ( $env : *mut Env , $( $ident : $ty ),* ) -> napi_status $body
+
+      let result = inner( env_ptr, $( $ident ),* );
+
+      if result != napi_ok {
+        return $crate::util::napi_set_last_error(env_ptr, result);
+      }
+
+      result
+      })
+    }
+  };
+}
+
 macro_rules! napi_wrap {
   ( $( # [ $attr:meta ] )* $vis:vis fn $name:ident $( < $( $x:lifetime ),* > )? ( $env:ident : & $( $lt:lifetime )? mut Env $( , $ident:ident : $ty:ty )* $(,)? ) -> napi_status $body:block ) => {
     const _: () = $crate::export_manifest::$name;

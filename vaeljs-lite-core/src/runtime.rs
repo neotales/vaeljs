@@ -6334,6 +6334,41 @@ mod tests {
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
+    fn bare_blocked_builtin_name_blocks_all_layers() {
+        // NMOD-22 (Lite mirror of the V8 test).
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-bare-fs.mjs",
+                r#"
+            import process from "node:process";
+            import { isBuiltin } from "node:module";
+            if (isBuiltin("fs") || isBuiltin("node:fs")) {
+                throw new Error("isBuiltin escaped the bare-name block");
+            }
+            if (process.getBuiltinModule("node:fs") !== undefined) {
+                throw new Error("getBuiltinModule escaped the bare-name block");
+            }
+            if (process.getBuiltinModule("fs") !== undefined) {
+                throw new Error("bare getBuiltinModule escaped the bare-name block");
+            }
+            let imported = false;
+            try { await import("node:fs"); imported = true; } catch {}
+            if (imported) throw new Error("node:fs is importable under a bare-name block");
+            let importedBare = false;
+            try { await import("fs"); importedBare = true; } catch {}
+            if (importedBare) throw new Error("fs is importable under a bare-name block");
+            if (typeof process.getBuiltinModule("node:path").join !== "function") {
+                throw new Error("allowed node:path is missing");
+            }
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
     fn blocked_builtin_parent_blocks_subpaths() {
         use super::{Runtime, RuntimeOptions};
         Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))

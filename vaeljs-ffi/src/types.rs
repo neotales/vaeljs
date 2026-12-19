@@ -4,6 +4,26 @@ use libffi::middle::Type;
 
 use crate::error::{FfiError, Result};
 
+/// Whether plain C `char` is unsigned on this target.
+///
+/// The AAPCS64 ABI (Linux/Android/FreeBSD AArch64, ARM, RISC-V) defines
+/// `char` as unsigned; x86-64 SysV, Windows, and macOS define it as
+/// signed. `char` arguments, returns, reads, and callback marshaling
+/// follow this (NFFI-05).
+pub const CHAR_UNSIGNED: bool = cfg!(all(
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd"
+    ),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
+));
+
 /// One C ABI type accepted by `node:ffi`.
 ///
 /// The canonical names are the 20 values exposed by the frozen `types` object
@@ -23,7 +43,7 @@ pub enum FfiType {
     Function,
     /// C `_Bool`/`bool` (one byte).
     Bool,
-    /// C `char` (signed on the platforms VaelJS supports).
+    /// C `char` (signedness is platform-defined; see [`CHAR_UNSIGNED`]).
     Char,
     /// NUL-terminated UTF-8 string argument.
     String,
@@ -152,15 +172,18 @@ impl FfiType {
     /// Returns whether the type is a signed integer.
     #[must_use]
     pub const fn is_signed_int(self) -> bool {
-        matches!(
-            self,
-            Self::Char | Self::Int8 | Self::Int16 | Self::Int32 | Self::Int64
-        )
+        if matches!(self, Self::Char) {
+            return !CHAR_UNSIGNED;
+        }
+        matches!(self, Self::Int8 | Self::Int16 | Self::Int32 | Self::Int64)
     }
 
     /// Returns whether the type is an unsigned integer.
     #[must_use]
     pub const fn is_unsigned_int(self) -> bool {
+        if matches!(self, Self::Char) {
+            return CHAR_UNSIGNED;
+        }
         matches!(
             self,
             Self::Bool | Self::Uint8 | Self::Uint16 | Self::Uint32 | Self::Uint64
@@ -191,7 +214,13 @@ impl FfiType {
                 Type::pointer()
             }
             Self::Bool => Type::u8(),
-            Self::Char => Type::i8(),
+            Self::Char => {
+                if CHAR_UNSIGNED {
+                    Type::u8()
+                } else {
+                    Type::i8()
+                }
+            }
             Self::Float | Self::Float32 => Type::f32(),
             Self::Double | Self::Float64 => Type::f64(),
             Self::Int8 => Type::i8(),
@@ -207,7 +236,7 @@ impl FfiType {
 }
 
 /// A parsed `FfiSignature`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FfiSignature {
     /// Argument types in order. `void` is not allowed here.
     pub arguments: Vec<FfiType>,
@@ -309,5 +338,22 @@ impl FfiArg {
             Self::Pointer(value) => Some(*value),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_signedness_is_consistent_between_views() {
+        // L2: `is_unsigned_int(Char)` must mirror `CHAR_UNSIGNED`,
+        // exactly complementary to `is_signed_int(Char)`.
+        assert_eq!(FfiType::Char.is_unsigned_int(), CHAR_UNSIGNED);
+        assert_eq!(FfiType::Char.is_signed_int(), !CHAR_UNSIGNED);
+        assert_ne!(
+            FfiType::Char.is_signed_int(),
+            FfiType::Char.is_unsigned_int()
+        );
     }
 }

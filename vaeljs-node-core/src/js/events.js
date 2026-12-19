@@ -2321,9 +2321,12 @@
         if (mod === null || typeof mod !== "object" || typeof filename !== "string") {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires a module object and local filename");
         }
-        if (flags !== undefined) {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "dlopen flags are unsupported");
+        if (flags !== undefined && typeof flags !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen flags must be a number");
         }
+        // Numeric flags are accepted (Node parity) but not honored:
+        // VaelJS always loads with RTLD_NOW semantics through its
+        // verified-image loader (NMOD-14).
         const exports = mod.exports;
         if (exports === null || typeof exports !== "object") {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires module.exports to be an object");

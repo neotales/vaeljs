@@ -9,7 +9,11 @@
  * runs native initialization code and calling an arbitrary address can violate
  * memory safety. VaelJS bounds open libraries (64), active callbacks (256),
  * and byte transfers (64 MiB) and rejects null pointers, but it cannot prove
- * that a non-null pointer refers to a live allocation.
+ * that a non-null pointer refers to a live allocation. Unregistered callback
+ * slots are pooled per signature for reuse, so lifetime registration count
+ * alone does not exhaust the active-callback cap. A `DynamicLibrary` that
+ * becomes unreachable is closed by a finalizer when collected; explicitly
+ * closing is still preferred for deterministic unloading.
  *
  * Errors carry `error.code`:
  *
@@ -68,6 +72,26 @@ declare module "node:ffi" {
     | "float64";
 
   /**
+   * Short aliases accepted by the runtime (`ptr` for `pointer`, `i32` for
+   * `int32`, …) in addition to the canonical [`FfiType`] names.
+   *
+   * @since 0.0.0-alpha.24
+   */
+  export type FfiTypeAlias =
+    | "ptr"
+    | "str"
+    | "i8"
+    | "u8"
+    | "i16"
+    | "u16"
+    | "i32"
+    | "u32"
+    | "i64"
+    | "u64"
+    | "f32"
+    | "f64";
+
+  /**
    * A function signature. `return` defaults to `"void"` when omitted.
    *
    * `void` is not a valid argument type; use an empty `arguments` array for a
@@ -80,8 +104,8 @@ declare module "node:ffi" {
    * @since 0.0.0-alpha.17
    */
   export interface FfiSignature {
-    readonly arguments: readonly FfiType[];
-    readonly return?: FfiType;
+    readonly arguments: readonly (FfiType | FfiTypeAlias)[];
+    readonly return?: FfiType | FfiTypeAlias;
   }
 
   /**
@@ -734,7 +758,7 @@ declare module "node:ffi" {
    * ```
    * @since 0.0.0-alpha.17
    */
-  export function getCurrentEventLoop(): bigint;
+  export function getCurrentEventLoop(): never;
 
   /**
    * Shared-library suffix for the current platform: `"dll"`, `"dylib"`, or `"so"`.

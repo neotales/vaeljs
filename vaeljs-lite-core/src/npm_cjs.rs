@@ -26,6 +26,8 @@ use vaeljs_npm::{NpmCjsTarget, NpmResolvedFile};
 use crate::npm_loader::NpmLoader;
 
 pub(crate) const RUNTIME_SPECIFIER: &str = NPM_CJS_RUNTIME_SPECIFIER;
+/// Backstop bound on remembered authorized ids (NMOD-21).
+const MAX_AUTHORIZED_IDS: usize = 16384;
 
 #[cfg(feature = "npm")]
 const REQUIRE_ESM_MAX_FILES: usize = 64;
@@ -203,9 +205,23 @@ impl NpmCjsPolicy {
     }
 
     pub(crate) fn authorize(&self, id: &str) {
+        let mut authorized = self.authorized.borrow_mut();
+        let key = strip_verbatim_disk_prefix(id).to_owned();
+        if authorized.contains(&key) {
+            return;
+        }
+        // Backstop bound (NMOD-21); see the V8 policy for rationale.
+        if authorized.len() >= MAX_AUTHORIZED_IDS {
+            authorized.clear();
+        }
+        authorized.insert(key);
+    }
+
+    /// Removes one authorized id (JS `require.cache` eviction, NMOD-21).
+    pub(crate) fn evict_authorized(&self, id: &str) {
         self.authorized
             .borrow_mut()
-            .insert(strip_verbatim_disk_prefix(id).to_owned());
+            .remove(strip_verbatim_disk_prefix(id));
     }
 
     fn load_allowed(&self, id: &str) -> bool {
@@ -711,6 +727,48 @@ pub(crate) fn instantiate<'js>(
                     body.as_bytes(),
                     &filename_c,
                 )
+            },
+        )?,
+    )?;
+    let policy_evict = Rc::clone(&policy);
+    host.set(
+        "evictAuthorized",
+        Function::new(ctx.clone(), move |id: String| {
+            policy_evict.evict_authorized(&id);
+        })?,
+    )?;
+    // `Module._cache` gate (C4): same native caller extraction as
+    // `canCreateRequire` below, then the local-root provenance check.
+    let policy_trusted = Rc::clone(&policy);
+    host.set(
+        "isTrustedLocalCaller",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, stack: Opt<String>| -> rquickjs::Result<bool> {
+                use vaeljs_node_core::cjs_caller;
+                if crate::node_vm::foreign_context(&ctx) {
+                    return Ok(false);
+                }
+                let text_trusted = stack
+                    .0
+                    .as_deref()
+                    .and_then(cjs_caller::first_external_caller)
+                    .is_some_and(|name| !cjs_caller::is_untrusted_frame(&name));
+                if !text_trusted {
+                    return Ok(false);
+                }
+                let native = (0..128)
+                    .filter_map(|level| ctx.script_or_module_name(level))
+                    .map(|atom| atom.to_string().ok())
+                    .find(|name| {
+                        name.as_deref()
+                            .is_none_or(|name| !cjs_caller::is_internal_caller_frame(name))
+                    })
+                    .flatten();
+                let caller = cjs_caller::public_caller(native);
+                let trusted = matches!(policy_trusted.local_root(), Ok(Some(root))
+                    if root.caller_may_create_local(Some(&caller)));
+                Ok(trusted)
             },
         )?,
     )?;

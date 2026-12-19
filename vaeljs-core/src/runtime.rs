@@ -204,10 +204,16 @@ pub(crate) fn build_esm_facade_with_default(
     let mut code = format!("const m = {global_expr};\n");
     let mut exports = Vec::with_capacity(export_names.len() + usize::from(default_prop.is_some()));
     let mut default_binding: Option<String> = None;
+    // Live bindings (`let`, not `const`) so `module.syncBuiltinESMExports`
+    // can re-read patched CJS exports into them (NMOD-05). Importers
+    // still observe read-only bindings; only the facade's registered
+    // sync closure assigns.
+    let mut sync_assignments: Vec<String> = Vec::new();
     for (index, &name) in export_names.iter().enumerate() {
         let key = crate::builtins::js_string(name);
         let binding = format!("_e{index}");
-        code.push_str(&format!("const {binding} = __vael_get_own(m, {key});\n"));
+        code.push_str(&format!("let {binding} = __vael_get_own(m, {key});\n"));
+        sync_assignments.push(format!("{binding} = __vael_get_own(m, {key});"));
         if default_prop == Some(name) {
             default_binding = Some(binding.clone());
         }
@@ -216,10 +222,17 @@ pub(crate) fn build_esm_facade_with_default(
     if let Some(prop) = default_prop {
         let binding = default_binding.unwrap_or_else(|| {
             let key = crate::builtins::js_string(prop);
-            code.push_str(&format!("const _d = __vael_get_own(m, {key});\n"));
+            code.push_str(&format!("let _d = __vael_get_own(m, {key});\n"));
+            sync_assignments.push(format!("_d = __vael_get_own(m, {key});"));
             "_d".to_string()
         });
         exports.insert(0, format!("{binding} as default"));
+    }
+    if !sync_assignments.is_empty() {
+        code.push_str(&format!(
+            "if (typeof __vael_register_sync === \"function\") {{ __vael_register_sync(() => {{ {} }}); }}\n",
+            sync_assignments.join(" ")
+        ));
     }
     if !exports.is_empty() {
         code.push_str("export {\n  ");
@@ -253,11 +266,21 @@ pub(crate) fn build_esm_facade(
     if include_default {
         exports.push("m as default".to_string());
     }
+    // Live `let` bindings + sync registration (NMOD-05); see
+    // `build_esm_facade_with_default`.
+    let mut sync_assignments: Vec<String> = Vec::new();
     for (index, &name) in export_names.iter().enumerate() {
         let key = crate::builtins::js_string(name);
         let binding = format!("_e{index}");
-        code.push_str(&format!("const {binding} = __vael_get_own(m, {key});\n"));
+        code.push_str(&format!("let {binding} = __vael_get_own(m, {key});\n"));
+        sync_assignments.push(format!("{binding} = __vael_get_own(m, {key});"));
         exports.push(format!("{binding} as {key}"));
+    }
+    if !sync_assignments.is_empty() {
+        code.push_str(&format!(
+            "if (typeof __vael_register_sync === \"function\") {{ __vael_register_sync(() => {{ {} }}); }}\n",
+            sync_assignments.join(" ")
+        ));
     }
     if !exports.is_empty() {
         code.push_str("export {\n  ");
@@ -3179,7 +3202,13 @@ impl Runtime {
             #[cfg(feature = "native-addons")]
             extensions.push(vaeljs_napi::extension(
                 host_config.allow_native,
-                host_config.local_cjs_root.clone(),
+                // Canonicalize (L1): a relative or symlinked
+                // `local_cjs_root` must match canonical CJS origin
+                // names in `is_local_cjs_frame`.
+                host_config
+                    .local_cjs_root
+                    .clone()
+                    .map(|root| root.canonicalize().unwrap_or(root)),
             ));
             #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
             extensions.push(crate::node_quic::vaeljs_node_quic::init());
@@ -5767,6 +5796,43 @@ if ({node_compat}) {{
         .unwrap()
         .run_file(&main)
         .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn bare_blocked_builtin_name_blocks_all_layers() {
+        // NMOD-22: `with_blocked_builtins(vec!["fs"])` (bare name) must
+        // agree across ESM import, CJS require, getBuiltinModule, and
+        // module.isBuiltin.
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-bare-fs.mjs",
+                r#"
+            import process from "node:process";
+            import { isBuiltin } from "node:module";
+            if (isBuiltin("fs") || isBuiltin("node:fs")) {
+                throw new Error("isBuiltin escaped the bare-name block");
+            }
+            if (process.getBuiltinModule("node:fs") !== undefined) {
+                throw new Error("getBuiltinModule escaped the bare-name block");
+            }
+            if (process.getBuiltinModule("fs") !== undefined) {
+                throw new Error("bare getBuiltinModule escaped the bare-name block");
+            }
+            let imported = false;
+            try { await import("node:fs"); imported = true; } catch {}
+            if (imported) throw new Error("node:fs is importable under a bare-name block");
+            let importedBare = false;
+            try { await import("fs"); importedBare = true; } catch {}
+            if (importedBare) throw new Error("fs is importable under a bare-name block");
+            if (typeof process.getBuiltinModule("node:path").join !== "function") {
+                throw new Error("allowed node:path is missing");
+            }
+            "#,
+            )
+            .unwrap();
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

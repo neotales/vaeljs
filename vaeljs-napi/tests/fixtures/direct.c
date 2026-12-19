@@ -101,6 +101,83 @@ static void wrapped(napi_env env, void *data, void *hint) {
     increment_count(wraps);
 }
 
+// NMOD-01: strict number getters must reject non-numbers with
+// napi_number_expected (6) without touching the out-parameter and
+// without running guest valueOf.
+static napi_value probe_int32(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t argc = 1;
+    OK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    int32_t out = -777;
+    int status = napi_get_value_int32(env, arg, &out);
+    return integer(env, status * 100000 + (out + 777));
+}
+
+static napi_value probe_uint32(napi_env env, napi_callback_info info) {
+    napi_value arg;
+    size_t argc = 1;
+    OK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    uint32_t out = 999;
+    int status = napi_get_value_uint32(env, arg, &out);
+    return integer(env, status * 100000 + (int32_t)out);
+}
+
+// NMOD-03: ordinary call -> NULL new target (0); `new` -> non-NULL.
+static napi_value probe_new_target(napi_env env, napi_callback_info info) {
+    napi_value target = NULL;
+    int status = napi_get_new_target(env, info, &target);
+    assert(status == 0);
+    return integer(env, target != NULL);
+}
+
+// NMOD-10: lengths above i32::MAX up to u32::MAX are accepted.
+static napi_value probe_array_len(napi_env env, napi_callback_info info) {
+    napi_value arg, array;
+    size_t argc = 1;
+    OK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    int64_t want = 0;
+    OK(napi_get_value_int64(env, arg, &want));
+    int status = napi_create_array_with_length(env, (size_t)want, &array);
+    if (status != 0) return integer(env, status);
+    return array;
+}
+
+// NMOD-11: non-string symbol description / error code rejected with
+// napi_string_expected (3), result left NULL.
+static napi_value probe_symbol_status(napi_env env, napi_callback_info info) {
+    napi_value arg, out = NULL;
+    size_t argc = 1;
+    OK(napi_get_cb_info(env, info, &argc, &arg, NULL, NULL));
+    int status = napi_create_symbol(env, arg, &out);
+    return integer(env, status * 10 + (out != NULL));
+}
+
+static napi_value probe_error_code_status(napi_env env, napi_callback_info info) {
+    napi_value args[2], out = NULL;
+    size_t argc = 2;
+    OK(napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+    int status = napi_create_error(env, args[0], args[1], &out);
+    return integer(env, status * 10 + (out != NULL));
+}
+
+// NMOD-08 churn: creating and dropping many functions/externals must
+// stay callable while alive (weak-finalizer reclamation is exercised by
+// the loop dropping every temporary).
+static napi_value byte_at_one(napi_env env, napi_callback_info info);
+static napi_value make_fn(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value fn_value;
+    OK(napi_create_function(env, "churn", NAPI_AUTO_LENGTH, byte_at_one, NULL, &fn_value));
+    return fn_value;
+}
+
+static napi_value make_external(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value value;
+    OK(napi_create_external(env, NULL, NULL, NULL, &value));
+    return value;
+}
+
 static napi_value cb_info(napi_env env, napi_callback_info info) {
     // Count-only query must write the full `size_t` width (napi.h declares
     // `size_t *argc`), clearing any pre-existing upper bits.
@@ -358,6 +435,11 @@ VAEL_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exp
         METHOD("reject", reject), METHOD("work", work), METHOD("threadsafe", threadsafe),
         METHOD("counts", counts), METHOD("saturate", saturate),
         METHOD("cbInfo", cb_info), METHOD("lastError", last_error),
+        METHOD("probeInt32", probe_int32), METHOD("probeUint32", probe_uint32),
+        METHOD("probeNewTarget", probe_new_target), METHOD("probeArrayLen", probe_array_len),
+        METHOD("probeSymbol", probe_symbol_status),
+        METHOD("probeErrorCode", probe_error_code_status),
+        METHOD("makeFn", make_fn), METHOD("makeExternal", make_external),
     };
     OK(napi_define_properties(env, exports, sizeof(methods)/sizeof(*methods), methods));
     return exports;

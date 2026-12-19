@@ -1166,18 +1166,26 @@ fn napi_create_array_with_length(
   let env = check_env!(env_ptr);
   check_arg!(env, result);
 
-  // V8's binding takes `i32`; a lossy cast would silently create an empty
-  // array for lengths above `i32::MAX`. Reject instead of truncating.
+  // Accept up to `u32::MAX` like Node: V8's `Array::new` binding takes
+  // `i32`, so create an empty (sparse) array and set `length` directly
+  // instead of rejecting lengths above `i32::MAX` (NMOD-10).
   let Ok(length) = u32::try_from(length) else {
-    return napi_set_last_error(env_ptr, napi_invalid_arg);
-  };
-  let Ok(length) = i32::try_from(length) else {
     return napi_set_last_error(env_ptr, napi_invalid_arg);
   };
 
   unsafe {
     v8::callback_scope!(unsafe scope, env.context());
-    *result = v8::Array::new(scope, length).into();
+    let array = v8::Array::new(scope, 0);
+    let Some(key) = v8::String::new(scope, "length") else {
+      return napi_set_last_error(env_ptr, napi_generic_failure);
+    };
+    if !array
+      .set(scope, key.into(), v8::Number::new(scope, f64::from(length)).into())
+      .unwrap_or(false)
+    {
+      return napi_set_last_error(env_ptr, napi_generic_failure);
+    }
+    *result = array.into();
   }
 
   return napi_clear_last_error(env_ptr);
@@ -1497,12 +1505,11 @@ fn napi_create_symbol(
   let env = check_env!(env_ptr);
   check_arg!(env, result);
 
+  // Node requires an actual string description (or NULL): numbers and
+  // other values get `napi_string_expected`, never a `ToString` coercion
+  // (NMOD-11).
   let description = if let Some(d) = *description {
-    let d = {
-      v8::callback_scope!(unsafe scope, env.context());
-      d.to_string(scope)
-    };
-    let Some(d) = d else {
+    let Some(d) = v8::Local::<v8::String>::try_from(d).ok() else {
       return napi_set_last_error(env, napi_string_expected);
     };
     Some(d)
@@ -1535,6 +1542,14 @@ macro_rules! napi_create_error_impl {
     else {
       return napi_set_last_error(env_ptr, napi_string_expected);
     };
+
+    // A non-null `code` must be a string too; Node returns
+    // `napi_string_expected` and leaves `result` untouched (NMOD-11).
+    if let Some(code_value) = *code
+      && v8::Local::<v8::String>::try_from(code_value).is_err()
+    {
+      return napi_set_last_error(env_ptr, napi_string_expected);
+    }
 
     v8::callback_scope!(unsafe scope, env.context());
     let error = v8::Exception::$error(scope, message);
@@ -1727,7 +1742,7 @@ fn napi_get_cb_info(
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_get_new_target(
   env: *mut Env,
   cbinfo: napi_callback_info,
@@ -1741,8 +1756,17 @@ fn napi_get_new_target(
     unsafe { &*(cbinfo as *const CallbackInfoScope) };
   let args = unsafe { &*(cbinfo.args as *const v8::FunctionCallbackArguments) };
 
+  // Node-API: an ordinary call reports a NULL new target. V8's
+  // `new_target()` yields an undefined handle instead, so gate on
+  // `is_construct_call()` (NMOD-03).
+  let target: Option<v8::Local<v8::Value>> = if args.is_construct_call() {
+    Some(args.new_target())
+  } else {
+    None
+  };
+
   unsafe {
-    *result = args.new_target().into();
+    *result = target.into();
   }
 
   return napi_clear_last_error(env);
@@ -1911,7 +1935,7 @@ fn napi_throw_range_error(
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_is_error(
   env: *mut Env,
   value: napi_value,
@@ -1929,7 +1953,7 @@ fn napi_is_error(
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_get_value_double(
   env_ptr: *mut Env,
   value: napi_value,
@@ -1953,7 +1977,27 @@ fn napi_get_value_double(
 }
 }
 
-napi_wrap! {
+/// ECMAScript `ToInt32` for a value already known to be a Number: pure
+/// arithmetic, so it cannot run guest code (NMOD-01).
+fn to_int32(number: f64) -> i32 {
+    to_uint32(number) as i32
+}
+
+/// ECMAScript `ToUint32` for a value already known to be a Number.
+fn to_uint32(number: f64) -> u32 {
+    if !number.is_finite() {
+        return 0;
+    }
+    let modulo = number.trunc() % 4_294_967_296.0;
+    let unsigned = if modulo < 0.0 {
+        modulo + 4_294_967_296.0
+    } else {
+        modulo
+    };
+    unsigned as u32
+}
+
+napi_wrap_bare! {
 fn napi_get_value_int32(
   env_ptr: *mut Env,
   value: napi_value,
@@ -1963,25 +2007,24 @@ fn napi_get_value_int32(
   check_arg!(env, value);
   check_arg!(env, result);
 
-  v8::callback_scope!(unsafe scope, env.context());
-  let value = value.unwrap();
-  let value = if let Ok(value) = value.try_cast::<v8::Int32>() {
-    value.value()
-  } else if let Some(value) = value.int32_value(scope) {
-    value
-  } else {
+  // Node-API requires an actual Number: strings/booleans/objects are
+  // rejected with `napi_number_expected` and the out-parameter is left
+  // untouched. Never coerce (no `valueOf` execution).
+  let Some(number) =
+    value.and_then(|v| v8::Local::<v8::Number>::try_from(v).ok())
+  else {
     return napi_set_last_error(env_ptr, napi_number_expected);
   };
 
   unsafe {
-    *result = value;
+    *result = to_int32(number.value());
   }
 
   return napi_clear_last_error(env_ptr);
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_get_value_uint32(
   env_ptr: *mut Env,
   value: napi_value,
@@ -1991,26 +2034,21 @@ fn napi_get_value_uint32(
   check_arg!(env, value);
   check_arg!(env, result);
 
-  v8::callback_scope!(unsafe scope, env.context());
-  let value = value.unwrap();
-
-  let num = if let Ok(value) = value.try_cast::<v8::Uint32>() {
-    value.value()
-  } else if let Some(value) = value.uint32_value(scope) {
-    value
-  } else {
+  let Some(number) =
+    value.and_then(|v| v8::Local::<v8::Number>::try_from(v).ok())
+  else {
     return napi_set_last_error(env_ptr, napi_number_expected);
   };
 
   unsafe {
-    *result = num;
+    *result = to_uint32(number.value());
   }
 
   return napi_clear_last_error(env_ptr);
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_get_value_int64(
   env_ptr: *mut Env,
   value: napi_value,
@@ -2145,7 +2183,7 @@ fn napi_get_value_bigint_words(
 }
 }
 
-napi_wrap! {
+napi_wrap_bare! {
 fn napi_get_value_bool(
   env_ptr: *mut Env,
   value: napi_value,
@@ -2551,6 +2589,36 @@ pub(super) struct ExternalWrapper {
     type_tag: Option<napi_type_tag>,
 }
 
+/// Keeps an `ExternalWrapper` box alive exactly as long as its V8
+/// `External`: a weak finalizer removes and frees both boxes when the
+/// external is collected, instead of retaining them until env shutdown
+/// (NMOD-08). The addon `finalize_cb` stays owned by the separate
+/// runtime `Reference`; freeing the wrapper after collection is safe
+/// because the wrapper is only reachable while the `External` handle is.
+pub(super) struct ExternalTracker {
+    pub(super) wrapper: *mut ExternalWrapper,
+    #[allow(dead_code, reason = "keeps the weak cell registered")]
+    weak: v8::Weak<v8::Value>,
+}
+
+/// Frees `wrapper` and its tracker (see [`ExternalTracker`]).
+///
+/// # Safety
+///
+/// `env`/`wrapper` come from a live `ExternalTracker`; the tracker is
+/// removed from the env map before either box is freed.
+unsafe fn reclaim_external(env: *mut Env, wrapper: *mut ExternalWrapper) {
+    // SAFETY: see the function contract.
+    let env_ref = unsafe { &mut *env };
+    if let Some(tracker) = env_ref.externals.remove(&(wrapper as usize)) {
+        let tracker = unsafe { Box::from_raw(tracker.as_ptr()) };
+        // SAFETY: tracker removal is the ownership proof for `wrapper`;
+        // gate the free inside `Some(tracker)` so a stale/shutdown
+        // reclaim can never double-free (C1 defense-in-depth).
+        drop(unsafe { Box::from_raw(tracker.wrapper) });
+    }
+}
+
 napi_wrap! {
 fn napi_create_external<'s>(
   env: &'s mut Env,
@@ -2568,9 +2636,31 @@ fn napi_create_external<'s>(
   });
 
   let wrapper = NonNull::from(Box::leak(wrapper));
-  env.externals.push(wrapper);
+  let wrapper_ptr = wrapper.as_ptr();
   v8::callback_scope!(unsafe scope, env.context());
-  let external = v8::External::new(scope, wrapper.as_ptr().cast());
+  let external = v8::External::new(scope, wrapper_ptr.cast());
+  // Weak-finalizer reclamation once the External is collected (NMOD-08).
+  // `env` is immutably borrowed by `scope` above, so the tracker insert
+  // and isolate access go through the raw `env_ptr` (same pattern the
+  // `Reference` weak callback uses).
+  {
+    let global = v8::Global::new(scope, external.cast::<v8::Value>());
+    // SAFETY: `env_ptr` is the live Env captured at entry; this runs on
+    // the owner thread before any other Env access in this block.
+    let isolate = unsafe { (&mut *env_ptr).isolate() };
+    let weak = v8::Weak::with_finalizer(
+      isolate,
+      &global,
+      Box::new(move |_: &mut v8::Isolate| {
+        // SAFETY: `env_ptr`/`wrapper_ptr` were captured at creation; the
+        // weak callback fires only after the External became unreachable.
+        unsafe { reclaim_external(env_ptr, wrapper_ptr) };
+      }),
+    );
+    let tracker = NonNull::from(Box::leak(Box::new(ExternalTracker { wrapper: wrapper_ptr, weak })));
+    // SAFETY: same raw-pointer access as the isolate borrow above.
+    unsafe { (&mut *env_ptr).externals.insert(wrapper_ptr as usize, tracker) };
+  }
 
   if finalize_cb.is_some() {
     Reference::into_raw(Reference::new(

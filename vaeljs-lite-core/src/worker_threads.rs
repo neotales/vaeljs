@@ -3364,9 +3364,7 @@ fn caller_is_confined(ctx: &Ctx<'_>, max_stack_size: Option<usize>) -> bool {
     let runtime = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>();
     let policy = runtime.as_deref().map(|r| r.policy.as_ref());
     let has_confined = policy.is_some_and(|p| {
-        p.require_esm.has_confined()
-            || p.has_local_cjs_loaded()
-            || p.require_esm.has_loaded_cjs()
+        p.require_esm.has_confined() || p.has_local_cjs_loaded() || p.require_esm.has_loaded_cjs()
     });
     let mut frames = Vec::new();
     let mut reached_cap = false;
@@ -5169,7 +5167,9 @@ mod tests {
             None,
             None,
         );
-        loaded_only.require_esm.note_cjs_module(r"C:\app\helper.cjs");
+        loaded_only
+            .require_esm
+            .note_cjs_module(r"C:\app\helper.cjs");
         assert!(super::caller_is_confined_with_policy(
             Some(&loaded_only),
             &[r"C:\app\helper.cjs".to_owned()],

@@ -1563,7 +1563,9 @@ declare module "node:process" {
    * @param module Module object (or a `new Module()` record) whose `exports`
    * the addon initializes.
    * @param filename Local addon filename.
-   * @param flags Unsupported; passing flags throws `ERR_INVALID_ARG_VALUE`.
+   * @param flags Accepted for Node parity and ignored: VaelJS always loads
+   * with `RTLD_NOW` semantics through its verified-image loader. A
+   * non-number flags value throws `ERR_INVALID_ARG_TYPE`.
    * @throws {Error} `ERR_NATIVE_NOT_BUILT` without the `native-addons` feature, `ERR_NATIVE_DENIED` without `--allow-native`, or `ERR_NATIVE_UNSUPPORTED_ENGINE` on Lite.
    * @example
    * ```ts

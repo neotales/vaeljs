@@ -40,10 +40,13 @@ declare module "node:module" {
     (request: string, options?: { paths?: string[] }): string;
 
     /**
-     * Confined loaders do not expose search directories.
+     * Search paths for a request, mirroring Node: `null` for built-ins, the
+     * parent directory for relative requests, and the `node_modules`
+     * lookup chain (no global roots) for bare or absolute requests.
      *
      * @param request Module specifier.
-     * @returns Always `[]` on VaelJS, including for built-ins.
+     * @returns `null` for built-ins; otherwise the confined lookup chain.
+     * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `request` is not a string.
      * @example
      * ```ts
      * import type { RequireResolve } from "node:module";
@@ -204,6 +207,17 @@ declare module "node:module" {
     _compile(content: string, filename: string, format?: string): unknown;
 
     static Module: typeof Module;
+    /**
+     * Trusted-local-caller-gated view of the local confined CommonJS cache
+     * (matching `NodeRequire.cache` for local modules, where deleting a key
+     * evicts the cached entry so the next load re-evaluates it). Untrusted/
+     * confined callers (`npm://`, `node:vm`, eval, remote) receive an inert
+     * empty null-prototype object instead. npm package instances keep
+     * isolated caches that are not exposed here. This is distinct from the
+     * named ESM export `_cache`, which is always inert (see below).
+     *
+     * @since 0.0.0-alpha.14
+     */
     static _cache: Record<string, Module>;
     /**
      * Inert compatibility extension table (`NodeRequire.extensions`); writes do
@@ -270,9 +284,38 @@ declare module "node:module" {
      */
     static wrap(script: string): string;
     static readonly wrapper: readonly [string, string];
+    static SourceMap: typeof SourceMap;
+    static readonly constants: typeof constants;
+    static enableCompileCache: typeof enableCompileCache;
+    static findSourceMap: typeof findSourceMap;
+    static flushCompileCache: typeof flushCompileCache;
+    static getCompileCacheDir: typeof getCompileCacheDir;
+    static getSourceMapsSupport: typeof getSourceMapsSupport;
+    static register: typeof register;
+    static registerHooks: typeof registerHooks;
+    static runMain: typeof runMain;
+    static setSourceMapsSupport: typeof setSourceMapsSupport;
+    static stripTypeScriptTypes: typeof stripTypeScriptTypes;
+    static _initPaths: typeof _initPaths;
+    static _load: typeof _load;
+    static readonly _pathCache: Record<string, string>;
+    static _preloadModules: typeof _preloadModules;
+    static _resolveLookupPaths: typeof _resolveLookupPaths;
   }
 
-  /** Confined legacy cache object on `Module._cache`. @since 0.0.0-alpha.14 */
+  /**
+   * Intentionally inert empty null-prototype object. Unlike
+   * `Module._cache` on the default/constructor export (a
+   * trusted-local-caller-gated view of the local confined CommonJS cache,
+   * matching `NodeRequire.cache` for local modules, where deleting a key
+   * evicts the cached entry), this named ESM export is not synced by
+   * `syncBuiltinESMExports()`, so ESM importers cannot reach local CJS
+   * module records or bound `NodeRequire` functions. Untrusted/confined
+   * callers (`npm://`, `node:vm`, eval, remote) likewise receive an inert
+   * empty null-prototype object via `Module._cache`.
+   *
+   * @since 0.0.0-alpha.14
+   */
   export const _cache: Record<string, Module>;
   /**
    * Inert compatibility extension handler map (`Module._extensions`); writes do
@@ -360,9 +403,12 @@ declare module "node:module" {
    *   or CommonJS.
    * - `--no-npm-cjs` with no `local_cjs_root`: throws `ERR_UNSUPPORTED`.
    *
-   * The returned loader cannot read host files outside its package or root,
-   * cannot load `.node` addons, and does not install `Buffer`, `process`, or
-   * timers on `globalThis`.
+   * The returned loader cannot read host files outside its package or root
+   * and does not install `Buffer`, `process`, or timers on `globalThis`.
+   * Loading `.node` addons through it is governed by `--allow-native` on
+   * `vjs` (available to ESM callers and to confined local CommonJS
+   * modules, never to npm packages); `vjs-lite` throws
+   * `ERR_NATIVE_UNSUPPORTED_ENGINE`.
    *
    * @param filename `npm://` URL, `file://` URL, or path used as the resolution anchor.
    * @returns A confined CommonJS loader.
@@ -393,11 +439,18 @@ declare module "node:module" {
   export function createRequire(filename: string | import("node:url").URL): NodeRequire;
 
   /**
-   * Locate the nearest `package.json` file starting from `specifier`.
+   * Locate the nearest `package.json` file for `specifier`, mirroring Node
+   * v26 resolution: relative/absolute specifiers resolve against `base`
+   * and must exist, bare specifiers resolve through `node_modules`, and
+   * the upward walk starts at the resolved target's directory.
    *
-   * @param specifier Starting file path, directory path, or `file://` URL.
-   * @param base Optional base path or URL when `specifier` is a package name.
+   * @param specifier Module specifier, file path, or `file://` URL.
+   * @param base Base URL (required unless `specifier` is an absolute file URL).
    * @returns Path to the nearest `package.json`, or `undefined` if none is found.
+   * @throws {Error} `ERR_MODULE_NOT_FOUND` when the target does not exist.
+   * @throws {TypeError} `ERR_INVALID_URL` for a non-URL relative base.
+   * @throws {Error} `ERR_UNSUPPORTED_RESOLVE_REQUEST` without a base for a
+   * relative or absolute-path specifier.
    * @example
    * ```ts
    * import { findPackageJSON } from "node:module";
@@ -447,6 +500,311 @@ declare module "node:module" {
    * @since 0.0.0-alpha.2
    */
   export function syncBuiltinESMExports(): void;
+
+  /**
+   * Minimal source-map payload reader mirroring Node's internal
+   * `SourceMap`: `findEntry` maps a generated position (0-based) to its
+   * original position, and `findOrigin(lineNumber, columnNumber)` maps a
+   * generated (1-based) position to its original source location.
+   *
+   * @example
+   * ```ts
+   * import { SourceMap } from "node:module";
+   *
+   * const map = new SourceMap({ version: 3, file: "x.js", sources: ["x.ts"], names: [], mappings: "AAAA" });
+   * console.log(map.findEntry(0, 0));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export class SourceMap {
+    /**
+     * @example
+     * ```ts
+     * import { SourceMap } from "node:module";
+     *
+     * const map = new SourceMap({ version: 3, sources: ["x.ts"], names: [], mappings: "AAAA" });
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    constructor(payload: {
+      version: number;
+      file?: string;
+      sources: string[];
+      sourcesContent?: (string | null)[];
+      names: string[];
+      mappings: string;
+      sourceRoot?: string;
+    });
+    readonly payload: {
+      version: number;
+      file?: string;
+      sources: string[];
+      sourcesContent?: (string | null)[];
+      names: string[];
+      mappings: string;
+      sourceRoot?: string;
+    };
+    readonly lineLengths: unknown;
+    /**
+     * @example
+     * ```ts
+     * import { SourceMap } from "node:module";
+     *
+     * const map = new SourceMap({ version: 3, sources: ["x.ts"], names: [], mappings: "AAAA" });
+     * console.log(map.findEntry(0, 0));
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    findEntry(line: number, column: number): {
+      generatedLine?: number;
+      generatedColumn?: number;
+      originalSource?: string;
+      originalLine?: number;
+      originalColumn?: number;
+      name?: string;
+    };
+    /**
+     * @example
+     * ```ts
+     * import { SourceMap } from "node:module";
+     *
+     * const map = new SourceMap({ version: 3, sources: ["x.ts"], names: [], mappings: "AAAA" });
+     * console.log(map.findOrigin(1, 1));
+     * ```
+     * @since 0.0.0-alpha.24
+     */
+    findOrigin(line: number, column: number): {
+      name?: string;
+      fileName?: string;
+      lineNumber?: number;
+      columnNumber?: number;
+    };
+  }
+
+  /** Frozen compile-cache status constants. @since 0.0.0-alpha.24 */
+  export const constants: Readonly<{
+    compileCacheStatus: Readonly<{
+      FAILED: 0;
+      ENABLED: 1;
+      ALREADY_ENABLED: 2;
+      DISABLED: 3;
+    }>;
+  }>;
+
+  /**
+   * Enable the compile cache rooted at `cacheDir` (or the OS temp
+   * directory). VaelJS tracks the cache directory state; compiled output
+   * itself is not persisted between processes.
+   *
+   * @param cacheDir Optional cache directory.
+   * @returns `{ status, directory }` using `constants.compileCacheStatus`.
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `cacheDir` is not a string.
+   * @example
+   * ```ts
+   * import { enableCompileCache } from "node:module";
+   *
+   * console.log(enableCompileCache());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function enableCompileCache(cacheDir?: string): { status: number; directory: string };
+  /**
+   * Remove cached entries under the compile-cache directory.
+   *
+   * @example
+   * ```ts
+   * import { flushCompileCache } from "node:module";
+   *
+   * flushCompileCache();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function flushCompileCache(): void;
+  /**
+   * Active compile-cache directory, or `undefined` when not enabled.
+   *
+   * @example
+   * ```ts
+   * import { getCompileCacheDir } from "node:module";
+   *
+   * console.log(getCompileCacheDir());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function getCompileCacheDir(): string | undefined;
+
+  /**
+   * This runtime registers no source maps, so this always returns
+   * `undefined`.
+   *
+   * @example
+   * ```ts
+   * import { findSourceMap } from "node:module";
+   *
+   * console.log(findSourceMap("app.js"));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function findSourceMap(filename: string): undefined;
+
+  /**
+   * Current source-map support state (`enabled` mirrors
+   * `process.sourceMapsEnabled`).
+   *
+   * @example
+   * ```ts
+   * import { getSourceMapsSupport } from "node:module";
+   *
+   * console.log(getSourceMapsSupport());
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function getSourceMapsSupport(): Readonly<{
+    enabled: boolean;
+    nodeModules: boolean;
+    generatedCode: boolean;
+  }>;
+  /**
+   * Toggle `process.sourceMapsEnabled`.
+   *
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `enabled` is not a boolean.
+   * @example
+   * ```ts
+   * import { setSourceMapsSupport } from "node:module";
+   *
+   * setSourceMapsSupport(true);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function setSourceMapsSupport(enabled: boolean): void;
+
+  /**
+   * Erase TypeScript types from `code` (erasable syntax only), preserving
+   * source positions. Non-erasable syntax (enums, namespaces, parameter
+   * properties) throws.
+   *
+   * @param code TypeScript source text.
+   * @param options `{ mode: "strip", sourceUrl?: string }`; `mode` must be `"strip"`.
+   * @returns Stripped JavaScript (with a trailing `sourceURL` comment when
+   * `options.sourceUrl` is given).
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` for non-string input.
+   * @throws {SyntaxError} `ERR_INVALID_TYPESCRIPT_SYNTAX` or
+   * `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` from the stripper.
+   * @example
+   * ```ts
+   * import { stripTypeScriptTypes } from "node:module";
+   *
+   * console.log(stripTypeScriptTypes("const x: number = 1;"));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function stripTypeScriptTypes(
+    code: string,
+    options?: { mode?: "strip"; sourceUrl?: string; sourceMap?: boolean },
+  ): string;
+
+  /**
+   * Register an ESM loader hooks module. Not implemented: VaelJS loaders
+   * do not run user resolution/load hooks.
+   *
+   * @throws {Error} `ERR_NOT_IMPLEMENTED` always.
+   * @example
+   * ```ts
+   * import { register } from "node:module";
+   *
+   * register("./hooks.mjs", import.meta.url);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function register(specifier: string | import("node:url").URL, options?: unknown): void;
+  /**
+   * Register synchronous loader hooks. Not implemented: VaelJS loaders do
+   * not run user resolution/load hooks.
+   *
+   * @throws {Error} `ERR_NOT_IMPLEMENTED` always.
+   * @example
+   * ```ts
+   * import { registerHooks } from "node:module";
+   *
+   * registerHooks({ resolve: (specifier, context, nextResolve) => nextResolve(specifier, context) });
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function registerHooks(hooks: {
+    resolve?: (specifier: string, context: unknown, nextResolve: unknown) => unknown;
+    load?: (url: string, context: unknown, nextLoad: unknown) => unknown;
+  }): void;
+
+  /**
+   * Execute the main entry module. Not implemented: this runtime always
+   * runs its entry through the CLI/embedding host.
+   *
+   * @throws {Error} `ERR_NOT_IMPLEMENTED` always.
+   * @example
+   * ```ts
+   * import { runMain } from "node:module";
+   *
+   * runMain();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function runMain(): void;
+
+  /**
+   * Recompute global lookup paths. VaelJS ignores `NODE_PATH`, so this is a no-op.
+   *
+   * @example
+   * ```ts
+   * import { _initPaths } from "node:module";
+   *
+   * _initPaths();
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function _initPaths(): void;
+  /**
+   * Load `request` through this runtime's builtin/confined-CJS machinery.
+   * Built-ins resolve directly; other requests delegate to the parent
+   * module's loader when present.
+   *
+   * @example
+   * ```ts
+   * import { _load } from "node:module";
+   *
+   * console.log(_load("node:path"));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function _load(request: string, parent?: Module | null, isMain?: boolean): unknown;
+  /** Mutable resolution cache object (compat surface). @since 0.0.0-alpha.24 */
+  export const _pathCache: Record<string, string>;
+  /**
+   * Preload modules before the main entry. Not implemented.
+   *
+   * @throws {Error} `ERR_NOT_IMPLEMENTED` always.
+   * @example
+   * ```ts
+   * import { _preloadModules } from "node:module";
+   *
+   * _preloadModules(["./setup.mjs"]);
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function _preloadModules(modules: string[]): void;
+  /**
+   * Lookup paths for `request` from `parent`: `null` for built-ins,
+   * `["."]` for relative requests, otherwise the parent's `node_modules`
+   * chain plus global roots.
+   *
+   * @example
+   * ```ts
+   * import { _resolveLookupPaths } from "node:module";
+   *
+   * console.log(_resolveLookupPaths("./x.js", null));
+   * ```
+   * @since 0.0.0-alpha.24
+   */
+  export function _resolveLookupPaths(request: string, parent?: Module | null): string[] | null;
 
   /**
    * Default export: the `Module` constructor with all `node:module` helpers attached.

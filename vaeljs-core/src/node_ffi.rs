@@ -17,6 +17,10 @@ use crate::node_compat::NodeOpError;
 pub(crate) struct FfiState {
     pub(crate) runtime: Rc<FfiRuntime>,
     pub(crate) refs: Rc<RefCell<FfiRefTable>>,
+    /// Parsed-signature cache shared by call/register so per-call type
+    /// name deserialization + `FfiType::from_name` matching happens once
+    /// per distinct signature (NFFI-11). Cleared wholesale at the bound.
+    pub(crate) signatures: Rc<RefCell<HashMap<String, Rc<FfiSignature>>>>,
 }
 
 impl Drop for FfiState {
@@ -70,8 +74,28 @@ pub(crate) fn configure(js: &mut JsRuntime, allow: bool) {
     let state = FfiState {
         runtime: Rc::new(FfiRuntime::new(allow)),
         refs: Rc::new(RefCell::new(FfiRefTable::default())),
+        signatures: Rc::new(RefCell::new(HashMap::new())),
     };
     js.op_state().borrow_mut().put(state);
+}
+
+fn cached_signature(
+    cache_cell: &Rc<RefCell<HashMap<String, Rc<FfiSignature>>>>,
+    argument_types: &[String],
+    return_type: &str,
+) -> Result<Rc<FfiSignature>, NodeOpError> {
+    let key = format!("{}->{}", argument_types.join(","), return_type);
+    if let Some(hit) = cache_cell.borrow().get(&key) {
+        return Ok(Rc::clone(hit));
+    }
+    let signature =
+        Rc::new(FfiSignature::from_names(argument_types, return_type).map_err(op_error)?);
+    let mut cache = cache_cell.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, Rc::clone(&signature));
+    Ok(signature)
 }
 
 fn runtime(state: &OpState) -> Result<Rc<FfiRuntime>, NodeOpError> {
@@ -169,7 +193,18 @@ pub(crate) fn op_node_ffi_call<'s, 'i>(
     #[string] return_type: &str,
     arguments: v8::Local<'s, v8::Value>,
 ) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
-    let signature = FfiSignature::from_names(&argument_types, return_type).map_err(op_error)?;
+    // Clone the `Rc`s out and drop the OpState borrow before dispatch:
+    // a native call may synchronously re-enter JS (callbacks) and FFI ops.
+    let (runtime_rc, signatures_rc) = {
+        let ffi_state = state
+            .try_borrow::<FfiState>()
+            .ok_or_else(|| NodeOpError::new("Error", None, "node:ffi is not initialized"))?;
+        (
+            Rc::clone(&ffi_state.runtime),
+            Rc::clone(&ffi_state.signatures),
+        )
+    };
+    let signature = cached_signature(&signatures_rc, &argument_types, return_type)?;
     let Some(arguments) = arguments
         .is_array()
         .then(|| arguments.cast::<v8::Array>())
@@ -184,7 +219,7 @@ pub(crate) fn op_node_ffi_call<'s, 'i>(
             ),
         ));
     };
-    let runtime = runtime(state)?;
+    let runtime = runtime_rc;
     let mut values = Vec::with_capacity(signature.arguments.len());
     for (index, ty) in signature.arguments.iter().copied().enumerate() {
         let key = v8::Integer::new(scope, index as i32);
@@ -227,7 +262,7 @@ fn convert_argument<'s>(
             } else {
                 Err(argument_type_error(
                     index,
-                    "must be a buffer, an ArrayBuffer, a string, or a bigint",
+                    "must be a buffer, an ArrayBuffer, or a bigint",
                 ))
             }
         }
@@ -384,7 +419,7 @@ fn convert_write_value<'s>(
             } else {
                 Err(argument_type_error(
                     0,
-                    "must be a buffer, an ArrayBuffer, a string, or a bigint",
+                    "must be a buffer, an ArrayBuffer, or a bigint",
                 ))
             }
         }
@@ -604,7 +639,13 @@ pub(crate) fn op_node_ffi_register_callback<'s, 'i>(
             "Second argument must be a function",
         ));
     }
-    let signature = FfiSignature::from_names(&argument_types, return_type).map_err(op_error)?;
+    let signatures_rc = {
+        let ffi_state = state
+            .try_borrow::<FfiState>()
+            .ok_or_else(|| NodeOpError::new("Error", None, "node:ffi is not initialized"))?;
+        Rc::clone(&ffi_state.signatures)
+    };
+    let signature = cached_signature(&signatures_rc, &argument_types, return_type)?;
     let function = function.cast::<v8::Function>();
     let state = state
         .try_borrow::<FfiState>()
@@ -615,13 +656,13 @@ pub(crate) fn op_node_ffi_register_callback<'s, 'i>(
     };
     let context = v8::Global::new(scope, scope.get_current_context());
     let function = v8::Global::new(scope, function);
-    let callback_signature = signature.clone();
+    let callback_signature = (*signature).clone();
     let handler = Box::new(move |args: &[FfiValue]| {
         invoke_v8_callback(isolate, &context, &function, &callback_signature, args)
     });
     let pointer = state
         .runtime
-        .register_callback(Some(owner), signature, handler)
+        .register_callback(Some(owner), (*signature).clone(), handler)
         .map_err(op_error)?;
     Ok(v8::BigInt::new_from_u64(scope, pointer))
 }

@@ -24,11 +24,15 @@ pub(super) fn install<'js>(
 ) -> Result<()> {
     let runtime = Rc::clone(runtime);
     let refs: Rc<RefCell<HashMap<u64, OpId>>> = Rc::new(RefCell::new(HashMap::new()));
+    // Parsed-signature cache shared by call/register (NFFI-11).
+    let signatures: Rc<RefCell<HashMap<String, Rc<FfiSignature>>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     host.set(
         "ffiSuffix",
         Function::new(ctx.clone(), || std::env::consts::DLL_EXTENSION.to_owned())?,
     )?;
+    host.set("ffiCharSigned", !vaeljs_ffi::types::CHAR_UNSIGNED)?;
 
     let access_runtime = Rc::clone(&runtime);
     host.set(
@@ -113,6 +117,7 @@ pub(super) fn install<'js>(
     )?;
 
     let call_runtime = Rc::clone(&runtime);
+    let call_signatures = Rc::clone(&signatures);
     host.set(
         "ffiCall",
         Function::new(
@@ -128,7 +133,7 @@ pub(super) fn install<'js>(
                 for index in 0..argument_types.len() {
                     names.push(argument_types.get::<String>(index)?);
                 }
-                let signature = FfiSignature::from_names(&names, &return_type)
+                let signature = cached_signature(&call_signatures, &names, &return_type)
                     .map_err(|error| throw_ffi(&ctx, error))?;
                 if arguments.len() != signature.arguments.len() {
                     return Err(throw_with_code(
@@ -385,6 +390,7 @@ pub(super) fn install<'js>(
     )?;
 
     let register_runtime = Rc::clone(&runtime);
+    let register_signatures = Rc::clone(&signatures);
     host.set(
         "ffiRegisterCallback",
         Function::new(
@@ -400,16 +406,16 @@ pub(super) fn install<'js>(
                 for index in 0..argument_types.len() {
                     names.push(argument_types.get::<String>(index)?);
                 }
-                let signature = FfiSignature::from_names(&names, &return_type)
+                let signature = cached_signature(&register_signatures, &names, &return_type)
                     .map_err(|error| throw_ffi(&ctx, error))?;
                 let raw_ctx = ctx.as_raw();
                 let persistent = Persistent::save(&ctx, function);
-                let callback_signature = signature.clone();
+                let callback_signature = (*signature).clone();
                 let handler = Box::new(move |args: &[FfiValue]| {
                     invoke_lite_callback(raw_ctx, &persistent, &callback_signature, args)
                 });
                 let pointer = register_runtime
-                    .register_callback(Some(owner), signature, handler)
+                    .register_callback(Some(owner), (*signature).clone(), handler)
                     .map_err(|error| throw_ffi(&ctx, error))?;
                 bigint_from_u64(&ctx, pointer)
             },
@@ -530,6 +536,36 @@ fn invoke_lite_callback(
         FfiError::CallFailed(format!("JavaScript FFI callback threw: {error}"))
     })?;
     js_return_to_ffi(&ctx, signature.return_type, result)
+}
+
+/// Parsed-signature cache (NFFI-11): the JS facade already canonicalizes
+/// type names, so the comma-joined key is unambiguous. Cleared wholesale
+/// at the bound.
+fn cached_signature(
+    cache: &Rc<RefCell<HashMap<String, Rc<FfiSignature>>>>,
+    names: &[String],
+    return_type: &str,
+) -> std::result::Result<Rc<FfiSignature>, FfiError> {
+    let key = format!("{}->{}", names.join(","), return_type);
+    if let Some(hit) = cache.borrow().get(&key) {
+        return Ok(Rc::clone(hit));
+    }
+    let signature = Rc::new(FfiSignature::from_names(names, return_type)?);
+    let mut cache = cache.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, Rc::clone(&signature));
+    Ok(signature)
+}
+
+/// ECMAScript `ToBoolean` via QuickJS `JS_ToBool` (through
+/// `Coerced<bool>`), matching the V8 backend's `boolean_value` for every
+/// JS value kind — strings, bigints, objects (NFFI-08).
+fn js_to_bool<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> bool {
+    Coerced::<bool>::from_js(ctx, value.clone())
+        .map(|coerced| coerced.0)
+        .unwrap_or(false)
 }
 
 fn throw_ffi(ctx: &Ctx<'_>, error: FfiError) -> rquickjs::Error {
@@ -655,7 +691,7 @@ fn convert_argument<'js>(
                 Err(argument_error(
                     ctx,
                     index,
-                    "must be a buffer, an ArrayBuffer, a string, or a bigint",
+                    "must be a buffer, an ArrayBuffer, or a bigint",
                 ))
             }
         }
@@ -665,15 +701,7 @@ fn convert_argument<'js>(
             }
             Ok(FfiArg::String(value.get::<String>()?))
         }
-        FfiType::Bool => {
-            if let Some(value) = value.as_bool() {
-                Ok(FfiArg::Bool(value))
-            } else if let Some(number) = value.as_number() {
-                Ok(FfiArg::Bool(number != 0.0))
-            } else {
-                Ok(FfiArg::Bool(value_to_i64(ctx, &value)? != 0))
-            }
-        }
+        FfiType::Bool => Ok(FfiArg::Bool(js_to_bool(ctx, &value))),
         FfiType::Char | FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => {
             Ok(FfiArg::I64(value_to_i64(ctx, &value)?))
         }
@@ -721,15 +749,11 @@ fn convert_write_value<'js>(ctx: &Ctx<'js>, ty: FfiType, value: Value<'js>) -> R
                 Err(argument_error(
                     ctx,
                     0,
-                    "must be a buffer, an ArrayBuffer, a string, or a bigint",
+                    "must be a buffer, an ArrayBuffer, or a bigint",
                 ))
             }
         }
-        FfiType::Bool => {
-            Ok(FfiValue::Bool(value.as_bool().unwrap_or_else(|| {
-                value.as_number().is_some_and(|n| n != 0.0)
-            })))
-        }
+        FfiType::Bool => Ok(FfiValue::Bool(js_to_bool(ctx, &value))),
         FfiType::Char | FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => {
             Ok(FfiValue::I64(value_to_i64(ctx, &value)?))
         }
@@ -783,11 +807,7 @@ fn js_return_to_ffi<'js>(
                     .map_err(|_| invalid())
             }
         }
-        FfiType::Bool => {
-            Ok(FfiValue::Bool(value.as_bool().unwrap_or_else(|| {
-                value.as_number().is_some_and(|n| n != 0.0)
-            })))
-        }
+        FfiType::Bool => Ok(FfiValue::Bool(js_to_bool(ctx, &value))),
         FfiType::Char | FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => {
             value_to_i64(ctx, &value)
                 .map(FfiValue::I64)

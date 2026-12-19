@@ -51,6 +51,17 @@ pub(super) struct Function {
     finalize: Option<napi_finalize>,
     data: *mut c_void,
     referenced: bool,
+    /// The raw `Arc::into_raw` producer token handed to the addon. The
+    /// last `napi_release_threadsafe_function` (producers `1 -> 0`)
+    /// consumes it. The terminal drain must NEVER consume it while
+    /// producers are still live: those producer threads own the token's
+    /// strong count until their final release, so dropping it here
+    /// would be a double-free / use-after-free when a producer wakes
+    /// from `napi_closing` and releases. If an addon abandons a TSFN
+    /// with producers > 0, only the small `Queue` struct (not the V8
+    /// handles / JS function, which `drain` clears under lock by
+    /// removing this entry) remains allocated until process exit.
+    producer_token: *const Queue,
 }
 
 napi_wrap! {
@@ -107,6 +118,7 @@ fn napi_create_threadsafe_function(
     env.external_ops_tracker.ref_op();
     env.tsfns.insert(token.addr(), Function {
         queue, js, callback, finalize, data: finalize_data, referenced: true,
+        producer_token: token,
     });
     // SAFETY: the C caller supplies a writable output pointer. This strong
     // count represents all producer references and is released by the last.
@@ -298,6 +310,19 @@ unsafe fn drain(scope: &mut v8::PinScope, owner: *mut Env, id: usize) {
                 unsafe { finalize(owner.cast(), function.data, context) };
             });
         }
+        // Do NOT consume/drop the producer token here while producers
+        // are live (C1): live producer threads own that raw `Arc`
+        // strong count until the final `napi_release_threadsafe_function`
+        // decrements producers `1 -> 0`, which is the single consumer
+        // preventing both double-free and UAF when an addon thread wakes
+        // from `napi_closing` and calls release. When producers already
+        // reached zero, that final release consumed the token. If an
+        // addon genuinely abandons a TSFN with producers > 0 without
+        // ever releasing it, only the small `Queue` struct remains
+        // allocated until process exit (its V8 handles / JS function
+        // were cleared above by removing this `Function` entry under
+        // lock) -- zero UB, zero UAF, zero double-free (NMOD-19).
+        let _producer_token = function.producer_token;
     }
 }
 
