@@ -4136,6 +4136,7 @@ pub(crate) fn strip_bom_and_shebang(source: &str) -> &str {
 #[cfg(feature = "cjs-exports")]
 mod lex {
     use std::collections::BTreeSet;
+    use std::collections::HashMap;
 
     use deno_ast::MediaType;
     use deno_ast::ParseParams;
@@ -4143,18 +4144,21 @@ mod lex {
     use deno_ast::parse_script;
     use std::collections::BTreeMap;
 
+    use deno_ast::swc::ast::ArrowFunctionBody;
     use deno_ast::swc::ast::AssignTarget;
     use deno_ast::swc::ast::BinaryOp;
     use deno_ast::swc::ast::CallExpr;
     use deno_ast::swc::ast::Callee;
     use deno_ast::swc::ast::Decl;
     use deno_ast::swc::ast::Expr;
+    use deno_ast::swc::ast::ForHead;
     use deno_ast::swc::ast::Lit;
     use deno_ast::swc::ast::MemberExpr;
     use deno_ast::swc::ast::MemberProp;
     use deno_ast::swc::ast::ModuleDecl;
     use deno_ast::swc::ast::ModuleItem;
     use deno_ast::swc::ast::ObjectLit;
+    use deno_ast::swc::ast::ObjectPatProp;
     use deno_ast::swc::ast::Pat;
     use deno_ast::swc::ast::Program;
     use deno_ast::swc::ast::Prop;
@@ -4162,6 +4166,9 @@ mod lex {
     use deno_ast::swc::ast::PropOrSpread;
     use deno_ast::swc::ast::SimpleAssignTarget;
     use deno_ast::swc::ast::Stmt;
+    use deno_ast::swc::ast::VarDeclKind;
+    use deno_ast::swc::ast::VarDeclOrExpr;
+    use deno_ast::swc::ast::VarDeclarator;
 
     use super::{CjsReexportTarget, is_facade_export_name, strip_bom_and_shebang};
 
@@ -4721,6 +4728,17 @@ mod lex {
                     if let Some(key) = export_property_key(member) {
                         consider(&mut state.names, &key);
                         false
+                    } else if let Some(bag) = member_obj_ident(member) {
+                        // Self-properties on a value that is (or becomes)
+                        // `module.exports`: `module.exports = Foo; Foo.Foo =
+                        // Foo;`. Recorded on the bag like `defineProperty`
+                        // targets and kept only if the bag is exported;
+                        // assignments on ordinary locals and on
+                        // `Foo.prototype` are never promoted.
+                        if let Some(key) = member_key(&member.prop) {
+                            consider(state.export_bags.entry(bag).or_default(), &key);
+                        }
+                        is_module_exports(member)
                     } else {
                         is_module_exports(member)
                     }
@@ -4765,8 +4783,51 @@ mod lex {
     fn collect_call(call: &CallExpr, state: &mut WalkState, budget: &mut WalkBudget, depth: usize) {
         collect_define_property(call, state);
         collect_define_properties(call, state, budget);
+        collect_define_getter_setter(call, state);
         collect_assign_or_export_helper(call, state, budget);
+        collect_keys_for_each_reexport(call, state, budget, depth);
         walk_umd_factory(call, state, budget, depth);
+        walk_iife(call, state, budget, depth);
+        walk_webpack_entry(call, state, budget, depth);
+    }
+
+    /// Records `exports.__defineGetter__("name", fn)` (and the setter and
+    /// exported-bag forms), as used by legacy packages such as `jju`:
+    /// `module.exports.__defineGetter__('parse', function () { ... })`.
+    fn collect_define_getter_setter(call: &CallExpr, state: &mut WalkState) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        let Expr::Member(member) = unwrap_paren(callee.as_ref()) else {
+            return;
+        };
+        if !matches!(
+            member_name(&member.prop),
+            Some("__defineGetter__" | "__defineSetter__")
+        ) {
+            return;
+        }
+        let Some(key_arg) = call.args.first() else {
+            return;
+        };
+        if key_arg.spread.is_some() {
+            return;
+        }
+        let Expr::Lit(Lit::Str(text)) = unwrap_paren(key_arg.expr.as_ref()) else {
+            return;
+        };
+        let Some(key) = text.value.as_str() else {
+            return;
+        };
+        let target_expr = unwrap_paren(member.obj.as_ref());
+        if is_exports_target(target_expr) {
+            consider(&mut state.names, key);
+        } else if let Expr::Ident(ident) = target_expr {
+            consider(
+                state.export_bags.entry(ident.sym.to_string()).or_default(),
+                key,
+            );
+        }
     }
 
     fn to_commonjs_target_ident(call: &CallExpr) -> Option<&str> {
@@ -4820,6 +4881,13 @@ mod lex {
 
     fn is_module_exports_expr_member(member: &MemberExpr) -> bool {
         is_ident(member.obj.as_ref(), "module") && member_name(&member.prop) == Some("exports")
+    }
+
+    fn member_obj_ident(member: &MemberExpr) -> Option<String> {
+        match unwrap_paren(member.obj.as_ref()) {
+            Expr::Ident(ident) => Some(ident.sym.to_string()),
+            _ => None,
+        }
     }
 
     fn is_exports_ident(expr: &Expr) -> bool {
@@ -5047,10 +5115,9 @@ mod lex {
             return;
         };
         if let Some(body) = fn_exports_body(unwrap_paren(callee.as_ref()))
-            && call
-                .args
-                .iter()
-                .any(|arg| arg.spread.is_none() && is_exports_target(arg.expr.as_ref()))
+            && call.args.iter().any(|arg| {
+                arg.spread.is_none() && is_exports_producing(arg.expr.as_ref(), budget, depth + 1)
+            })
         {
             walk_body(body, state, budget, depth + 1);
         }
@@ -5097,6 +5164,858 @@ mod lex {
             if invoked.contains(param_name) {
                 walk_body(body, state, budget, depth + 1);
             }
+        }
+    }
+
+    /// Walks an immediately-invoked function whose parameters do not shadow
+    /// the CommonJS free variables.
+    ///
+    /// Whole-file IIFEs such as escodegen's `(function () { ...;
+    /// exports.generate = generate; ... }())` assign to the enclosing
+    /// `exports` and definitely execute, so their top-level statements are
+    /// export sites. A named function declaration, a function stored or
+    /// passed anywhere, an async/generator function, a factory with an
+    /// `exports` parameter (handled by [`walk_umd_factory`] only when the
+    /// call actually passes `exports`), a parameter that binds
+    /// `exports`/`module`/`require` (plain or destructured), or a body
+    /// that redeclares `exports`/`module`/`require` at its top level —
+    /// including through destructuring (`const { exports } = local`,
+    /// `const [module] = x`) — is never entered.
+    fn walk_iife(call: &CallExpr, state: &mut WalkState, budget: &mut WalkBudget, depth: usize) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        match unwrap_paren(callee.as_ref()) {
+            Expr::Fn(fn_expr) => {
+                let function = &fn_expr.function;
+                if function.is_async || function.is_generator {
+                    return;
+                }
+                if function
+                    .params
+                    .iter()
+                    .any(|param| pat_binds_cjs_binding(&param.pat, budget, depth + 1))
+                {
+                    return;
+                }
+                let Some(body) = &function.body else {
+                    return;
+                };
+                if body_redeclares_cjs_bindings(&body.stmts, budget, depth + 1) {
+                    return;
+                }
+                walk_body(&body.stmts, state, budget, depth + 1);
+            }
+            Expr::Arrow(arrow) => {
+                if arrow.is_async || arrow.is_generator {
+                    return;
+                }
+                if arrow
+                    .params
+                    .iter()
+                    .any(|param| pat_binds_cjs_binding(param, budget, depth + 1))
+                {
+                    return;
+                }
+                match arrow.body.as_ref() {
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        if body_redeclares_cjs_bindings(&body.stmts, budget, depth + 1) {
+                            return;
+                        }
+                        walk_body(&body.stmts, state, budget, depth + 1);
+                    }
+                    ArrowFunctionBody::Expr(expr) => {
+                        walk_expr_body(expr.as_ref(), state, budget, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when `pat` binds any of the CJS free-variable
+    /// names, walking every bound identifier in the pattern
+    /// (identifier / object / array / rest / assignment patterns).
+    /// Each node debits `budget` and nesting is bounded by
+    /// `MAX_WALK_DEPTH`; budget or depth exhaustion, and unrecognized
+    /// patterns, fail closed as a shadow.
+    fn pat_binds_cjs_binding(pat: &Pat, budget: &mut WalkBudget, depth: usize) -> bool {
+        if depth > MAX_WALK_DEPTH || !budget.tick() {
+            return true;
+        }
+        match pat {
+            Pat::Ident(ident) => {
+                matches!(ident.id.sym.as_str(), "exports" | "module" | "require")
+            }
+            Pat::Array(array) => array
+                .elems
+                .iter()
+                .flatten()
+                .any(|elem| pat_binds_cjs_binding(elem, budget, depth + 1)),
+            Pat::Rest(rest) => pat_binds_cjs_binding(&rest.arg, budget, depth + 1),
+            Pat::Object(object) => object.props.iter().any(|prop| match prop {
+                ObjectPatProp::KeyValue(key_value) => {
+                    pat_binds_cjs_binding(&key_value.value, budget, depth + 1)
+                }
+                ObjectPatProp::Assign(assign) => {
+                    if !budget.tick() {
+                        return true;
+                    }
+                    matches!(assign.key.id.sym.as_str(), "exports" | "module" | "require")
+                }
+                ObjectPatProp::Rest(rest) => pat_binds_cjs_binding(&rest.arg, budget, depth + 1),
+            }),
+            Pat::Assign(assign) => pat_binds_cjs_binding(&assign.left, budget, depth + 1),
+            Pat::Invalid(_) | Pat::Expr(_) => true,
+        }
+    }
+
+    /// Returns `true` when walking `stmts` (a function body) would
+    /// target locals shadowing the CJS free variables instead of the
+    /// enclosing `exports`/`module`/`require`.
+    ///
+    /// At the body's top level every binding form counts (`var` /
+    /// `let` / `const` destructuring, function and class names). In
+    /// nested statements only hoisted declarations escape their
+    /// block: `var` (including `for` / `for-in` / `for-of` heads) and
+    /// Annex B function declarations. Block-scoped `let`/`const`/
+    /// class bindings nested in a block, branch, loop, `try`, or
+    /// `switch` do not shadow assignments outside that block, so
+    /// they do not count. Nested function, arrow, and class bodies
+    /// are never entered — a `var exports` inside a nested function
+    /// is local to that function. Budget or depth exhaustion fails
+    /// closed (`true`).
+    fn body_redeclares_cjs_bindings(stmts: &[Stmt], budget: &mut WalkBudget, depth: usize) -> bool {
+        stmts
+            .iter()
+            .any(|stmt| stmt_redeclares_cjs_binding(stmt, budget, depth, false))
+    }
+
+    fn stmt_redeclares_cjs_binding(
+        stmt: &Stmt,
+        budget: &mut WalkBudget,
+        depth: usize,
+        nested: bool,
+    ) -> bool {
+        if depth > MAX_WALK_DEPTH || !budget.tick() {
+            return true;
+        }
+        match stmt {
+            Stmt::Decl(Decl::Var(var)) => {
+                if nested && var.kind != VarDeclKind::Var {
+                    return false;
+                }
+                var_decl_redeclares_cjs_bindings(var.decls.as_slice(), budget, depth)
+            }
+            Stmt::Decl(Decl::Fn(fn_decl)) => {
+                // Never recurse into the nested function's body. At any
+                // level a CJS-named function shadows (top-level binding
+                // or Annex B hoisting out of a nested block).
+                matches!(fn_decl.ident.sym.as_str(), "exports" | "module" | "require")
+            }
+            Stmt::Decl(Decl::Class(class_decl)) => {
+                // Block-scoped when nested; never recurse into the class.
+                !nested
+                    && matches!(
+                        class_decl.ident.sym.as_str(),
+                        "exports" | "module" | "require"
+                    )
+            }
+            Stmt::Block(block) => block
+                .stmts
+                .iter()
+                .any(|inner| stmt_redeclares_cjs_binding(inner, budget, depth + 1, true)),
+            Stmt::If(if_stmt) => {
+                stmt_redeclares_cjs_binding(if_stmt.cons.as_ref(), budget, depth + 1, true)
+                    || if_stmt.alt.as_ref().is_some_and(|alt| {
+                        stmt_redeclares_cjs_binding(alt.as_ref(), budget, depth + 1, true)
+                    })
+            }
+            Stmt::For(for_stmt) => {
+                let init_redeclares = match &for_stmt.init {
+                    Some(VarDeclOrExpr::VarDecl(var)) if var.kind == VarDeclKind::Var => {
+                        var_decl_redeclares_cjs_bindings(var.decls.as_slice(), budget, depth)
+                    }
+                    _ => false,
+                };
+                init_redeclares
+                    || stmt_redeclares_cjs_binding(for_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::ForIn(for_stmt) => {
+                for_head_redeclares_cjs_binding(&for_stmt.left, budget, depth)
+                    || stmt_redeclares_cjs_binding(for_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::ForOf(for_stmt) => {
+                for_head_redeclares_cjs_binding(&for_stmt.left, budget, depth)
+                    || stmt_redeclares_cjs_binding(for_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::While(while_stmt) => {
+                stmt_redeclares_cjs_binding(while_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::DoWhile(do_stmt) => {
+                stmt_redeclares_cjs_binding(do_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::Try(try_stmt) => {
+                try_stmt
+                    .block
+                    .stmts
+                    .iter()
+                    .any(|inner| stmt_redeclares_cjs_binding(inner, budget, depth + 1, true))
+                    || try_stmt.handler.as_ref().is_some_and(|handler| {
+                        handler.body.stmts.iter().any(|inner| {
+                            stmt_redeclares_cjs_binding(inner, budget, depth + 1, true)
+                        })
+                    })
+                    || try_stmt.finalizer.as_ref().is_some_and(|fin| {
+                        fin.stmts.iter().any(|inner| {
+                            stmt_redeclares_cjs_binding(inner, budget, depth + 1, true)
+                        })
+                    })
+            }
+            Stmt::Switch(switch_stmt) => switch_stmt.cases.iter().any(|case| {
+                case.cons
+                    .iter()
+                    .any(|inner| stmt_redeclares_cjs_binding(inner, budget, depth + 1, true))
+            }),
+            Stmt::With(with_stmt) => {
+                stmt_redeclares_cjs_binding(with_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            Stmt::Labeled(labeled_stmt) => {
+                stmt_redeclares_cjs_binding(labeled_stmt.body.as_ref(), budget, depth + 1, true)
+            }
+            // Expressions (including nested `FnExpr` / arrows / classes)
+            // and all other statements introduce no hoisted binding
+            // beyond those handled above and are never entered.
+            _ => false,
+        }
+    }
+
+    fn var_decl_redeclares_cjs_bindings(
+        decls: &[VarDeclarator],
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> bool {
+        decls
+            .iter()
+            .any(|decl| pat_binds_cjs_binding(&decl.name, budget, depth + 1))
+    }
+
+    fn for_head_redeclares_cjs_binding(
+        left: &ForHead,
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> bool {
+        match left {
+            ForHead::VarDecl(var) if var.kind == VarDeclKind::Var => {
+                var_decl_redeclares_cjs_bindings(var.decls.as_slice(), budget, depth)
+            }
+            _ => false,
+        }
+    }
+
+    fn walk_expr_body(expr: &Expr, state: &mut WalkState, budget: &mut WalkBudget, depth: usize) {
+        let mut inner = WalkState::default();
+        collect_expr(expr, false, &mut inner, budget, depth);
+        let finished = inner.finish();
+        state.names.extend(finished.names);
+        for spec in finished.reexports {
+            note_reexport_spec(&spec, state);
+        }
+    }
+
+    /// Records a static barrel re-export:
+    /// `Object.keys(require("./child")).forEach(function (key) {
+    ///   Object.defineProperty(exports, key, { get: ... });
+    /// })`, including the alias form `var child = require("./child");
+    /// Object.keys(child).forEach(k => { exports[k] = child[k]; })` used
+    /// throughout `@babel/types`. The child specifier must be a relative
+    /// `require()` (directly or through a recorded alias), the callback
+    /// must be a plain non-async function whose parameters do not shadow
+    /// `exports`/`module`/`require`, and its body must export the
+    /// callback's key parameter. The named-export follower then merges
+    /// the child's names under the usual depth/file/byte budgets.
+    fn collect_keys_for_each_reexport(
+        call: &CallExpr,
+        state: &mut WalkState,
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        let Expr::Member(member) = unwrap_paren(callee.as_ref()) else {
+            return;
+        };
+        if member_name(&member.prop) != Some("forEach") {
+            return;
+        }
+        let Expr::Call(keys_call) = unwrap_paren(member.obj.as_ref()) else {
+            return;
+        };
+        let Callee::Expr(keys_callee) = &keys_call.callee else {
+            return;
+        };
+        if !is_member_call(unwrap_paren(keys_callee.as_ref()), "Object", "keys") {
+            return;
+        }
+        let Some(source_arg) = keys_call.args.first() else {
+            return;
+        };
+        if source_arg.spread.is_some() {
+            return;
+        }
+        let source_expr = unwrap_paren(source_arg.expr.as_ref());
+        let spec = require_specifier(source_expr)
+            .map(str::to_owned)
+            .or_else(|| {
+                let Expr::Ident(ident) = source_expr else {
+                    return None;
+                };
+                state.aliases.get(ident.sym.as_str()).cloned()
+            });
+        let Some(spec) = spec else {
+            return;
+        };
+        if !is_relative_reexport(&spec) {
+            return;
+        }
+        let Some(callback_arg) = call.args.first() else {
+            return;
+        };
+        if callback_arg.spread.is_some() {
+            return;
+        }
+        let Some(key_name) = for_each_key_param(unwrap_paren(callback_arg.expr.as_ref())) else {
+            return;
+        };
+        let found =
+            match unwrap_paren(callback_arg.expr.as_ref()) {
+                Expr::Fn(fn_expr) => fn_expr.function.body.as_ref().is_some_and(|body| {
+                    body_exports_key(&body.stmts, &key_name, budget, depth + 1)
+                }),
+                Expr::Arrow(arrow) => match arrow.body.as_ref() {
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        body_exports_key(&body.stmts, &key_name, budget, depth + 1)
+                    }
+                    ArrowFunctionBody::Expr(expr) => {
+                        expr_exports_key(expr.as_ref(), &key_name, budget, depth + 1)
+                    }
+                },
+                _ => false,
+            };
+        if found {
+            note_reexport_spec(&spec, state);
+        }
+    }
+
+    /// Returns the key parameter name of a plain `forEach` callback, or
+    /// `None` when it is not a simple non-shadowing identifier parameter.
+    fn for_each_key_param(expr: &Expr) -> Option<String> {
+        fn param_names<'a>(params: impl Iterator<Item = &'a Pat>) -> Option<Vec<String>> {
+            let mut names = Vec::new();
+            for param in params {
+                let Pat::Ident(ident) = param else {
+                    return None;
+                };
+                names.push(ident.id.sym.to_string());
+            }
+            Some(names)
+        }
+        let names = match expr {
+            Expr::Fn(fn_expr) => {
+                if fn_expr.function.is_async || fn_expr.function.is_generator {
+                    return None;
+                }
+                param_names(fn_expr.function.params.iter().map(|p| &p.pat))?
+            }
+            Expr::Arrow(arrow) => {
+                if arrow.is_async || arrow.is_generator {
+                    return None;
+                }
+                param_names(arrow.params.iter())?
+            }
+            _ => return None,
+        };
+        let (first, rest) = names.split_first()?;
+        if rest
+            .iter()
+            .any(|name| matches!(name.as_str(), "exports" | "module" | "require"))
+            || matches!(first.as_str(), "exports" | "module" | "require")
+        {
+            return None;
+        }
+        Some(first.clone())
+    }
+
+    fn body_exports_key(stmts: &[Stmt], key: &str, budget: &mut WalkBudget, depth: usize) -> bool {
+        stmts
+            .iter()
+            .any(|stmt| stmt_exports_key(stmt, key, budget, depth))
+    }
+
+    fn stmt_exports_key(stmt: &Stmt, key: &str, budget: &mut WalkBudget, depth: usize) -> bool {
+        if !budget.enter(depth) {
+            return false;
+        }
+        match stmt {
+            Stmt::Expr(expr_stmt) => {
+                expr_exports_key(expr_stmt.expr.as_ref(), key, budget, depth + 1)
+            }
+            Stmt::Decl(Decl::Var(var)) => var.decls.iter().any(|decl| {
+                decl.init
+                    .as_ref()
+                    .is_some_and(|init| expr_exports_key(init.as_ref(), key, budget, depth + 1))
+            }),
+            Stmt::Block(block) => body_exports_key(&block.stmts, key, budget, depth + 1),
+            Stmt::If(if_stmt) => {
+                stmt_exports_key(if_stmt.cons.as_ref(), key, budget, depth + 1)
+                    || if_stmt
+                        .alt
+                        .as_ref()
+                        .is_some_and(|alt| stmt_exports_key(alt.as_ref(), key, budget, depth + 1))
+            }
+            Stmt::Try(try_stmt) => {
+                body_exports_key(&try_stmt.block.stmts, key, budget, depth + 1)
+                    || try_stmt.handler.as_ref().is_some_and(|handler| {
+                        body_exports_key(&handler.body.stmts, key, budget, depth + 1)
+                    })
+                    || try_stmt
+                        .finalizer
+                        .as_ref()
+                        .is_some_and(|fin| body_exports_key(&fin.stmts, key, budget, depth + 1))
+            }
+            Stmt::Return(ret) => ret
+                .arg
+                .as_ref()
+                .is_some_and(|arg| expr_exports_key(arg.as_ref(), key, budget, depth + 1)),
+            Stmt::For(for_stmt) => stmt_exports_key(for_stmt.body.as_ref(), key, budget, depth + 1),
+            Stmt::ForIn(for_stmt) => {
+                stmt_exports_key(for_stmt.body.as_ref(), key, budget, depth + 1)
+            }
+            Stmt::ForOf(for_stmt) => {
+                stmt_exports_key(for_stmt.body.as_ref(), key, budget, depth + 1)
+            }
+            Stmt::While(while_stmt) => {
+                stmt_exports_key(while_stmt.body.as_ref(), key, budget, depth + 1)
+            }
+            Stmt::DoWhile(do_stmt) => {
+                stmt_exports_key(do_stmt.body.as_ref(), key, budget, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_exports_key(expr: &Expr, key: &str, budget: &mut WalkBudget, depth: usize) -> bool {
+        if !budget.enter(depth) {
+            return false;
+        }
+        match expr {
+            Expr::Paren(paren) => expr_exports_key(paren.expr.as_ref(), key, budget, depth + 1),
+            Expr::Call(call) => {
+                if is_define_property_of_key(call, key) {
+                    return true;
+                }
+                // Never descend into nested functions passed as arguments.
+                call.args.iter().any(|arg| {
+                    arg.spread.is_none()
+                        && !matches!(
+                            unwrap_paren(arg.expr.as_ref()),
+                            Expr::Fn(_) | Expr::Arrow(_) | Expr::Class(_)
+                        )
+                        && expr_exports_key(arg.expr.as_ref(), key, budget, depth + 1)
+                })
+            }
+            Expr::Assign(assign) => {
+                if is_computed_key_assign(&assign.left, key) {
+                    return true;
+                }
+                expr_exports_key(assign.right.as_ref(), key, budget, depth + 1)
+            }
+            Expr::Seq(seq) => seq
+                .exprs
+                .iter()
+                .any(|item| expr_exports_key(item.as_ref(), key, budget, depth + 1)),
+            Expr::Bin(bin) => {
+                expr_exports_key(bin.left.as_ref(), key, budget, depth + 1)
+                    || expr_exports_key(bin.right.as_ref(), key, budget, depth + 1)
+            }
+            Expr::Cond(cond) => {
+                expr_exports_key(cond.cons.as_ref(), key, budget, depth + 1)
+                    || expr_exports_key(cond.alt.as_ref(), key, budget, depth + 1)
+            }
+            Expr::Unary(unary) => expr_exports_key(unary.arg.as_ref(), key, budget, depth + 1),
+            Expr::Await(await_expr) => {
+                expr_exports_key(await_expr.arg.as_ref(), key, budget, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_define_property_of_key(call: &CallExpr, key: &str) -> bool {
+        let Callee::Expr(callee) = &call.callee else {
+            return false;
+        };
+        if !is_member_call(unwrap_paren(callee.as_ref()), "Object", "defineProperty") {
+            return false;
+        }
+        let Some(target) = call.args.first() else {
+            return false;
+        };
+        let Some(key_arg) = call.args.get(1) else {
+            return false;
+        };
+        if target.spread.is_some() || key_arg.spread.is_some() {
+            return false;
+        }
+        is_exports_target(target.expr.as_ref())
+            && matches!(unwrap_paren(key_arg.expr.as_ref()), Expr::Ident(ident) if ident.sym.as_str() == key)
+    }
+
+    fn is_computed_key_assign(target: &AssignTarget, key: &str) -> bool {
+        let Some(member) = assign_member(target) else {
+            return false;
+        };
+        if !is_exports_target(member.obj.as_ref()) {
+            return false;
+        }
+        match &member.prop {
+            MemberProp::Computed(computed) => matches!(
+                unwrap_paren(computed.expr.as_ref()),
+                Expr::Ident(ident) if ident.sym.as_str() == key
+            ),
+            _ => false,
+        }
+    }
+
+    /// Walks the entry module of a webpack UMD bundle.
+    ///
+    /// Shape (esprima 4):
+    /// `(function (root, factory) { ...; module.exports = factory(); ... })
+    /// (this, function () {
+    ///   return (function (modules) { ...; return __webpack_require__(0); })
+    ///     ([function (module, exports, __webpack_require__) {
+    ///        exports.parseScript = ...; }, ...]);
+    /// })`
+    /// The wrapper must assign a factory-parameter call to
+    /// `module.exports`, the factory must return a bootstrap call whose
+    /// argument is the module-table array, and the entry index is the
+    /// numeric literal of the bootstrap's `__webpack_require__(N)` call
+    /// (defaulting to 0). Only that entry function's top-level body is
+    /// walked, under the ordinary walk budgets.
+    fn walk_webpack_entry(
+        call: &CallExpr,
+        state: &mut WalkState,
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        let Expr::Fn(wrapper) = unwrap_paren(callee.as_ref()) else {
+            return;
+        };
+        // No arguments, or an async/generator wrapper, can never be the
+        // synchronous webpack UMD entry shape — bail before any
+        // parameter scan.
+        if call.args.is_empty() || wrapper.function.is_async || wrapper.function.is_generator {
+            return;
+        }
+        let Some(wrapper_body) = &wrapper.function.body else {
+            return;
+        };
+        // Index only the parameters that can actually be supplied by
+        // this call (`take(call.args.len())`), debiting one budget
+        // tick per indexed parameter. A huge trailing parameter list
+        // beyond the argument count costs nothing, and lookups in
+        // `find_module_exports_factory` are O(1) instead of an O(P)
+        // linear scan per candidate statement (no O(P x S) blowup).
+        // Duplicate names keep their first index.
+        let mut wrapper_params: HashMap<&str, usize> =
+            HashMap::with_capacity(wrapper.function.params.len().min(call.args.len()).min(64));
+        for (idx, param) in wrapper
+            .function
+            .params
+            .iter()
+            .take(call.args.len())
+            .enumerate()
+        {
+            if !budget.tick() {
+                return;
+            }
+            if let Pat::Ident(ident) = &param.pat {
+                wrapper_params.entry(ident.id.sym.as_str()).or_insert(idx);
+            }
+        }
+        let Some(factory_index) =
+            find_module_exports_factory(&wrapper_body.stmts, &wrapper_params, budget, depth + 1)
+        else {
+            return;
+        };
+        let Some(factory_arg) = call.args.get(factory_index) else {
+            return;
+        };
+        if factory_arg.spread.is_some() {
+            return;
+        }
+        let Expr::Fn(factory) = unwrap_paren(factory_arg.expr.as_ref()) else {
+            return;
+        };
+        let Some(factory_body) = &factory.function.body else {
+            return;
+        };
+        let Some((bootstrap_body, elements)) =
+            find_bootstrap_array(&factory_body.stmts, budget, depth + 1)
+        else {
+            return;
+        };
+        let entry_index = find_entry_require_index(bootstrap_body, budget, depth + 1).unwrap_or(0);
+        let Some(elem) = elements.get(entry_index) else {
+            return;
+        };
+        let Some(elem) = elem else {
+            return;
+        };
+        if elem.spread.is_some() {
+            return;
+        }
+        let Expr::Fn(entry_fn) = unwrap_paren(elem.expr.as_ref()) else {
+            return;
+        };
+        // Webpack module signature: (module, exports, __webpack_require__).
+        let signature_ok = entry_fn.function.params.len() >= 2
+            && matches!(&entry_fn.function.params[1].pat, Pat::Ident(ident) if ident.id.sym.as_str() == "exports");
+        if !signature_ok {
+            return;
+        }
+        let Some(entry_body) = &entry_fn.function.body else {
+            return;
+        };
+        walk_body(&entry_body.stmts, state, budget, depth + 1);
+    }
+
+    /// Finds `module.exports = <param>(...)` in a UMD wrapper body and
+    /// returns the wrapper-parameter index of the invoked factory.
+    /// `params` maps each supplied parameter name to its first index,
+    /// so each candidate is an O(1) lookup.
+    fn find_module_exports_factory(
+        stmts: &[Stmt],
+        params: &HashMap<&str, usize>,
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> Option<usize> {
+        for stmt in stmts {
+            if !budget.enter(depth) {
+                return None;
+            }
+            match stmt {
+                Stmt::Expr(expr_stmt) => {
+                    if let Expr::Assign(assign) = unwrap_paren(expr_stmt.expr.as_ref())
+                        && let Some(member) = assign_member(&assign.left)
+                        && is_module_exports(member)
+                        && let Expr::Call(inner) = unwrap_paren(assign.right.as_ref())
+                        && let Callee::Expr(inner_callee) = &inner.callee
+                        && let Expr::Ident(ident) = unwrap_paren(inner_callee.as_ref())
+                        && let Some(idx) = params.get(ident.sym.as_str()).copied()
+                    {
+                        return Some(idx);
+                    }
+                }
+                Stmt::Block(block) => {
+                    if let Some(found) =
+                        find_module_exports_factory(&block.stmts, params, budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                Stmt::If(if_stmt) => {
+                    if let Some(found) = stmt_module_exports_factory(
+                        if_stmt.cons.as_ref(),
+                        params,
+                        budget,
+                        depth + 1,
+                    ) {
+                        return Some(found);
+                    }
+                    if let Some(alt) = &if_stmt.alt
+                        && let Some(found) =
+                            stmt_module_exports_factory(alt.as_ref(), params, budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                Stmt::Try(try_stmt) => {
+                    if let Some(found) = find_module_exports_factory(
+                        &try_stmt.block.stmts,
+                        params,
+                        budget,
+                        depth + 1,
+                    ) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn stmt_module_exports_factory(
+        stmt: &Stmt,
+        params: &HashMap<&str, usize>,
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> Option<usize> {
+        find_module_exports_factory(std::slice::from_ref(stmt), params, budget, depth)
+    }
+
+    /// Finds the bootstrap call `return <fn>([module, ...])` (or the same
+    /// call as an expression/variable initializer) in a factory body.
+    /// Returns the bootstrap body statements and the module-table array
+    /// literal.
+    fn find_bootstrap_array<'a>(
+        stmts: &'a [Stmt],
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> Option<(&'a [Stmt], &'a [Option<deno_ast::swc::ast::ExprOrSpread>])> {
+        for stmt in stmts {
+            if !budget.enter(depth) {
+                return None;
+            }
+            let expr: &Expr = match stmt {
+                Stmt::Return(ret) => ret.arg.as_ref()?.as_ref(),
+                Stmt::Expr(expr_stmt) => expr_stmt.expr.as_ref(),
+                Stmt::Decl(Decl::Var(var)) => {
+                    let init = var.decls.first()?.init.as_ref()?;
+                    init.as_ref()
+                }
+                Stmt::Block(block) => {
+                    if let Some(found) = find_bootstrap_array(&block.stmts, budget, depth + 1) {
+                        return Some(found);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Expr::Call(call) = unwrap_paren(expr) else {
+                continue;
+            };
+            let Callee::Expr(callee) = &call.callee else {
+                continue;
+            };
+            let Expr::Fn(bootstrap) = unwrap_paren(callee.as_ref()) else {
+                continue;
+            };
+            let Some(first) = call.args.first() else {
+                continue;
+            };
+            if first.spread.is_some() {
+                continue;
+            }
+            let Expr::Array(array) = unwrap_paren(first.expr.as_ref()) else {
+                continue;
+            };
+            let body = bootstrap.function.body.as_ref()?;
+            return Some((&body.stmts, &array.elems));
+        }
+        None
+    }
+
+    /// Finds the numeric entry index of a `__webpack_require__(N)`-style
+    /// call in the bootstrap body (statements only; nested functions and
+    /// the module table are not entered).
+    fn find_entry_require_index(
+        stmts: &[Stmt],
+        budget: &mut WalkBudget,
+        depth: usize,
+    ) -> Option<usize> {
+        for stmt in stmts {
+            if !budget.enter(depth) {
+                return None;
+            }
+            match stmt {
+                Stmt::Return(ret) => {
+                    if let Some(arg) = &ret.arg
+                        && let Some(found) = expr_entry_index(arg.as_ref(), budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                Stmt::Expr(expr_stmt) => {
+                    if let Some(found) =
+                        expr_entry_index(expr_stmt.expr.as_ref(), budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                Stmt::Decl(Decl::Var(var)) => {
+                    for decl in &var.decls {
+                        if let Some(init) = &decl.init
+                            && let Some(found) = expr_entry_index(init.as_ref(), budget, depth + 1)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                Stmt::Block(block) => {
+                    if let Some(found) = find_entry_require_index(&block.stmts, budget, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                Stmt::If(if_stmt) => {
+                    if let Some(found) = stmt_entry_index(if_stmt.cons.as_ref(), budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                    if let Some(alt) = &if_stmt.alt
+                        && let Some(found) = stmt_entry_index(alt.as_ref(), budget, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn stmt_entry_index(stmt: &Stmt, budget: &mut WalkBudget, depth: usize) -> Option<usize> {
+        find_entry_require_index(std::slice::from_ref(stmt), budget, depth)
+    }
+
+    fn expr_entry_index(expr: &Expr, budget: &mut WalkBudget, depth: usize) -> Option<usize> {
+        if !budget.enter(depth) {
+            return None;
+        }
+        match unwrap_paren(expr) {
+            Expr::Call(call) => {
+                let Callee::Expr(callee) = &call.callee else {
+                    return None;
+                };
+                let Expr::Ident(ident) = unwrap_paren(callee.as_ref()) else {
+                    return None;
+                };
+                if !ident.sym.as_str().to_ascii_lowercase().contains("require") {
+                    return None;
+                }
+                let first = call.args.first()?;
+                if first.spread.is_some() {
+                    return None;
+                }
+                let Expr::Lit(Lit::Num(num)) = unwrap_paren(first.expr.as_ref()) else {
+                    return None;
+                };
+                if num.value.fract() == 0.0 && num.value >= 0.0 && num.value <= usize::MAX as f64 {
+                    usize::try_from(num.value as u64).ok()
+                } else {
+                    None
+                }
+            }
+            Expr::Seq(seq) => seq
+                .exprs
+                .iter()
+                .find_map(|item| expr_entry_index(item.as_ref(), budget, depth + 1)),
+            Expr::Assign(assign) => expr_entry_index(assign.right.as_ref(), budget, depth + 1),
+            _ => None,
         }
     }
 
@@ -5183,6 +6102,24 @@ mod lex {
                     expr_collect_invoked_exports(arg, candidates, invoked, budget, depth + 1);
                 }
             }
+            Stmt::Decl(Decl::Var(var)) => {
+                // UMD wrappers commonly invoke the factory into a variable:
+                // `var v = factory(require, exports);` inside a branch.
+                for declarator in &var.decls {
+                    if budget.exhausted() || invoked.len() == candidates.len() {
+                        return;
+                    }
+                    if let Some(init) = &declarator.init {
+                        expr_collect_invoked_exports(
+                            init.as_ref(),
+                            candidates,
+                            invoked,
+                            budget,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -5207,10 +6144,10 @@ mod lex {
                 {
                     let name = ident.sym.as_str();
                     if candidates.contains(name)
-                        && call
-                            .args
-                            .iter()
-                            .any(|arg| arg.spread.is_none() && is_exports_target(arg.expr.as_ref()))
+                        && call.args.iter().any(|arg| {
+                            arg.spread.is_none()
+                                && is_exports_producing(arg.expr.as_ref(), budget, depth + 1)
+                        })
                     {
                         invoked.insert(name);
                     }
@@ -5364,6 +6301,78 @@ mod lex {
 
     fn is_exports_target(expr: &Expr) -> bool {
         is_exports_ident(expr) || is_module_exports_expr(expr)
+    }
+
+    /// Returns `true` when `expr` statically denotes the CJS `exports`
+    /// object: literally `exports`/`module.exports`, or a call to a plain
+    /// function whose body returns one of those on some branch. The
+    /// latter is the `css-background-parser` UMD argument form
+    /// `(function (exports) { ... })
+    /// ((function (root) { if (CJS) return module.exports; ... })(this))`.
+    fn is_exports_producing(expr: &Expr, budget: &mut WalkBudget, depth: usize) -> bool {
+        if is_exports_target(expr) {
+            return true;
+        }
+        if depth > MAX_WALK_DEPTH || !budget.tick() {
+            return false;
+        }
+        let Expr::Call(call) = unwrap_paren(expr) else {
+            return false;
+        };
+        let Callee::Expr(callee) = &call.callee else {
+            return false;
+        };
+        match unwrap_paren(callee.as_ref()) {
+            Expr::Fn(fn_expr) => fn_expr
+                .function
+                .body
+                .as_ref()
+                .is_some_and(|body| stmts_return_exports(&body.stmts, budget, depth + 1)),
+            Expr::Arrow(arrow) => match arrow.body.as_ref() {
+                ArrowFunctionBody::FunctionBody(body) => {
+                    stmts_return_exports(&body.stmts, budget, depth + 1)
+                }
+                ArrowFunctionBody::Expr(body_expr) => is_exports_target(body_expr.as_ref()),
+            },
+            _ => false,
+        }
+    }
+
+    fn stmts_return_exports(stmts: &[Stmt], budget: &mut WalkBudget, depth: usize) -> bool {
+        stmts
+            .iter()
+            .any(|stmt| stmt_returns_exports(stmt, budget, depth))
+    }
+
+    fn stmt_returns_exports(stmt: &Stmt, budget: &mut WalkBudget, depth: usize) -> bool {
+        if !budget.enter(depth) {
+            return false;
+        }
+        match stmt {
+            Stmt::Return(ret) => ret
+                .arg
+                .as_ref()
+                .is_some_and(|arg| is_exports_target(arg.as_ref())),
+            Stmt::Block(block) => stmts_return_exports(&block.stmts, budget, depth + 1),
+            Stmt::If(if_stmt) => {
+                stmt_returns_exports(if_stmt.cons.as_ref(), budget, depth + 1)
+                    || if_stmt
+                        .alt
+                        .as_ref()
+                        .is_some_and(|alt| stmt_returns_exports(alt.as_ref(), budget, depth + 1))
+            }
+            Stmt::Try(try_stmt) => {
+                stmts_return_exports(&try_stmt.block.stmts, budget, depth + 1)
+                    || try_stmt.handler.as_ref().is_some_and(|handler| {
+                        stmts_return_exports(&handler.body.stmts, budget, depth + 1)
+                    })
+                    || try_stmt
+                        .finalizer
+                        .as_ref()
+                        .is_some_and(|fin| stmts_return_exports(&fin.stmts, budget, depth + 1))
+            }
+            _ => false,
+        }
     }
 
     fn binding_ident(pat: &Pat) -> Option<String> {
@@ -5869,10 +6878,15 @@ mod tests {
             exports.outer = function () { exports.inner = 1; };
             (function () { exports.iife = 1; })();
         "#;
+        // The parameterless immediately-invoked function at the end does
+        // execute against the enclosing `exports`, so `iife` is a genuine
+        // export site; the merely-declared and merely-assigned nested
+        // functions above are not entered.
         assert_eq!(
             extract_cjs_named_exports(source),
             vec![
                 "also".to_owned(),
+                "iife".to_owned(),
                 "other".to_owned(),
                 "outer".to_owned(),
                 "quoted".to_owned(),
@@ -6019,6 +7033,356 @@ mod tests {
         assert_eq!(
             extract_cjs_named_exports(source),
             vec!["assert".to_owned(), "md5".to_owned(), "sha256".to_owned()]
+        );
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_exported_bag_self_properties_and_iife_and_umd_var_factory() {
+        // `events`-style: the exported value's own static properties are
+        // named exports; its prototype's are not, and neither are a plain
+        // local object's.
+        let events = r#"
+            function EventEmitter() {}
+            module.exports = EventEmitter;
+            module.exports.once = once;
+            EventEmitter.EventEmitter = EventEmitter;
+            EventEmitter.listenerCount = listenerCount;
+            EventEmitter.prototype.emit = emit;
+            Object.defineProperty(EventEmitter, "defaultMaxListeners", { enumerable: true });
+            var local = {};
+            local.notExported = 1;
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(events),
+            vec![
+                "EventEmitter".to_owned(),
+                "defaultMaxListeners".to_owned(),
+                "listenerCount".to_owned(),
+                "once".to_owned(),
+            ]
+        );
+
+        // `escodegen`-style whole-file parameterless IIFE.
+        let iife = r#"
+            (function () {
+                "use strict";
+                function hidden() { exports.nested = 1; }
+                exports.generate = generate;
+                exports.version = version;
+            }());
+            function declared() { exports.declared = 1; }
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(iife),
+            vec!["generate".to_owned(), "version".to_owned()]
+        );
+
+        // An IIFE whose `exports` parameter is shadowed by a non-exports
+        // argument is not an export site.
+        let shadowed = "(function (exports) { exports.nope = 1; })({});\n";
+        assert!(extract_cjs_named_exports(shadowed).is_empty());
+
+        // `jsonc-parser`-style UMD: the factory is invoked into a variable
+        // inside a conditional branch, with `exports` as a later argument.
+        let umd = r#"
+            (function (factory) {
+                if (typeof module === "object" && typeof module.exports === "object") {
+                    var v = factory(require, exports);
+                    if (v !== undefined) module.exports = v;
+                } else if (typeof define === "function" && define.amd) {
+                    define(["require", "exports"], factory);
+                }
+            })(function (require, exports) {
+                Object.defineProperty(exports, "__esModule", { value: true });
+                exports.applyEdits = exports.modify = void 0;
+                exports.modify = modify;
+                exports.applyEdits = applyEdits;
+            });
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(umd),
+            vec![
+                "__esModule".to_owned(),
+                "applyEdits".to_owned(),
+                "modify".to_owned()
+            ]
+        );
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn keys_for_each_barrel_follows_relative_child_names() {
+        // `@babel/types`-style barrel in the root and in an intermediate
+        // module: names must chain through both `Object.keys` copies.
+        let root = r#"
+            "use strict";
+            Object.defineProperty(exports, "__esModule", { value: true });
+            exports.rootName = 1;
+            var _generated = require("./builders/generated/index.js");
+            Object.keys(_generated).forEach(function (key) {
+              if (key === "default" || key === "__esModule") return;
+              if (Object.prototype.hasOwnProperty.call(_exportNames, key)) return;
+              Object.defineProperty(exports, key, {
+                enumerable: true,
+                get: function () { return _generated[key]; }
+              });
+            });
+            var _direct = require("./direct.js");
+            Object.keys(_direct).forEach(function (key) {
+              exports[key] = _direct[key];
+            });
+        "#;
+        let generated = r#"
+            var _lowercase = require("./lowercase.js");
+            Object.keys(_lowercase).forEach(function (key) {
+              if (key === "default") return;
+              Object.defineProperty(exports, key, { enumerable: true, get: function () { return _lowercase[key]; } });
+            });
+        "#;
+        let lowercase = "exports.classProperty = classProperty;\nexports.arrayExpression = f;\n";
+        let direct = "exports.directName = 1;\n";
+
+        let scan = scan_cjs_exports(root);
+        assert_eq!(
+            scan.reexports,
+            vec![
+                "./builders/generated/index.js".to_owned(),
+                "./direct.js".to_owned()
+            ]
+        );
+
+        let files = [
+            ("root.js", root),
+            ("./builders/generated/index.js", generated),
+            ("./lowercase.js", lowercase),
+            ("./direct.js", direct),
+        ];
+        let names = named_exports_following("root.js", root, |_parent, spec| {
+            files
+                .iter()
+                .find(|(key, _)| *key == spec)
+                .map(|(key, src)| ((*key).to_owned(), (*src).to_owned()))
+        });
+        assert_eq!(
+            names,
+            vec![
+                "__esModule".to_owned(),
+                "arrayExpression".to_owned(),
+                "classProperty".to_owned(),
+                "directName".to_owned(),
+                "rootName".to_owned(),
+            ]
+        );
+
+        // Negatives: an unaliased source, a callback exporting some other
+        // identifier, and a bare (non-relative) child are not followed.
+        let negatives = [
+            "Object.keys(someObj).forEach(function (key) { Object.defineProperty(exports, key, {}); });\n",
+            "var c = require('./c.js');\nObject.keys(c).forEach(function (key) { Object.defineProperty(exports, other, {}); });\n",
+            "var c = require('bare-pkg');\nObject.keys(c).forEach(function (key) { exports[key] = c[key]; });\n",
+            "var c = require('./c.js');\nObject.keys(c).forEach(function (exports) { Object.defineProperty(exports, exports, {}); });\n",
+        ];
+        for source in negatives {
+            assert!(
+                scan_cjs_exports(source).reexports.is_empty(),
+                "expected no re-export for `{source}`"
+            );
+        }
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_umd_exports_producing_arg_webpack_entry_and_define_getter() {
+        // `css-background-parser` style: the exports argument is produced
+        // by an IIFE that returns `module.exports` on its CJS branch.
+        let css_bg = r#"
+            (function (exports) {
+                exports.BackgroundList = BackgroundList;
+                exports.parseElementStyle = function (styleObject) { return styleObject; };
+            })((function (root) {
+                if (typeof module !== 'undefined' && module.exports !== undefined) return module.exports;
+                return (root.cssBgParser = {});
+            })(this));
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(css_bg),
+            vec!["BackgroundList".to_owned(), "parseElementStyle".to_owned()]
+        );
+
+        // `esprima` style webpack UMD bundle: only the entry module's
+        // exports are bundle exports.
+        let webpack = r#"
+            (function webpackUniversalModuleDefinition(root, factory) {
+                if (typeof exports === 'object' && typeof module === 'object')
+                    module.exports = factory();
+                else
+                    root["esprima"] = factory();
+            })(this, function () {
+                return (function (modules) {
+                    function __webpack_require__(moduleId) { return modules[moduleId].exports; }
+                    return __webpack_require__(0);
+                })([
+                    function (module, exports, __webpack_require__) {
+                        "use strict";
+                        exports.parse = parse;
+                        exports.parseScript = parseScript;
+                    },
+                    function (module, exports, __webpack_require__) {
+                        exports.internalOnly = 1;
+                    }
+                ]);
+            });
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(webpack),
+            vec!["parse".to_owned(), "parseScript".to_owned()]
+        );
+
+        // `jju` style lazy getters on `module.exports`.
+        let getters = r#"
+            module.exports.__defineGetter__('parse', function () { return require('./lib/parse').parse; });
+            module.exports.__defineGetter__('stringify', function () { return require('./lib/stringify').stringify; });
+            exports.__defineSetter__('tokenize', function (v) {});
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(getters),
+            vec![
+                "parse".to_owned(),
+                "stringify".to_owned(),
+                "tokenize".to_owned()
+            ]
+        );
+    }
+
+    // Destructured local bindings that shadow the CJS free variables
+    // must suppress the whole IIFE body (the assignments target the
+    // local, not the enclosing `exports`/`module`).
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn iife_destructuring_shadow_detection() {
+        for source in [
+            // Object destructuring of `exports`.
+            "(function () { const { exports } = local; exports.fake = 1; }());\n",
+            "(function () { let { x: exports } = local; exports.fake = 1; }());\n",
+            // Nested object destructuring.
+            "(function () { var { a: { exports } } = local; exports.fake = 1; }());\n",
+            // Array destructuring of `module`.
+            "(function () { const [module] = xs; module.exports = { fake: 1 }; exports.fake = 1; }());\n",
+            // Assignment-pattern default binding `module`.
+            "(function () { let [module = {}] = xs; exports.fake = 1; }());\n",
+            // Rest binding of `require` (object rest) and array rest.
+            "(function () { const { foo, ...require } = local; exports.fake = 1; }());\n",
+            "(function () { const [...require] = xs; exports.fake = 1; }());\n",
+            // Object assignment-pattern property `{ exports = {} }`.
+            "(function () { const { exports = {} } = local; exports.fake = 1; }());\n",
+            // Arrow IIFE with a destructured local.
+            "(() => { const { exports } = local; exports.fake = 1; })();\n",
+            // Destructured parameters binding CJS names.
+            "(function ({ exports }) { exports.fake = 1; })({});\n",
+            "(function ([module]) { exports.fake = 1; })([]);\n",
+            "(({ require }) => { exports.fake = 1; })({});\n",
+        ] {
+            assert!(
+                extract_cjs_named_exports(source).is_empty(),
+                "expected no exports for shadowed IIFE `{source}`"
+            );
+        }
+        // Positive controls: destructuring unrelated names does not
+        // shadow, and the enclosing `exports` assignments are real.
+        for source in [
+            "(function () { const { foo } = local; exports.real = 1; }());\n",
+            // Renaming `{exports: e}` binds `e`, not `exports`.
+            "(function () { let { exports: e } = local; exports.real = 1; }());\n",
+            "(function () { const [a, b] = xs; exports.real = 1; }());\n",
+            "(function ({ foo }) { exports.real = 1; })({});\n",
+            "(() => { const { foo } = local; exports.real = 1; })();\n",
+        ] {
+            assert_eq!(
+                extract_cjs_named_exports(source),
+                vec!["real".to_owned()],
+                "expected `real` export for `{source}`"
+            );
+        }
+    }
+
+    // Hoisted `var` declarations nested in blocks/branches/loops
+    // shadow the enclosing `exports` for the whole IIFE body, while
+    // a `var` inside a nested function stays local to that function.
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn iife_nested_hoisted_var_shadowing_detection() {
+        assert!(
+            extract_cjs_named_exports(
+                "(function () { if (true) { var { exports } = { exports: {} }; } exports.fake = 1; })();\n",
+            )
+            .is_empty(),
+            "nested hoisted `var {{exports}}` must suppress the IIFE body"
+        );
+        assert_eq!(
+            extract_cjs_named_exports(
+                "(function () { function inner() { var exports = {}; } exports.real = 1; })();\n",
+            ),
+            vec!["real".to_owned()],
+            "a `var exports` inside a nested function must not suppress the IIFE body"
+        );
+    }
+
+    // A webpack wrapper with a huge parameter list (and many
+    // non-matching `module.exports = <other>()` statements before the
+    // real factory assignment) must stay linear: parameters beyond
+    // the call's argument count are never indexed (one budget tick
+    // each only up to `call.args.len()`), and factory lookup is a
+    // hashmap hit rather than an O(P) scan per statement. Async /
+    // generator wrappers and empty-argument calls are not entries.
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn webpack_entry_huge_params_stay_linear_and_guarded() {
+        let mut params = String::from("root, factory");
+        for idx in 0..4000 {
+            params.push_str(&format!(", p{idx}"));
+        }
+        let mut misses = String::new();
+        for idx in 0..2000 {
+            misses.push_str(&format!("module.exports = notAParam{idx}();\n"));
+        }
+        let entry = r#"function () {
+            return (function (modules) {
+                function __webpack_require__(moduleId) { return modules[moduleId].exports; }
+                return __webpack_require__(0);
+            })([function (module, exports, __webpack_require__) {
+                exports.ok = 1;
+            }]);
+        }"#;
+        let huge = format!(
+            "(function ({params}) {{ {misses} module.exports = factory(); }})\
+             (this, {entry});\n"
+        );
+        assert_eq!(
+            extract_cjs_named_exports(&huge),
+            vec!["ok".to_owned()],
+            "huge-param webpack entry must still resolve its entry module"
+        );
+
+        // Async and generator wrappers are never webpack entries.
+        for wrapper in [
+            "async function (root, factory)",
+            "function* (root, factory)",
+        ] {
+            let source = format!("({wrapper} {{ module.exports = factory(); }})(this, {entry});\n");
+            assert!(
+                extract_cjs_named_exports(&source).is_empty(),
+                "async/generator wrapper must not be entered: `{source}`"
+            );
+        }
+        // Empty-argument call: no factory can be supplied.
+        let empty = format!(
+            "(function (root, factory) {{ module.exports = factory(); }})();\n\
+             var unused = {entry};\n"
+        );
+        assert!(
+            extract_cjs_named_exports(&empty).is_empty(),
+            "empty-args webpack call must not be entered"
         );
     }
 

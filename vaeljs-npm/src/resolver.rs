@@ -24,7 +24,9 @@ use crate::package_json::{
 use crate::semver::{NpmRange, NpmVersion, SemverError, VersionConstraint};
 use crate::specifier::{
     NpmSpecifier, PackageName, ParsedVirtualUrl, SpecifierError, build_virtual_url,
-    has_windows_drive_prefix, parse_virtual_url, split_bare_package_specifier, validate_subpath,
+    collapse_consecutive_slashes, encode_hash_segments, has_windows_drive_prefix,
+    hash_only_as_standalone_segment, parse_virtual_url, split_bare_package_specifier,
+    validate_subpath,
 };
 use crate::tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, parse_sha512_sri};
 
@@ -273,7 +275,18 @@ impl Packument {
                             package: package.to_string(),
                             constraint: tag.clone(),
                         })?;
-                let parsed = NpmVersion::parse(&meta.version)?;
+                // A dist-tag pointing at a legacy non-SemVer version entry
+                // (for example a published version literally named
+                // `insiders`) is simply not selectable; unrelated tags and
+                // versions in the same packument stay usable. Surface this
+                // as a cacheable no-match instead of a SemVer parse error
+                // for the whole package.
+                let parsed = NpmVersion::parse(&meta.version).map_err(|_| {
+                    ResolverError::NoMatchingVersion {
+                        package: package.to_string(),
+                        constraint: tag.clone(),
+                    }
+                })?;
                 Ok((meta, parsed))
             }
             VersionConstraint::Range(range) => {
@@ -290,6 +303,30 @@ impl Packument {
                         if replace {
                             best = Some((meta, parsed));
                         }
+                    }
+                }
+                // Dist-tag clauses in a mixed range (`>=3.0.0 ||
+                // insiders`) resolve exclusively through this
+                // packument's `dist-tags` map: exact lookup in
+                // `versions`, skipped when the tag is absent or the
+                // target entry is non-SemVer. No prerelease-text or
+                // `latest`-equals-any-stable guessing.
+                for tag in range.dist_tag_clauses() {
+                    let Some(ver_str) = self.dist_tags.get(tag) else {
+                        continue;
+                    };
+                    let Some(meta) = self.versions.get(ver_str) else {
+                        continue;
+                    };
+                    let Ok(parsed) = NpmVersion::parse(&meta.version) else {
+                        continue;
+                    };
+                    let replace = match &best {
+                        None => true,
+                        Some((_, cur)) => &parsed > cur,
+                    };
+                    if replace {
+                        best = Some((meta, parsed));
                     }
                 }
                 best.ok_or_else(|| ResolverError::NoMatchingVersion {
@@ -674,7 +711,11 @@ impl RemoteNpmRegistry {
                 package: package_name.to_string(),
                 reason: format!("invalid packument version JSON: {err}"),
             })?;
-        let parsed_ver = NpmVersion::parse(&meta.version)?;
+        let parsed_ver =
+            NpmVersion::parse(&meta.version).map_err(|_| ResolverError::NoMatchingVersion {
+                package: package_name.to_string(),
+                constraint: constraint.to_string(),
+            })?;
         if let VersionConstraint::Range(range) = constraint
             && !range.matches(&parsed_ver)
         {
@@ -1457,14 +1498,27 @@ impl ResolvedNpmGraph {
 
         // Relative import inside the same package instance.
         if specifier.starts_with("./") || specifier.starts_with("../") {
-            let joined =
-                referrer
-                    .join(specifier)
-                    .map_err(|err| ResolverError::DisallowedImport {
-                        referrer: referrer.to_string(),
-                        specifier: specifier.to_owned(),
-                        reason: err.to_string(),
-                    })?;
+            // Same pre-join guard as `resolve_cjs_relative`: reject
+            // `%`/`?`/control/non-standalone-`#` before `Url::join`
+            // can decode `%2e%2e` or `%23` into path structure.
+            if specifier.contains(['%', '?'])
+                || specifier.chars().any(char::is_control)
+                || !hash_only_as_standalone_segment(specifier)
+            {
+                return Err(ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: "relative import contains forbidden character (`%`, `?`, control, or non-standalone `#`)"
+                        .to_owned(),
+                });
+            }
+            let joined = referrer
+                .join(&normalize_relative_for_url_join(specifier))
+                .map_err(|err| ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: err.to_string(),
+                })?;
             let parsed_target =
                 parse_virtual_url(&joined).map_err(|err| ResolverError::DisallowedImport {
                     referrer: referrer.to_string(),
@@ -1834,14 +1888,27 @@ impl ResolvedNpmGraph {
         let ref_pkg = self.package_for_identity(&parsed_ref)?;
 
         if specifier.starts_with("./") || specifier.starts_with("../") {
-            let joined =
-                referrer
-                    .join(specifier)
-                    .map_err(|err| ResolverError::DisallowedImport {
-                        referrer: referrer.to_string(),
-                        specifier: specifier.to_owned(),
-                        reason: err.to_string(),
-                    })?;
+            // Same pre-join guard as `resolve_cjs_relative`: reject
+            // `%`/`?`/control/non-standalone-`#` before `Url::join`
+            // can decode `%2e%2e` or `%23` into path structure.
+            if specifier.contains(['%', '?'])
+                || specifier.chars().any(char::is_control)
+                || !hash_only_as_standalone_segment(specifier)
+            {
+                return Err(ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: "relative import contains forbidden character (`%`, `?`, control, or non-standalone `#`)"
+                        .to_owned(),
+                });
+            }
+            let joined = referrer
+                .join(&normalize_relative_for_url_join(specifier))
+                .map_err(|err| ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: err.to_string(),
+                })?;
             let parsed_target =
                 parse_virtual_url(&joined).map_err(|err| ResolverError::DisallowedImport {
                     referrer: referrer.to_string(),
@@ -1993,11 +2060,14 @@ impl ResolvedNpmGraph {
         specifier: &str,
         budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmCjsTarget, ResolverError> {
-        if specifier.contains(['%', '?', '#']) || specifier.chars().any(char::is_control) {
+        if specifier.contains(['%', '?'])
+            || specifier.chars().any(char::is_control)
+            || !hash_only_as_standalone_segment(specifier)
+        {
             return Err(ResolverError::DisallowedImport {
                 referrer: parent.to_string(),
                 specifier: specifier.to_owned(),
-                reason: "relative import contains forbidden character (`%`, `?`, `#`, or control)"
+                reason: "relative import contains forbidden character (`%`, `?`, control, or non-standalone `#`)"
                     .to_owned(),
             });
         }
@@ -2355,6 +2425,16 @@ fn attribute_asset_file(
         package_type: PackageType::Unspecified,
         is_cjs_extension: false,
     }))
+}
+
+/// Normalizes a package-internal relative specifier for a `Url::join`
+/// against an `npm://` referrer: consecutive slashes collapse (`.//x` is
+/// `./x` in Node/POSIX) and standalone `#` directory segments are
+/// percent-encoded so they cannot start a URL fragment. Traversal
+/// segments are preserved for the join + same-instance + subpath checks
+/// that follow, which still reject any escape from the package root.
+fn normalize_relative_for_url_join(specifier: &str) -> String {
+    encode_hash_segments(&collapse_consecutive_slashes(specifier))
 }
 
 fn file_from_target(
@@ -3108,6 +3188,49 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         select_res
     }
 
+    /// Peer validation for one already-resolved peer version.
+    ///
+    /// Comparator clauses match on their own (`>=3.0.0` in
+    /// `>=3.0.0 || insiders`). Dist-tag clauses resolve only via the
+    /// peer packument's actual `dist-tags` map — through
+    /// [`ResolutionState::select_version`] with a `DistTag` constraint,
+    /// which reads `packument.dist_tags[tag]` exactly (cached full
+    /// packument when present, otherwise one registry fetch cached by
+    /// `select_version`). `latest` therefore matches only the peer
+    /// packument's `dist-tags["latest"]` version, never an arbitrary
+    /// stable version. When resolution fails (offline cache miss,
+    /// absent tag), the dist-tag clause simply does not match; callers
+    /// omit optional peers cleanly on a non-match.
+    fn peer_matches(
+        &mut self,
+        fetch_name: &PackageName,
+        range: &NpmRange,
+        version: &NpmVersion,
+    ) -> bool {
+        if range.matches(version) {
+            return true;
+        }
+        if !range.has_dist_tag_clause() {
+            return false;
+        }
+        // Fast path: a cached full packument resolves every tag
+        // without a fetch (also covers the common root-peer case).
+        if let Some(pack) = self.packuments.get(fetch_name)
+            && range.matches_with_dist_tags(version, &pack.dist_tags)
+        {
+            return true;
+        }
+        for tag in range.dist_tag_clauses() {
+            let constraint = VersionConstraint::DistTag(tag.to_owned());
+            if let Ok((_, parsed)) = self.select_version(fetch_name, &constraint)
+                && &parsed == version
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Selects and, when required, downloads one child dependency.
     ///
     /// Optional dependencies whose packument `os` / `cpu` / `libc` does not
@@ -3402,9 +3525,9 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                     }
                     .into());
                 }
-                let target_ver_str = &self.nodes[target_id].version;
-                let target_ver = NpmVersion::parse(target_ver_str)?;
-                if !range.matches(&target_ver) {
+                let target_ver_str = self.nodes[target_id].version.clone();
+                let target_ver = NpmVersion::parse(&target_ver_str)?;
+                if !self.peer_matches(&fetch_name, &range, &target_ver) {
                     if is_optional {
                         direct_peers.insert(peer_name, None);
                         continue;
@@ -4542,6 +4665,50 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
     )
 }
 
+/// Frozen-lockfile range check for one locked version.
+///
+/// Comparator clauses match on their own. Dist-tag clauses resolve
+/// only via an actual packument obtained from `registry` (exact
+/// `dist-tags` lookup through [`Packument::select_version`]); no
+/// match is invented offline. When no packument metadata is present
+/// (offline frozen reload), an unresolved dist-tag clause fails
+/// closed — even for an optional peer/root — rather than accepting
+/// an arbitrary locked version. Callers reject the frozen reload
+/// (or omit the unresolved optional edge) instead.
+fn frozen_range_matches<R: NpmRegistry + ?Sized>(
+    range: &NpmRange,
+    version: &NpmVersion,
+    fetch_name: &PackageName,
+    registry: Option<&R>,
+) -> bool {
+    if range.matches(version) {
+        return true;
+    }
+    if !range.has_dist_tag_clause() {
+        return false;
+    }
+    let mut saw_metadata = false;
+    if let Some(reg) = registry {
+        for tag in range.dist_tag_clauses() {
+            let constraint = VersionConstraint::DistTag(tag.to_owned());
+            if let Ok(pack) = reg.fetch_packument_for_constraint(fetch_name, &constraint) {
+                saw_metadata = true;
+                if let Ok((_, parsed)) = pack.select_version(fetch_name, &constraint)
+                    && &parsed == version
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if saw_metadata {
+        return false;
+    }
+    // No packument metadata (e.g. offline frozen reload): fail closed
+    // rather than letting an unresolved dist-tag match any version.
+    false
+}
+
 pub(crate) struct LockRequestOptions<'a> {
     pub registry_origin: &'a str,
     pub frozen_lockfile: bool,
@@ -4592,7 +4759,12 @@ pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
                     })?;
             let parsed_ver = NpmVersion::parse(&locked.version)?;
             if let VersionConstraint::Range(range) = &req.constraint
-                && !range.matches(&parsed_ver)
+                && !frozen_range_matches(
+                    range,
+                    &parsed_ver,
+                    &req.name,
+                    if offline { None } else { registry },
+                )
             {
                 return Err(ResolverError::FrozenLockfile {
                     reason: format!("locked version `{pkg_key}` does not satisfy `{spec_key}`"),
@@ -5007,8 +5179,13 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
             }
         })?;
         let child_ver = NpmVersion::parse(&child_locked.version)?;
+        // Frozen peer ranges: comparator clauses validate as usual;
+        // dist-tag clauses resolve only via a present packument
+        // (transport). An unresolved dist-tag (e.g. offline reload)
+        // fails closed, even for an optional peer, rather than
+        // accepting an arbitrary locked version.
         if let VersionConstraint::Range(range) = &declared_constraint
-            && !range.matches(&child_ver)
+            && !frozen_range_matches(range, &child_ver, &declared_spec.fetch_name, ctx.transport)
         {
             return Err(ResolverError::FrozenLockfile {
                 reason: format!(
@@ -5168,11 +5345,20 @@ pub(crate) struct PeerDependencySpec {
 
 /// Parses a `peerDependencies` entry.
 ///
-/// A peer spec is always a SemVer range, never a registry dist-tag, including
-/// when it is an `npm:` alias. An empty range is `*`, matching npm and
-/// [`NpmRange::parse`]; [`parse_dependency_spec`] rejects it. Install and
-/// frozen-reload validation both go through this function so a peer alias that
-/// a clean install rejects cannot slip through a lockfile reload.
+/// A non-alias peer spec is a SemVer range that may also contain bare
+/// dist-tag `||` alternatives (`>=3.0.0 || insiders`), including a lone
+/// dist-tag such as an optional peer's `latest`: published packages use
+/// those forms, and rejecting them fails the whole graph at range-parse
+/// time even when the peer is absent or optional. At validation time a
+/// dist-tag clause resolves only against the peer packument's actual
+/// `dist-tags` map (`peer_matches` / `frozen_range_matches`);
+/// [`NpmRange::matches`] alone never invents a dist-tag match. An
+/// `npm:` alias peer
+/// spec stays range-only (a dist-tag alias target is rejected). An empty
+/// range is `*`, matching npm and [`NpmRange::parse`];
+/// [`parse_dependency_spec`] rejects it. Install and frozen-reload
+/// validation both go through this function so a peer alias that a clean
+/// install rejects cannot slip through a lockfile reload.
 pub(crate) fn parse_peer_dependency_spec(
     key: &str,
     spec: &str,
@@ -5193,7 +5379,7 @@ pub(crate) fn parse_peer_dependency_spec(
             range,
         });
     }
-    let range = NpmRange::parse(spec)?;
+    let range = NpmRange::parse_allowing_dist_tag_clauses(spec)?;
     Ok(PeerDependencySpec {
         fetch_name: bind_name.clone(),
         bind_name,
@@ -5454,7 +5640,7 @@ mod cjs_graph_tests {
             "npm:@scope/bar",
             "npm:react-is@",
             "npm:react-is@1.0.0/extra",
-            "npm:NotAName@1.0.0",
+            "npm:_bad-name@1.0.0",
             "npm://evil@1.0.0",
         ] {
             assert!(
@@ -5473,13 +5659,442 @@ mod cjs_graph_tests {
         assert!(empty.range.matches(&NpmVersion::parse("0.0.1").unwrap()));
         assert!(empty.range.matches(&NpmVersion::parse("99.0.0").unwrap()));
 
-        // Aliases keep the range-only rule: a dist-tag is rejected.
+        // Aliases keep the range-only rule: a dist-tag alias target is
+        // rejected. A non-alias lone dist-tag (`latest`) and mixed
+        // dist-tag unions (`>=3.0.0 || insiders`) are accepted, matching
+        // published peer ranges.
         let alias = parse_peer_dependency_spec("alias", "npm:host@^1.2.0").unwrap();
         assert_eq!(alias.fetch_name.as_str(), "host");
-        for bad in ["latest", "npm:host@latest", "npm:host@next"] {
+        for bad in ["npm:host@latest", "npm:host@next"] {
             assert!(
                 parse_peer_dependency_spec("host", bad).is_err(),
-                "peer dist-tag `{bad}` must be rejected"
+                "peer alias dist-tag `{bad}` must be rejected"
+            );
+        }
+        // A lone `latest` peer range invents no match on its own: it
+        // matches only the peer packument's `dist-tags["latest"]`
+        // version (via `matches_with_dist_tags` / `peer_matches`).
+        let latest = parse_peer_dependency_spec("host", "latest").unwrap();
+        assert!(!latest.range.matches(&NpmVersion::parse("1.2.3").unwrap()));
+        assert!(!latest.range.matches(&NpmVersion::parse("2.0.0").unwrap()));
+        let latest_tags: BTreeMap<String, String> = [("latest".to_owned(), "2.0.0".to_owned())]
+            .into_iter()
+            .collect();
+        assert!(
+            latest
+                .range
+                .matches_with_dist_tags(&NpmVersion::parse("2.0.0").unwrap(), &latest_tags)
+        );
+        assert!(
+            !latest
+                .range
+                .matches_with_dist_tags(&NpmVersion::parse("1.2.3").unwrap(), &latest_tags)
+        );
+        // Empty union clauses fail closed through the peer parser too.
+        for bad in ["latest ||", "|| latest", ">=3.0.0 || insiders ||"] {
+            assert!(
+                parse_peer_dependency_spec("host", bad).is_err(),
+                "peer spec `{bad}` must fail closed"
+            );
+        }
+        let mixed =
+            parse_peer_dependency_spec("tailwindcss", ">=3.0.0 || >=4.0.0 || insiders").unwrap();
+        // Comparator clauses match cleanly on their own.
+        assert!(mixed.range.matches(&NpmVersion::parse("3.4.0").unwrap()));
+        assert!(!mixed.range.matches(&NpmVersion::parse("2.0.0").unwrap()));
+        // `insiders` matches only via an actual `dist-tags` entry.
+        assert!(
+            !mixed
+                .range
+                .matches(&NpmVersion::parse("4.0.0-insiders.abc123").unwrap())
+        );
+        let insiders_tags: BTreeMap<String, String> =
+            [("insiders".to_owned(), "4.0.0-insiders.abc123".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(mixed.range.matches_with_dist_tags(
+            &NpmVersion::parse("4.0.0-insiders.abc123").unwrap(),
+            &insiders_tags
+        ));
+        let insiders_elsewhere: BTreeMap<String, String> =
+            [("insiders".to_owned(), "3.0.0".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(!mixed.range.matches_with_dist_tags(
+            &NpmVersion::parse("4.0.0-insiders.abc123").unwrap(),
+            &insiders_elsewhere
+        ));
+    }
+
+    // Non-SemVer packument entries must not fail unrelated selections: a
+    // range skips them, a usable dist-tag still resolves, and a dist-tag
+    // pointing at a non-SemVer version is a clean no-match.
+    #[test]
+    fn packument_selection_ignores_non_semver_entries() {
+        let dist = |tarball: &str| PackumentDist {
+            tarball: tarball.to_owned(),
+            integrity: Some("sha512-test".to_owned()),
+            shasum: None,
+        };
+        let meta = |version: &str| PackumentVersion {
+            version: version.to_owned(),
+            dist: dist("https://example.invalid/pkg.tgz"),
+            dependencies: BTreeMap::new(),
+            optional_dependencies: BTreeMap::new(),
+            peer_dependencies: BTreeMap::new(),
+            peer_dependencies_meta: BTreeMap::new(),
+            os: None,
+            cpu: None,
+            libc: None,
+        };
+        let mut versions = BTreeMap::new();
+        versions.insert("1.0.0".to_owned(), meta("1.0.0"));
+        versions.insert(
+            "0.0.0-insiders.e3714a3".to_owned(),
+            meta("0.0.0-insiders.e3714a3"),
+        );
+        versions.insert("insiders".to_owned(), meta("insiders"));
+        let mut dist_tags = BTreeMap::new();
+        dist_tags.insert("latest".to_owned(), "1.0.0".to_owned());
+        dist_tags.insert("insiders".to_owned(), "0.0.0-insiders.e3714a3".to_owned());
+        dist_tags.insert("legacy".to_owned(), "insiders".to_owned());
+        let pack = Packument {
+            name: "demo".to_owned(),
+            dist_tags,
+            versions,
+        };
+        let name = PackageName::parse("demo").unwrap();
+
+        let (meta, parsed) = pack
+            .select_version(&name, &VersionConstraint::parse("*").unwrap())
+            .unwrap();
+        assert_eq!(meta.version, "1.0.0");
+        assert_eq!(parsed.to_string(), "1.0.0");
+
+        let (meta, _) = pack
+            .select_version(&name, &VersionConstraint::DistTag("insiders".to_owned()))
+            .unwrap();
+        assert_eq!(meta.version, "0.0.0-insiders.e3714a3");
+
+        assert!(matches!(
+            pack.select_version(&name, &VersionConstraint::DistTag("legacy".to_owned()),),
+            Err(ResolverError::NoMatchingVersion { .. })
+        ));
+    }
+
+    // Mixed ranges resolve dist-tag clauses strictly through
+    // `packument.dist_tags`: `insiders` selects its tagged version
+    // even when that is a stable release or a differently named
+    // prerelease, and never a like-named prerelease by heuristic.
+    // `latest` selects only `dist-tags["latest"]`, not any stable.
+    #[test]
+    fn packument_mixed_range_resolves_dist_tags_strictly() {
+        let meta = |version: &str| PackumentVersion {
+            version: version.to_owned(),
+            dist: PackumentDist {
+                tarball: "https://example.invalid/pkg.tgz".to_owned(),
+                integrity: Some("sha512-test".to_owned()),
+                shasum: None,
+            },
+            dependencies: BTreeMap::new(),
+            optional_dependencies: BTreeMap::new(),
+            peer_dependencies: BTreeMap::new(),
+            peer_dependencies_meta: BTreeMap::new(),
+            os: None,
+            cpu: None,
+            libc: None,
+        };
+        let mut versions = BTreeMap::new();
+        for v in [
+            "1.0.0",
+            "2.0.0",
+            "3.5.0",
+            "4.0.0-insiders.1",
+            "4.0.0-alpha.9",
+        ] {
+            versions.insert(v.to_owned(), meta(v));
+        }
+        let mut dist_tags = BTreeMap::new();
+        dist_tags.insert("latest".to_owned(), "2.0.0".to_owned());
+        // `insiders` points at a stable release here, not a prerelease.
+        dist_tags.insert("insiders".to_owned(), "1.0.0".to_owned());
+        // `beta` points at a differently named prerelease.
+        dist_tags.insert("beta".to_owned(), "4.0.0-alpha.9".to_owned());
+        let pack = Packument {
+            name: "demo".to_owned(),
+            dist_tags,
+            versions,
+        };
+        let name = PackageName::parse("demo").unwrap();
+        let select = |raw: &str| {
+            let constraint = VersionConstraint::parse(raw).unwrap();
+            pack.select_version(&name, &constraint)
+                .map(|(m, _)| m.version.clone())
+        };
+
+        // Comparator clause wins when it selects the highest version.
+        assert_eq!(select(">=3.0.0 || insiders").unwrap(), "3.5.0");
+        // No comparator match: strictly the tagged version, even
+        // though a like-named prerelease (4.0.0-insiders.1) exists.
+        assert_eq!(select(">=99.0.0 || insiders").unwrap(), "1.0.0");
+        assert_eq!(select(">=99.0.0 || beta").unwrap(), "4.0.0-alpha.9");
+        // `latest` as a lone constraint is the DistTag path.
+        assert_eq!(select("latest").unwrap(), "2.0.0");
+        assert_eq!(select(">=99.0.0 || latest").unwrap(), "2.0.0");
+        // Absent tag in a mixed range: no candidate from that clause.
+        assert!(matches!(
+            select(">=99.0.0 || missing-tag"),
+            Err(ResolverError::NoMatchingVersion { .. })
+        ));
+    }
+
+    // `--frozen-lockfile` (via `resolve_lock_requests`) rejects a
+    // locked version that does not satisfy the requested range before
+    // any CAS/network access.
+    #[test]
+    fn frozen_lockfile_rejects_mismatched_locked_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let mut lockfile = Lockfile::new();
+        lockfile
+            .specifiers
+            .insert("demo@>=2.0.0".to_owned(), "demo@1.0.0".to_owned());
+        lockfile.packages.insert(
+            "demo@1.0.0".to_owned(),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: "sha512-test".to_owned(),
+                tree_sha256: Some("0".repeat(64)),
+                tarball_url: String::new(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        let platform = TargetPlatform::current();
+        let limits = crate::tarball::NpmLimits::default();
+        let requests = vec![NpmRootRequest {
+            name: PackageName::parse("demo").unwrap(),
+            constraint: VersionConstraint::parse(">=2.0.0").unwrap(),
+            optional: false,
+        }];
+        let err = resolve_lock_requests::<OfflineNpmRegistry>(
+            &requests,
+            &mut lockfile,
+            &cas,
+            None,
+            LockRequestOptions {
+                registry_origin: "https://registry.npmjs.org",
+                frozen_lockfile: true,
+                offline: true,
+                limits,
+                platform: &platform,
+                npmrc: None,
+                registry_origin_overridden: false,
+                audit: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ResolverError::FrozenLockfile { .. }),
+            "expected frozen-lockfile rejection, got {err:?}"
+        );
+        // The strict dist-tag helper agrees: a mismatched comparator
+        // range fails even with no dist-tag clause involved.
+        let range = NpmRange::parse(">=2.0.0").unwrap();
+        assert!(!frozen_range_matches(
+            &range,
+            &NpmVersion::parse("1.0.0").unwrap(),
+            &PackageName::parse("demo").unwrap(),
+            None::<&OfflineNpmRegistry>,
+        ));
+    }
+
+    // Offline frozen reload must fail closed on an unresolved
+    // dist-tag: an optional root whose mixed range (`>=99.0.0 ||
+    // latest`) cannot be resolved without packument metadata is
+    // rejected, not matched against an arbitrary locked version.
+    #[test]
+    fn frozen_dist_tag_fails_closed_offline_for_optional_root() {
+        let name = PackageName::parse("demo").unwrap();
+        let range = NpmRange::parse_allowing_dist_tag_clauses(">=99.0.0 || latest").unwrap();
+        assert!(range.has_dist_tag_clause());
+        // No registry metadata at all (offline): no version matches,
+        // whatever the locked version happens to be.
+        for version in ["0.0.1", "1.0.0", "98.0.0"] {
+            assert!(
+                !frozen_range_matches(
+                    &range,
+                    &NpmVersion::parse(version).unwrap(),
+                    &name,
+                    None::<&OfflineNpmRegistry>,
+                ),
+                "offline frozen dist-tag must not match `{version}`"
+            );
+        }
+
+        // Integration: an optional locked root with that range is
+        // rejected as a frozen-lockfile mismatch before any
+        // CAS/network access, instead of loading the arbitrary
+        // locked `1.0.0`.
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let mut lockfile = Lockfile::new();
+        lockfile.specifiers.insert(
+            "demo@>=99.0.0 || latest".to_owned(),
+            "demo@1.0.0".to_owned(),
+        );
+        lockfile.packages.insert(
+            "demo@1.0.0".to_owned(),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: "sha512-test".to_owned(),
+                tree_sha256: Some("0".repeat(64)),
+                tarball_url: String::new(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        let platform = TargetPlatform::current();
+        let limits = crate::tarball::NpmLimits::default();
+        let requests = vec![NpmRootRequest {
+            name,
+            constraint: VersionConstraint::parse(">=99.0.0 || latest").unwrap(),
+            optional: true,
+        }];
+        let err = resolve_lock_requests::<OfflineNpmRegistry>(
+            &requests,
+            &mut lockfile,
+            &cas,
+            None,
+            LockRequestOptions {
+                registry_origin: "https://registry.npmjs.org",
+                frozen_lockfile: true,
+                offline: true,
+                limits,
+                platform: &platform,
+                npmrc: None,
+                registry_origin_overridden: false,
+                audit: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ResolverError::FrozenLockfile { .. }),
+            "expected frozen-lockfile rejection for unresolved dist-tag, got {err:?}"
+        );
+    }
+
+    // Package-internal relative specifiers: `.//` collapses like Node/POSIX
+    // and a standalone `#` segment is a literal directory, while escapes,
+    // fragments, and percent-encodings stay rejected in both mode families.
+    #[test]
+    fn relative_hash_and_double_slash_specifiers_resolve_inside_package() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "parent",
+            r#"{"name":"parent","type":"commonjs"}"#,
+            &[
+                ("index.js", "module.exports = 1;\n"),
+                ("string/#/contains.js", "module.exports = 2;\n"),
+                (
+                    "string/index.js",
+                    "module.exports = require('./#/contains');\n",
+                ),
+                (
+                    "array/index.js",
+                    "module.exports = require('../string/#/contains');\n",
+                ),
+                (
+                    "sub/reusable.js",
+                    "module.exports = require('.//../string/#/contains');\n",
+                ),
+            ],
+            &[],
+        );
+
+        let cjs = fix
+            .graph
+            .resolve_cjs_specifier(&parent("string/index.js"), "./#/contains")
+            .unwrap();
+        let file = file_of(cjs);
+        assert_eq!(file.rel_path, "string/#/contains.js");
+        assert!(
+            file.url.as_str().contains("/string/%23/contains.js"),
+            "{}",
+            file.url
+        );
+        assert!(file.url.fragment().is_none());
+
+        let cjs = fix
+            .graph
+            .resolve_cjs_specifier(&parent("sub/reusable.js"), ".//../string/#/contains")
+            .unwrap();
+        assert_eq!(file_of(cjs).rel_path, "string/#/contains.js");
+
+        let esm = fix
+            .graph
+            .resolve_from_npm_referrer_with_cjs(
+                &parent("sub/reusable.js"),
+                ".//../string/#/contains.js",
+                true,
+            )
+            .unwrap();
+        let NpmResolveOutcome::NpmModule(esm_file) = esm else {
+            panic!("expected npm module");
+        };
+        assert_eq!(esm_file.rel_path, "string/#/contains.js");
+        assert!(
+            esm_file.url.as_str().contains("/string/%23/contains.js"),
+            "{}",
+            esm_file.url
+        );
+        assert!(esm_file.url.fragment().is_none());
+
+        for spec in ["./string/foo#bar", "./%23/contains", "./string/%2e%2e/x"] {
+            assert!(
+                fix.graph
+                    .resolve_cjs_specifier(&parent("string/index.js"), spec)
+                    .is_err(),
+                "expected CJS `{spec}` rejected"
+            );
+        }
+        for spec in [
+            ".//../string/foo#bar",
+            ".//../../../etc/passwd",
+            "./string/%2e%2e/secret.js",
+        ] {
+            assert!(
+                fix.graph
+                    .resolve_from_npm_referrer(&parent("sub/reusable.js"), spec)
+                    .is_err(),
+                "expected ESM `{spec}` rejected"
+            );
+        }
+
+        // ESM relative specifiers carrying `%` are rejected pre-join in
+        // both ESM entry points (`%2e%2e` traversal and `%23` smuggled
+        // `#` alike) — the same guard as `resolve_cjs_relative`, applied
+        // BEFORE `referrer.join(...)`/hash re-encoding.
+        for spec in ["./%2e%2e/index.js", "./string/%23/contains.js"] {
+            for allow_cjs in [false, true] {
+                let err = fix
+                    .graph
+                    .resolve_from_npm_referrer_with_cjs(&parent("string/index.js"), spec, allow_cjs)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("forbidden character"),
+                    "ESM allow_cjs={allow_cjs} `{spec}` must fail the pre-join guard, got {err}"
+                );
+            }
+            assert!(
+                fix.graph
+                    .resolve_from_npm_referrer(&parent("string/index.js"), spec)
+                    .is_err(),
+                "expected strict ESM `{spec}` rejected"
+            );
+            assert!(
+                fix.graph
+                    .resolve_cjs_specifier(&parent("string/index.js"), spec)
+                    .is_err(),
+                "expected CJS `{spec}` rejected"
             );
         }
     }

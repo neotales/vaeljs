@@ -17,6 +17,7 @@
 //!   ([`MAX_OR_CLAUSES`]), and comparators per clause ([`MAX_COMPARATORS_PER_CLAUSE`])
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -280,11 +281,22 @@ impl Comparator {
     }
 }
 
+/// One `||` clause of an [`NpmRange`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RangeClause {
+    /// An AND comparator set.
+    Comparators(Vec<Comparator>),
+    /// A bare dist-tag alternative (`insiders`, `latest`, ...). Only
+    /// produced by the dist-tag-tolerant peer/mixed parsers; strict
+    /// [`NpmRange::parse`] never creates this variant.
+    DistTag(String),
+}
+
 /// A parsed npm SemVer range (`||` union of AND comparator sets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpmRange {
     raw: String,
-    clauses: Vec<Vec<Comparator>>,
+    clauses: Vec<RangeClause>,
 }
 
 impl NpmRange {
@@ -293,6 +305,31 @@ impl NpmRange {
     /// An empty string `""` is accepted as `*` (`>=0.0.0`), matching npm's
     /// `package.json` dependency behavior.
     pub fn parse(raw: &str) -> Result<Self, SemverError> {
+        Self::parse_inner(raw, false)
+    }
+
+    /// Parses a range like [`Self::parse`], additionally accepting a bare
+    /// dist-tag as a whole `||` clause.
+    ///
+    /// Published `peerDependencies` frequently mix ranges and dist-tags
+    /// (`>=3.0.0 || insiders`, or a lone optional-peer `latest`). Strict
+    /// parsing rejects those with `invalid npm SemVer version 'insiders'`
+    /// and fails the whole package graph, even though the dist-tag clause
+    /// is only an alternative. Comparator clauses are tried first (so
+    /// `x`/`X` stay SemVer wildcards, never dist-tags); a clause falls
+    /// back to a dist-tag only when comparator parsing fails and the
+    /// clause is a valid dist-tag. A dist-tag clause never matches in
+    /// [`Self::matches`] alone: it resolves only against a packument's
+    /// `dist-tags` map (see [`Self::matches_with_dist_tags`] and
+    /// packument version selection), so `latest` cannot match an
+    /// arbitrary stable version and `insiders` cannot guess a
+    /// prerelease by name. Empty `||` clauses in a union fail closed.
+    /// All structural bounds of [`Self::parse`] still apply.
+    pub(crate) fn parse_allowing_dist_tag_clauses(raw: &str) -> Result<Self, SemverError> {
+        Self::parse_inner(raw, true)
+    }
+
+    fn parse_inner(raw: &str, allow_dist_tag_clauses: bool) -> Result<Self, SemverError> {
         if raw.len() > MAX_CONSTRAINT_BYTES {
             return Err(SemverError::LimitExceeded {
                 reason: format!("range exceeds {MAX_CONSTRAINT_BYTES} bytes"),
@@ -305,8 +342,45 @@ impl NpmRange {
             });
         }
 
-        let mut clauses = Vec::with_capacity(or_parts.len());
+        let or_count = or_parts.len();
+        let mut clauses = Vec::with_capacity(or_count);
         for clause_raw in or_parts {
+            let trimmed = clause_raw.trim();
+            // An empty clause inside a `||` union (`tag ||`, `|| tag`)
+            // must fail closed in the dist-tag-tolerant parser instead
+            // of expanding to `>=0.0.0`. A lone empty range (the peer
+            // `""` == `*` form) keeps its established meaning.
+            if allow_dist_tag_clauses && or_count > 1 && trimmed.is_empty() {
+                return Err(SemverError::InvalidRange {
+                    range: raw.to_owned(),
+                    reason: "empty `||` clause in range".to_owned(),
+                });
+            }
+            // Comparator parsing first: `x`/`X`/`x.x` are SemVer
+            // wildcards, not dist-tags. Only a clause that is not a
+            // comparator at all may fall back to a bare dist-tag.
+            if allow_dist_tag_clauses && !trimmed.is_empty() {
+                match parse_clause(clause_raw, raw) {
+                    Ok(comps) => {
+                        if comps.len() > MAX_COMPARATORS_PER_CLAUSE {
+                            return Err(SemverError::LimitExceeded {
+                                reason: format!(
+                                    "range clause exceeds {MAX_COMPARATORS_PER_CLAUSE} comparators"
+                                ),
+                            });
+                        }
+                        clauses.push(RangeClause::Comparators(comps));
+                        continue;
+                    }
+                    Err(err) => {
+                        if is_valid_dist_tag(trimmed) {
+                            clauses.push(RangeClause::DistTag(trimmed.to_owned()));
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             let comps = parse_clause(clause_raw, raw)?;
             if comps.len() > MAX_COMPARATORS_PER_CLAUSE {
                 return Err(SemverError::LimitExceeded {
@@ -315,7 +389,7 @@ impl NpmRange {
                     ),
                 });
             }
-            clauses.push(comps);
+            clauses.push(RangeClause::Comparators(comps));
         }
 
         Ok(Self {
@@ -324,16 +398,71 @@ impl NpmRange {
         })
     }
 
+    /// Returns `true` when any clause is a bare dist-tag alternative.
+    pub(crate) fn has_dist_tag_clause(&self) -> bool {
+        self.clauses
+            .iter()
+            .any(|clause| matches!(clause, RangeClause::DistTag(_)))
+    }
+
+    /// Returns every bare dist-tag clause alternative, in source order.
+    pub(crate) fn dist_tag_clauses(&self) -> Vec<&str> {
+        self.clauses
+            .iter()
+            .filter_map(|clause| match clause {
+                RangeClause::DistTag(tag) => Some(tag.as_str()),
+                RangeClause::Comparators(_) => None,
+            })
+            .collect()
+    }
+
+    /// Returns `true` when any clause is a comparator set.
+    pub(crate) fn has_comparator_clause(&self) -> bool {
+        self.clauses
+            .iter()
+            .any(|clause| matches!(clause, RangeClause::Comparators(_)))
+    }
+
     /// Returns the original range text.
     pub fn as_str(&self) -> &str {
         &self.raw
     }
 
     /// Returns `true` if `version` satisfies this range under npm SemVer rules.
+    ///
+    /// Bare dist-tag clauses never match here: without packument
+    /// metadata there is no authoritative tag target, and guessing
+    /// (`latest` = any stable, a tag = a like-named prerelease) would
+    /// invent matches. Comparator clauses in a mixed union such as
+    /// `>=3.0.0 || insiders` still match on their own; use
+    /// [`Self::matches_with_dist_tags`] when a packument's `dist-tags`
+    /// map is present.
     pub fn matches(&self, version: &NpmVersion) -> bool {
-        self.clauses
-            .iter()
-            .any(|clause| clause_matches(clause, version))
+        self.clauses.iter().any(|clause| match clause {
+            RangeClause::Comparators(comps) => clause_matches(comps, version),
+            RangeClause::DistTag(_) => false,
+        })
+    }
+
+    /// Like [`Self::matches`], additionally resolving each dist-tag
+    /// clause strictly against `dist_tags`: the clause matches only
+    /// when `dist_tags[tag]` parses to exactly `version`. A tag absent
+    /// from the map, or pointing at a non-SemVer string, never matches.
+    pub(crate) fn matches_with_dist_tags(
+        &self,
+        version: &NpmVersion,
+        dist_tags: &BTreeMap<String, String>,
+    ) -> bool {
+        if self.matches(version) {
+            return true;
+        }
+        self.dist_tag_clauses().iter().any(|tag| {
+            dist_tags.get(*tag).is_some_and(|target| {
+                NpmVersion::parse(target)
+                    .map(|parsed| &parsed == version)
+                    .unwrap_or(false)
+            })
+        })
     }
 
     /// Selects the highest matching version from `candidates`.
@@ -348,10 +477,11 @@ impl NpmRange {
     /// comparator (e.g. `1.2.3`, `=1.2.3`, `v1.2.3`).
     pub(crate) fn exact_version(&self) -> Option<&NpmVersion> {
         if self.clauses.len() == 1
-            && self.clauses[0].len() == 1
-            && self.clauses[0][0].op == Op::Exact
+            && let RangeClause::Comparators(comps) = &self.clauses[0]
+            && comps.len() == 1
+            && comps[0].op == Op::Exact
         {
-            Some(&self.clauses[0][0].version)
+            Some(&comps[0].version)
         } else {
             None
         }
@@ -388,11 +518,30 @@ impl VersionConstraint {
                 reason: format!("constraint exceeds {MAX_CONSTRAINT_BYTES} bytes"),
             });
         }
+        // An empty clause in a `||` union (`tag ||`, `|| tag`,
+        // `>=1.0.0 ||`) fails closed here and in the mixed-union
+        // fallback below, instead of expanding to `>=0.0.0`.
+        if raw.contains("||") && raw.split("||").any(|part| part.trim().is_empty()) {
+            return Err(SemverError::InvalidRange {
+                range: raw.to_owned(),
+                reason: "empty `||` clause in range".to_owned(),
+            });
+        }
         if let Ok(range) = NpmRange::parse(raw) {
             return Ok(Self::Range(range));
         }
         if is_valid_dist_tag(raw) {
             return Ok(Self::DistTag(raw.to_owned()));
+        }
+        // Mixed unions such as `>=3.0.0 || insiders` appear in published
+        // peer/dependency ranges. A lone tag stays a `DistTag` above (so
+        // packument `dist-tags` selection is unchanged); a union that
+        // mixes comparator clauses with dist-tag clauses is a range.
+        if let Ok(range) = NpmRange::parse_allowing_dist_tag_clauses(raw)
+            && range.has_dist_tag_clause()
+            && range.has_comparator_clause()
+        {
+            return Ok(Self::Range(range));
         }
         Err(SemverError::InvalidRange {
             range: raw.to_owned(),
@@ -1175,5 +1324,138 @@ mod tests {
         assert!(VersionConstraint::parse("1.2.3.4").is_err());
         assert!(NpmRange::parse("^18446744073709551615.0.0").is_err());
         assert!(NpmRange::parse("~18446744073709551615").is_err());
+    }
+
+    // Published peer ranges mix SemVer clauses with bare dist-tags
+    // (`>=3.0.0 || insiders`); strict range parsing must keep rejecting
+    // them, while the dist-tag-tolerant peer parser accepts the union.
+    #[test]
+    fn dist_tag_clauses_in_mixed_and_peer_ranges() {
+        assert!(NpmRange::parse(">=3.0.0 || insiders").is_err());
+        assert!(NpmRange::parse("latest").is_err());
+
+        let mixed = NpmRange::parse_allowing_dist_tag_clauses(">=3.0.0 || insiders").unwrap();
+        // Comparator clauses match on their own, with no packument.
+        assert!(mixed.matches(&NpmVersion::parse("3.1.0").unwrap()));
+        assert!(!mixed.matches(&NpmVersion::parse("2.0.0").unwrap()));
+        // The dist-tag clause invents nothing without `dist-tags`:
+        // a like-named prerelease is not a match by heuristic.
+        assert!(!mixed.matches(&NpmVersion::parse("4.0.0-insiders.1").unwrap()));
+        assert!(!mixed.matches(&NpmVersion::parse("4.0.0-alpha.1").unwrap()));
+        // With an actual packument `dist-tags` map, `insiders` resolves
+        // strictly to its target — even a stable version, and even a
+        // differently named prerelease.
+        let insiders_to_prerelease: BTreeMap<String, String> =
+            [("insiders".to_owned(), "4.0.0-insiders.1".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(mixed.matches_with_dist_tags(
+            &NpmVersion::parse("4.0.0-insiders.1").unwrap(),
+            &insiders_to_prerelease
+        ));
+        let insiders_to_stable: BTreeMap<String, String> =
+            [("insiders".to_owned(), "3.0.0".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(!mixed.matches_with_dist_tags(
+            &NpmVersion::parse("4.0.0-insiders.1").unwrap(),
+            &insiders_to_stable
+        ));
+        assert!(
+            mixed.matches_with_dist_tags(&NpmVersion::parse("3.0.0").unwrap(), &insiders_to_stable)
+        );
+        let insiders_to_other_pre: BTreeMap<String, String> =
+            [("insiders".to_owned(), "4.0.0-alpha.9".to_owned())]
+                .into_iter()
+                .collect();
+        assert!(mixed.matches_with_dist_tags(
+            &NpmVersion::parse("4.0.0-alpha.9").unwrap(),
+            &insiders_to_other_pre
+        ));
+
+        // `latest` does NOT match arbitrary stable versions: only the
+        // exact version `dist-tags["latest"]` points at, and only when
+        // that map is supplied.
+        let latest = NpmRange::parse_allowing_dist_tag_clauses("latest").unwrap();
+        assert!(!latest.matches(&NpmVersion::parse("1.2.3").unwrap()));
+        assert!(!latest.matches(&NpmVersion::parse("2.0.0").unwrap()));
+        assert!(!latest.matches(&NpmVersion::parse("1.2.3-beta.1").unwrap()));
+        let latest_tags: BTreeMap<String, String> = [("latest".to_owned(), "2.0.0".to_owned())]
+            .into_iter()
+            .collect();
+        assert!(latest.matches_with_dist_tags(&NpmVersion::parse("2.0.0").unwrap(), &latest_tags));
+        assert!(!latest.matches_with_dist_tags(&NpmVersion::parse("1.2.3").unwrap(), &latest_tags));
+
+        // A lone tag is still a dist-tag constraint, never a range, so
+        // packument selection keeps using the `dist-tags` map.
+        assert_eq!(
+            VersionConstraint::parse("insiders").unwrap(),
+            VersionConstraint::DistTag("insiders".to_owned())
+        );
+        // A mixed union is a range constraint.
+        let mixed_constraint = VersionConstraint::parse(">=3.0.0 || insiders").unwrap();
+        assert!(matches!(mixed_constraint, VersionConstraint::Range(_)));
+        assert_eq!(mixed_constraint.single_version_path_segment(), None);
+        assert!(VersionConstraint::parse(">=3.0.0 || 1.2.3.4").is_err());
+    }
+
+    // `x`/`X` wildcards are SemVer comparators even through the
+    // dist-tag-tolerant parser: comparator-first parsing must win over
+    // the dist-tag fallback (`x` is also a valid dist-tag spelling).
+    #[test]
+    fn x_wildcards_parse_as_comparators_not_dist_tags() {
+        for raw in ["x", "X", "x.x", "X.X", "^1.0.0 || x"] {
+            let range = NpmRange::parse_allowing_dist_tag_clauses(raw)
+                .unwrap_or_else(|err| panic!("`{raw}` must parse as a range: {err}"));
+            assert!(!range.has_dist_tag_clause(), "`{raw}` became a dist-tag");
+            assert!(
+                range.matches(&NpmVersion::parse("1.0.0").unwrap()),
+                "`{raw}` must match stable 1.0.0"
+            );
+            assert!(
+                !range.matches(&NpmVersion::parse("99.0.0-x.1").unwrap()),
+                "`{raw}` must not match prerelease 99.0.0-x.1"
+            );
+            let constraint = VersionConstraint::parse(raw)
+                .unwrap_or_else(|err| panic!("`{raw}` constraint must parse: {err}"));
+            assert!(
+                matches!(constraint, VersionConstraint::Range(_)),
+                "`{raw}` must be a range constraint, got {constraint:?}"
+            );
+        }
+        // The strict parser agrees (these were always wildcard ranges).
+        assert!(matches("x", "1.0.0"));
+        assert!(!matches("x", "99.0.0-x.1"));
+        assert!(matches("x.x", "1.0.0"));
+        assert!(!matches("X", "99.0.0-x.1"));
+    }
+
+    // Empty `||` clauses fail closed in the dist-tag-tolerant parser
+    // and in `VersionConstraint::parse` (including its mixed-union
+    // fallback), so `tag ||` cannot expand to `>=0.0.0`. A lone empty
+    // peer range stays `*`.
+    #[test]
+    fn empty_union_clauses_fail_closed() {
+        for raw in [
+            "insiders ||",
+            "|| insiders",
+            "latest ||",
+            "|| latest",
+            ">=3.0.0 || insiders ||",
+        ] {
+            assert!(
+                NpmRange::parse_allowing_dist_tag_clauses(raw).is_err(),
+                "`{raw}` must fail closed (peer parser)"
+            );
+            assert!(
+                VersionConstraint::parse(raw).is_err(),
+                "`{raw}` must fail closed (constraint parser)"
+            );
+        }
+        assert!(VersionConstraint::parse(">=1.0.0 ||").is_err());
+        assert!(VersionConstraint::parse("||").is_err());
+        let empty_peer = NpmRange::parse_allowing_dist_tag_clauses("").unwrap();
+        assert!(empty_peer.matches(&NpmVersion::parse("0.0.1").unwrap()));
+        assert!(empty_peer.matches(&NpmVersion::parse("99.0.0").unwrap()));
     }
 }

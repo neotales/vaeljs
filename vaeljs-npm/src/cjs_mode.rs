@@ -20,7 +20,10 @@ use super::{
     resolve_map_lookup_outcome, resolve_target_outcome,
 };
 use crate::cas::CasStore;
-use crate::specifier::{has_windows_drive_prefix, split_bare_package_specifier, validate_subpath};
+use crate::specifier::{
+    collapse_consecutive_slashes, has_windows_drive_prefix, split_bare_package_specifier,
+    strip_dot_slash_prefix, validate_subpath,
+};
 use crate::tarball::PackageTree;
 
 const MAX_PROBE_DEPTH: u8 = 8;
@@ -218,7 +221,7 @@ pub(super) fn resolve_package_import_target(
         }
     };
 
-    if let Some(rel) = target.strip_prefix("./") {
+    if let Some(rel) = strip_dot_slash_prefix(&target) {
         let clean = normalize_target_rel(pkg_name, &target, rel)?;
         let probe = matches!(mode, ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm);
         let resolved = classify_npm_path(tree, cas, pkg_name, &clean, mode, probe, cache, budget)?;
@@ -359,9 +362,8 @@ fn outcome_to_hit(outcome: TargetOutcome, pkg_name: &str) -> Result<ExportHit, E
                     reason: "export target is empty".to_owned(),
                 });
             }
-            let rel = target
-                .strip_prefix("./")
-                .ok_or_else(|| ExportsError::InvalidTarget {
+            let rel =
+                strip_dot_slash_prefix(&target).ok_or_else(|| ExportsError::InvalidTarget {
                     package: pkg_name.to_owned(),
                     target: target.clone(),
                     reason: "export target must start with `./`".to_owned(),
@@ -465,7 +467,7 @@ fn legacy_rel(pkg_name: &str, raw: &str) -> Result<Option<String>, ExportsError>
     if raw.is_empty() || raw == "." || raw == "./" {
         return Ok(None);
     }
-    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let stripped = strip_dot_slash_prefix(raw).unwrap_or(raw);
     let (path, directory) = normalize_cjs_rel(pkg_name, raw, stripped)?;
     if directory && path.is_empty() {
         return Ok(None);
@@ -473,26 +475,34 @@ fn legacy_rel(pkg_name: &str, raw: &str) -> Result<Option<String>, ExportsError>
     Ok(Some(path))
 }
 
-/// Collapses `.` segments and a trailing slash. Rejects `..`, empty segments,
-/// and `node_modules`. An empty result is the package root.
+/// Collapses `.` segments, consecutive slashes, and a trailing slash.
+/// Rejects `..`, `node_modules`, and absolute (leading-slash) targets. An
+/// empty result is the package root.
 fn normalize_cjs_rel(
     pkg_name: &str,
     full_target: &str,
     rel: &str,
 ) -> Result<(String, bool), ExportsError> {
-    let directory = rel.is_empty() || rel.ends_with('/');
-    let body = rel.trim_end_matches('/');
+    let collapsed = collapse_consecutive_slashes(rel);
+    // Absolute check before trimming trailing slashes: `"/"` and
+    // `"///"` collapse to a body of `""` after `trim_end_matches('/')`
+    // and must fail closed as absolute paths, not alias the root.
+    if collapsed.starts_with('/') {
+        return Err(ExportsError::InvalidTarget {
+            package: pkg_name.to_owned(),
+            target: full_target.to_owned(),
+            reason: "target may not be an absolute path".to_owned(),
+        });
+    }
+    let directory = collapsed.is_empty() || collapsed.ends_with('/');
+    let body = collapsed.trim_end_matches('/');
     if body.is_empty() {
         return Ok((String::new(), true));
     }
     let mut parts = Vec::new();
     for segment in body.split('/') {
         if segment.is_empty() {
-            return Err(ExportsError::InvalidTarget {
-                package: pkg_name.to_owned(),
-                target: full_target.to_owned(),
-                reason: "target contains an empty segment".to_owned(),
-            });
+            continue;
         }
         if segment == "." {
             continue;
@@ -673,7 +683,7 @@ fn join_package_rel(pkg_name: &str, base_dir: &str, raw: &str) -> Result<String,
                 .to_owned(),
         });
     }
-    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let stripped = strip_dot_slash_prefix(raw).unwrap_or(raw);
     let mut parts: Vec<&str> = if base_dir.is_empty() {
         Vec::new()
     } else {
@@ -774,4 +784,41 @@ fn is_node_extension(rel_path: &str) -> bool {
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Unit test category: boundary checks for CJS target normalization.
+    // `"/"`/`"///"` are absolute paths and fail closed; they must not
+    // trim down to the empty package-root result.
+    #[test]
+    fn normalize_cjs_rel_rejects_slash_only_absolute_targets() {
+        for bad in ["/", "///", "/index.js", "//index.js"] {
+            let err = normalize_cjs_rel("demo", bad, bad)
+                .expect_err(&format!("`{bad}` must be rejected as absolute"));
+            assert!(err.to_string().contains("absolute"), "`{bad}` => {err}");
+        }
+        // The empty/root and ordinary relative forms keep working.
+        assert_eq!(
+            normalize_cjs_rel("demo", "", "").unwrap(),
+            (String::new(), true)
+        );
+        assert_eq!(
+            normalize_cjs_rel("demo", "./index.js", "index.js").unwrap(),
+            ("index.js".to_owned(), false)
+        );
+        assert_eq!(
+            normalize_cjs_rel("demo", "dir/", "dir/").unwrap(),
+            ("dir".to_owned(), true)
+        );
+        // Via the legacy `main`/`module` entry wrapper as well.
+        assert!(legacy_rel("demo", "/").is_err());
+        assert!(legacy_rel("demo", "///").is_err());
+        assert_eq!(
+            legacy_rel("demo", "./index.js").unwrap(),
+            Some("index.js".to_owned())
+        );
+    }
 }

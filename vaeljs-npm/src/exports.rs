@@ -21,7 +21,8 @@ use crate::package_json::{
     read_package_json_from_cas,
 };
 use crate::specifier::{
-    PackageName, SpecifierError, split_bare_package_specifier, validate_subpath,
+    PackageName, SpecifierError, collapse_consecutive_slashes, split_bare_package_specifier,
+    strip_dot_slash_prefix, validate_subpath,
 };
 
 #[path = "cjs_mode.rs"]
@@ -750,7 +751,7 @@ fn resolve_import_impl(
         }
     })?;
 
-    if let Some(rel) = target.strip_prefix("./") {
+    if let Some(rel) = strip_dot_slash_prefix(&target) {
         let clean = normalize_target_rel(pkg_name, &target, rel)?;
         if let Some((tree, cas, cache)) = package_store {
             let resolved = classify_tree_file_cached(tree, cas, pkg_name, &clean, cache)?;
@@ -927,9 +928,8 @@ fn resolve_exports_field(
                     subpath: ".".to_owned(),
                 }
             })?;
-            let rel = target
-                .strip_prefix("./")
-                .ok_or_else(|| ExportsError::InvalidTarget {
+            let rel =
+                strip_dot_slash_prefix(&target).ok_or_else(|| ExportsError::InvalidTarget {
                     package: pkg_name.to_owned(),
                     target: target.clone(),
                     reason: "export target must start with `./`".to_owned(),
@@ -964,9 +964,8 @@ fn resolve_exports_field(
                 package: pkg_name.to_owned(),
                 subpath: match_key,
             })?;
-            let rel = target
-                .strip_prefix("./")
-                .ok_or_else(|| ExportsError::InvalidTarget {
+            let rel =
+                strip_dot_slash_prefix(&target).ok_or_else(|| ExportsError::InvalidTarget {
                     package: pkg_name.to_owned(),
                     target: target.clone(),
                     reason: "export target must start with `./`".to_owned(),
@@ -1179,15 +1178,13 @@ fn resolve_legacy_fallback(
     // `--no-npm-cjs` only. Node ignores `"module"`. Confined CJS prefers
     // `"main"` in `cjs_mode::resolve_legacy_for_mode`.
     if let Some(module_entry) = &pkg_json.module {
-        let stripped = module_entry
-            .strip_prefix("./")
-            .unwrap_or(module_entry.as_str());
+        let stripped = strip_dot_slash_prefix(module_entry).unwrap_or(module_entry.as_str());
         let clean = normalize_target_rel(pkg_name, module_entry, stripped)?;
         return Ok(clean);
     }
 
     if let Some(main) = &pkg_json.main {
-        let stripped = main.strip_prefix("./").unwrap_or(main.as_str());
+        let stripped = strip_dot_slash_prefix(main).unwrap_or(main.as_str());
         let clean = normalize_target_rel(pkg_name, main, stripped)?;
         return Ok(clean);
     }
@@ -1230,7 +1227,12 @@ fn normalize_target_rel(
     full_target: &str,
     rel: &str,
 ) -> Result<String, ExportsError> {
-    validate_subpath(rel).map_err(|err| ExportsError::InvalidTarget {
+    // Consecutive slashes inside a package-internal target collapse
+    // before validation (`.//index.js`, `./dist//index.js`); every other
+    // segment check (traversal, `%`, `?`, non-standalone `#`, drive
+    // prefixes, `node_modules`) still applies to the collapsed path.
+    let collapsed = collapse_consecutive_slashes(rel);
+    validate_subpath(&collapsed).map_err(|err| ExportsError::InvalidTarget {
         package: pkg_name.to_owned(),
         target: full_target.to_owned(),
         reason: err.to_string(),
@@ -1344,6 +1346,47 @@ mod cjs_tests {
         );
         let traversal = pkg(r#"{"name":"demo","main":"lib/../secret"}"#);
         assert!(resolve(&store, &traversal, None, ResolveMode::CjsRequire).is_err());
+    }
+
+    #[test]
+    fn double_slash_and_hash_export_targets_normalize_inside_package() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("index.js", "exports.root = 1;\n"),
+            ("string/#/contains.js", "exports.contains = 1;\n"),
+        ]);
+        let double_slash_main = pkg(r#"{"name":"demo","main":".//index.js"}"#);
+        assert_eq!(
+            resolve(&store, &double_slash_main, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "index.js"
+        );
+        let double_slash_esm = pkg(r#"{"name":"demo","main":".//index.js"}"#);
+        assert_eq!(
+            resolve(&store, &double_slash_esm, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "index.js"
+        );
+        let hash_export = pkg(
+            r#"{"name":"demo","exports":{".":"./index.js","./string/#/contains":"./string/#/contains.js"}}"#,
+        );
+        assert_eq!(
+            resolve(
+                &store,
+                &hash_export,
+                Some("string/#/contains"),
+                ResolveMode::CjsRequire
+            )
+            .unwrap()
+            .rel_path,
+            "string/#/contains.js"
+        );
+        let traversal = pkg(r#"{"name":"demo","main":".//../secret.js"}"#);
+        assert!(resolve(&store, &traversal, None, ResolveMode::CjsRequire).is_err());
+        let absolute = pkg(r#"{"name":"demo","main":"/index.js"}"#);
+        assert!(resolve(&store, &absolute, None, ResolveMode::CjsRequire).is_err());
     }
 
     #[test]
